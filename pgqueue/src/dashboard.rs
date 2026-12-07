@@ -782,10 +782,10 @@ impl Dashboard {
     /// A reverse proxy that terminates slow clients — any of nginx, HAProxy, Envoy or an ALB in a default configuration
     /// — is what removes that, and it is still the normal place to terminate TLS and what
     /// [`Dashboard::trusted_proxy_hops`] assumes. The standalone server rejects requests carrying `Transfer-Encoding` —
-    /// which covers every request that also carries `Content-Length`, in either order — and closes their connections.
-    /// Configure the proxy to reject or normalise the same pair so ambiguous framing never crosses either HTTP hop.
-    /// Have it forward the client's `Host` header too, port included, and list the name clients use with
-    /// [`Dashboard::allowed_hosts`].
+    /// which covers every request that also carries `Content-Length`, in either order — or more than one `Host` header,
+    /// with `400` and `Connection: close`. Configure the proxy to reject or normalise ambiguous framing and duplicate
+    /// `Host` headers so neither crosses either HTTP hop. Have it forward the client's `Host` header too, port
+    /// included, and list the name clients use with [`Dashboard::allowed_hosts`].
     ///
     /// ```no_run
     /// # async fn run(queue: pgqueue::Queue) -> anyhow::Result<()> {
@@ -814,10 +814,10 @@ impl Dashboard {
     /// so with none it would report ready without ever reaching a database.
     /// Returns [`Error::Config`] otherwise.
     ///
-    /// The router answers any request carrying `Transfer-Encoding` with `400` and `Connection: close`, as the
-    /// standalone server does (see [`Dashboard::serve_on`]); no dashboard route takes a streamed body. A proxy that
-    /// re-frames request bodies as chunked, as some do between an HTTP/2 client and an HTTP/1.1 upstream, must buffer
-    /// them instead, or the dashboard refuses them.
+    /// The router answers any request carrying `Transfer-Encoding` or more than one `Host` header with `400` and
+    /// `Connection: close`, as the standalone server does (see [`Dashboard::serve_on`]); no dashboard route takes a
+    /// streamed body. A proxy that re-frames request bodies as chunked, as some do between an HTTP/2 client and an
+    /// HTTP/1.1 upstream, must buffer them instead, or the dashboard refuses them.
     ///
     /// It also refuses requests addressed to a host name it was not given: list the application's own names with
     /// [`Dashboard::allowed_hosts`].
@@ -967,9 +967,11 @@ impl Dashboard {
             DashboardAuthentication::Basic { username, password } => {
                 let auth =
                     DashboardAuthState::new(username, password, root, self.secure_cookies, self.trusted_proxy_hops);
+                // `route_layer` wraps only matched routes, leaving unmatched paths to return `404` under the
+                // host/limit layers instead of `require_auth`.
                 let protected = protected
                     .merge(account_router(auth.clone()))
-                    .layer(axum::middleware::from_fn_with_state(auth.clone(), require_auth));
+                    .route_layer(axum::middleware::from_fn_with_state(auth.clone(), require_auth));
                 static_file_router().merge(login_router(auth)).merge(protected)
             }
             DashboardAuthentication::Unauthenticated => static_file_router().merge(protected),
@@ -982,10 +984,13 @@ impl Dashboard {
             None => router,
         };
         // Outside the request limiter, so a refused request never holds a request slot, and applied before `/health`
-        // is merged, so probes answer under any name.
+        // is merged, so probes answer under any name. `health_route` sits on the left so `router`'s layered fallback
+        // wins in `Router::merge` on standalone/top-level routers, keeping unmatched paths under
+        // `require_allowed_host` and `enforce_request_limits` (under `Router::nest`, axum hands unmatched paths to the
+        // host router's fallback).
         let router = router.layer(axum::middleware::from_fn_with_state(allowed_hosts, require_allowed_host));
-        Ok(router
-            .merge(health_route)
+        Ok(health_route
+            .merge(router)
             .layer(axum::middleware::from_fn(reject_ambiguous_framing))
             .layer(axum::middleware::from_fn_with_state(self.secure_cookies, security_headers)))
     }
@@ -1303,19 +1308,31 @@ async fn bind_every_address(host: &str, port: u16) -> std::io::Result<(Vec<Socke
     Ok((bound, listeners))
 }
 
-/// The next connection on any of `listeners`. Each accept is cancel-safe, so those that lose the race drop nothing.
-async fn accept_any(listeners: &mut [tokio::net::TcpListener]) -> (tokio::net::TcpStream, SocketAddr) {
+/// The next connection on any of `listeners`, rotating the poll order from
+/// `*next` so heavy traffic on an earlier listener (e.g. `[::1]`) cannot starve
+/// later ones (e.g. `127.0.0.1`). Each accept is cancel-safe, so those that
+/// lose the race drop nothing.
+async fn accept_any(
+    listeners: &mut [tokio::net::TcpListener],
+    next: &mut usize,
+) -> (tokio::net::TcpStream, SocketAddr) {
     let mut accepts = listeners.iter_mut().map(|listener| Box::pin(AxumListener::accept(listener))).collect::<Vec<_>>();
-    std::future::poll_fn(|context| {
-        accepts
-            .iter_mut()
-            .find_map(|accept| match accept.as_mut().poll(context) {
-                std::task::Poll::Ready(accepted) => Some(accepted),
-                std::task::Poll::Pending => None,
+    let start = *next;
+    let len = accepts.len();
+    let (index, accepted) = std::future::poll_fn(|context| {
+        (0..len)
+            .find_map(|offset| {
+                let index = (start + offset) % len;
+                match accepts[index].as_mut().poll(context) {
+                    std::task::Poll::Ready(accepted) => Some((index, accepted)),
+                    std::task::Poll::Pending => None,
+                }
             })
             .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
     })
-    .await
+    .await;
+    *next = (index + 1) % len;
+    accepted
 }
 
 /// Dropped without [`DashboardRuntime::finish_shutdown`] — a panic unwinding through the worker or server that owns
@@ -1405,6 +1422,7 @@ async fn serve_dashboard(bound: DashboardBoundServer, shutdown: CancellationToke
     let DashboardBoundServer { mut listeners, router, limits, .. } = bound;
     let connections = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     let mut tasks = tokio::task::JoinSet::new();
+    let mut next_listener = 0;
 
     loop {
         let permit = tokio::select! {
@@ -1417,7 +1435,7 @@ async fn serve_dashboard(bound: DashboardBoundServer, shutdown: CancellationToke
         // not stop a worker-hosted dashboard.
         let accepted = tokio::select! {
             _ = shutdown.cancelled() => break,
-            accepted = accept_any(&mut listeners) => accepted,
+            accepted = accept_any(&mut listeners, &mut next_listener) => accepted,
         };
         let (stream, peer) = accepted;
         let router = router.clone();
@@ -1465,9 +1483,9 @@ async fn serve_dashboard_connection(
         let response_ready = response_ready.clone();
         let handlers = Arc::clone(&handlers);
         async move {
-            if has_ambiguous_framing(request.headers()) {
+            if let Some(response) = invalid_request_headers(request.headers()) {
                 response_ready.cancel();
-                return Ok::<_, Infallible>(ambiguous_framing_response());
+                return Ok::<_, Infallible>(response);
             }
             let _executing = ExecutingHandler::enter(handlers);
             let mut request = request.map(axum::body::Body::new);
@@ -1524,26 +1542,33 @@ impl Drop for ExecutingHandler {
     }
 }
 
-/// Whether a request's framing may have been ambiguous on the wire: any `Transfer-Encoding` at all, not only one beside
-/// a `Content-Length`.
-///
-/// hyper keeps a `Content-Length` that precedes the `Transfer-Encoding`, but silently drops one that follows it, so
-/// after parsing, a request carrying both in that order is indistinguishable from a plain chunked one — and checking
-/// for both let exactly that order through, to be answered on a connection kept open behind a proxy that may have
-/// framed it by the length. No route here takes a body a client would stream.
-fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
-    headers.contains_key(header::TRANSFER_ENCODING)
-}
-
-fn ambiguous_framing_response() -> Response {
-    let mut response = (StatusCode::BAD_REQUEST, "ambiguous HTTP request framing").into_response();
+fn bad_request_close(message: &'static str) -> Response {
+    let mut response = (StatusCode::BAD_REQUEST, message).into_response();
     response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     response
 }
 
+/// Rejects requests with ambiguous wire framing or duplicate `Host` headers.
+///
+/// Any `Transfer-Encoding` is rejected, not only one beside a `Content-Length`: hyper keeps a `Content-Length` that
+/// precedes `Transfer-Encoding`, but silently drops one that follows it, so after parsing, a request carrying both in
+/// that order is indistinguishable from a plain chunked one — and checking for both let exactly that order through, to
+/// be answered on a connection kept open behind a proxy that may have framed it by the length. No route here takes a
+/// body a client would stream. RFC 9112 §3.2 also requires rejecting requests carrying more than one `Host` header;
+/// hyper appends duplicate `Host` lines instead of refusing them.
+fn invalid_request_headers(headers: &HeaderMap) -> Option<Response> {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return Some(bad_request_close("ambiguous HTTP request framing"));
+    }
+    if headers.get_all(header::HOST).iter().nth(1).is_some() {
+        return Some(bad_request_close("duplicate Host header"));
+    }
+    None
+}
+
 async fn reject_ambiguous_framing(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if has_ambiguous_framing(request.headers()) {
-        return ambiguous_framing_response();
+    if let Some(response) = invalid_request_headers(request.headers()) {
+        return response;
     }
     next.run(request).await
 }
@@ -1577,6 +1602,44 @@ mod dashboard_server_tests {
         assert!(!is_allowed_host("[::1]evil", &[]));
         assert!(!is_allowed_host("[::1]:", &[]));
         assert!(!is_allowed_host("[::1]:80x", &[]));
+    }
+
+    #[tokio::test]
+    async fn test_accept_any_rotates_across_ready_listeners() {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let mut listeners = vec![first, second];
+        let mut next = 0;
+
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(tokio::net::TcpStream::connect(first_addr).await.unwrap());
+            clients.push(tokio::net::TcpStream::connect(second_addr).await.unwrap());
+        }
+        // Let the loopback kernel process every final ACK into both accept queues before polling.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut accepted = Vec::new();
+        for _ in 0..6 {
+            let (stream, _) =
+                tokio::time::timeout(Duration::from_secs(1), accept_any(&mut listeners, &mut next)).await.unwrap();
+            accepted.push(stream.local_addr().unwrap());
+        }
+        assert_eq!(
+            accepted,
+            vec![
+                first_addr,
+                second_addr,
+                first_addr,
+                second_addr,
+                first_addr,
+                second_addr
+            ],
+            "second listener was starved by a busy first listener"
+        );
+        drop(clients);
     }
 
     #[tokio::test]
@@ -1801,46 +1864,64 @@ fn require_action_header(headers: &HeaderMap) -> Result<(), DashboardApiError> {
 /// non-browser client to no benefit, since anything that can omit both headers
 /// can equally forge them.
 fn is_cross_site_post(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
-    if let Some(site) = headers.get(SITE_HEADER) {
-        return !matches!(site.as_bytes(), b"same-origin" | b"none");
+    let mut sites = headers.get_all(SITE_HEADER).iter();
+    if let Some(site) = sites.next() {
+        return sites.next().is_some() || !matches!(site.as_bytes(), b"same-origin" | b"none");
     }
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) else {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
         return false;
+    };
+    if origins.next().is_some() {
+        return true;
+    }
+    let Ok(origin) = origin.to_str() else {
+        return true;
     };
     // HTTP/2 carries the authority in the request target rather than a Host
     // header, so that is where it is read without one, exactly as
     // `require_allowed_host` reads it. Skipping the comparison instead let a
     // foreign `Origin` through on every h2 request from a browser without Fetch
-    // Metadata. With neither there is nothing to compare against, and the post
-    // falls back to the pre-Fetch-Metadata behavior rather than refusing a
-    // legitimate login.
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| uri.authority().map(axum::http::uri::Authority::as_str));
-    let Some(host) = host else {
-        return false;
+    // Metadata. When both are present, both must match; malformed or duplicate
+    // Host headers fail closed. With neither there is nothing to compare
+    // against, and the post falls back to the pre-Fetch-Metadata behavior
+    // rather than refusing a legitimate login.
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (Some(_), Some(_)) => return true,
+        (Some(host), None) => match host.to_str() {
+            Ok(host) => Some(host),
+            Err(_) => return true,
+        },
+        (None, _) => None,
     };
-    !origin_names_host(origin, host)
+    let authority = uri.authority().map(axum::http::uri::Authority::as_str);
+    match (host, authority) {
+        (None, None) => false,
+        (Some(host), None) => !origin_names_host(origin, host),
+        (None, Some(authority)) => !origin_names_host(origin, authority),
+        (Some(host), Some(authority)) => !origin_names_host(origin, host) || !origin_names_host(origin, authority),
+    }
 }
 
 /// Whether `origin`'s authority names `host`, with each scheme's default port
 /// treated as absent on both sides so `https://x` matches `Host: x:443`.
-/// An origin naming no authority — `null`, or any other opaque form — names
-/// nothing, and so never matches.
+/// Only `http` and `https` origins can match; an opaque origin such as `null`
+/// or any non-HTTP scheme never matches.
 fn origin_names_host(origin: &str, host: &str) -> bool {
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
-    let default_port = match scheme {
-        "http" => Some(":80"),
-        "https" => Some(":443"),
-        _ => None,
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        ":80"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else {
+        return false;
     };
-    let canonical = |value: &str| {
-        let value = value.trim();
-        default_port.and_then(|port| value.strip_suffix(port)).unwrap_or(value).to_ascii_lowercase()
-    };
+    let authority = authority.trim();
+    let host = host.trim();
+    let canonical = |value: &str| value.strip_suffix(default_port).unwrap_or(value).to_ascii_lowercase();
     !authority.is_empty() && canonical(authority) == canonical(host)
 }
 
@@ -1874,11 +1955,14 @@ async fn require_allowed_host(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let allowed = match request.headers().get(header::HOST) {
-        Some(host) => host.to_str().is_ok_and(|host| is_allowed_host(host, &allowed_hosts)),
-        None => request.uri().authority().is_none_or(|authority| is_allowed_host(authority.as_str(), &allowed_hosts)),
-    };
-    if !allowed {
+    let hosts_allowed = request
+        .headers()
+        .get_all(header::HOST)
+        .iter()
+        .all(|host| host.to_str().is_ok_and(|host| is_allowed_host(host, &allowed_hosts)));
+    let authority_allowed =
+        request.uri().authority().is_none_or(|authority| is_allowed_host(authority.as_str(), &allowed_hosts));
+    if !hosts_allowed || !authority_allowed {
         return DashboardApiError::Forbidden("this host name is not allowed; list it with Dashboard::allowed_hosts")
             .into_response();
     }
@@ -4069,6 +4153,17 @@ mod dashboard_auth_tests {
         // http's default port is not https's, so an explicit `:443` over http
         // is a real difference, not one to normalize away.
         assert!(!origin_names_host("http://dash.example:443", "dash.example"));
+    }
+
+    #[test]
+    fn test_origin_names_host_requires_http_or_https_scheme() {
+        assert!(origin_names_host("https://dash.example", "dash.example"));
+        assert!(origin_names_host("HTTPS://dash.example", "dash.example:443"));
+        assert!(origin_names_host("HTTP://dash.example:80", "dash.example"));
+        assert!(!origin_names_host("app://dash.example", "dash.example"));
+        assert!(!origin_names_host("ftp://dash.example", "dash.example"));
+        assert!(!origin_names_host("capacitor://localhost", "localhost"));
+        assert!(!origin_names_host("https://   ", ""));
     }
 
     /// An HTTP/2 request names its authority in the request target, not in a `Host` header. Read only from the header,

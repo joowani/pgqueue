@@ -625,10 +625,12 @@ const startDashboard = () => {
         : api(`/queues/${encodeURIComponent(name)}/jobs?${params}`),
     ]);
     // The whole response is dropped, not just its cursor, or rows and pager get
-    // built from state that has already moved. `null` is a contract with
-    // render(): discard this paint and reissue.
+    // built from state that has already moved — including a kind switch that
+    // left this tab's own view untouched. `null` is a contract with render():
+    // discard this paint and reissue.
     if (
-      entryRequestKey(entryView, kind) !== issuedEntryRequest
+      entryKind !== kind
+      || entryRequestKey(entryView, kind) !== issuedEntryRequest
       || workersView.cursor !== issuedWorkerCursor
     ) {
       return null;

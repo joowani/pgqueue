@@ -2153,3 +2153,54 @@ test("a job that finishes while its Abort posts gets a live Retry once the abort
   await settle();
   assert.equal(page.element("action-retry").disabled, false, "Retry stayed off with nothing out");
 });
+
+test("switching between One-Off and Cron mid-flight drops the stale tab response", async (t) => {
+  const pendingJobs = [];
+  let failCron = false;
+  const page = await bootDashboard(t, {
+    tag: "kind-switch-stale-response-test",
+    path: "/queues/main",
+    fetch: async (url) => {
+      if (url.includes("/workers?")) return jsonResponse({ workers: [] });
+      const kind = new URL(url, "http://localhost").searchParams.get("kind");
+      if (kind === "job" && pendingJobs.length === 0) {
+        pendingJobs.push("initial");
+        return jsonResponse({ jobs: queueJobs(1) });
+      }
+      if (kind === "cron" && failCron) {
+        return new Response("upstream down", { status: 503 });
+      }
+      const answer = Promise.withResolvers();
+      pendingJobs.push({ kind, resolve: () => answer.resolve(jsonResponse({ jobs: queueJobs(1) })) });
+      return answer.promise;
+    },
+  });
+
+  // Start a One-Off poll, then switch to Cron before it resolves.
+  page.poll();
+  const staleJobFetch = pendingJobs.pop();
+  assert.equal(staleJobFetch.kind, "job");
+  await clickOn(page, "button[data-kind]", { kind: "cron" });
+  assert.equal(page.element("kind-tab-cron").getAttribute("aria-pressed"), "true");
+  assert.equal(page.element("kind-tab-job").getAttribute("aria-pressed"), "false");
+  assert.equal(page.jobsFrame.getAttribute("aria-busy"), "true");
+
+  // Even when the follow-up Cron fetch fails transiently, the stale One-Off response must not overwrite Cron.
+  failCron = true;
+  staleJobFetch.resolve();
+  await settle();
+  assert.equal(page.element("kind-tab-cron").getAttribute("aria-pressed"), "true");
+  assert.equal(page.element("kind-tab-job").getAttribute("aria-pressed"), "false");
+  assert.equal(page.jobsFrame.getAttribute("aria-busy"), "true");
+
+  // Once the transient failure clears, the next poll paints Cron cleanly.
+  failCron = false;
+  page.poll();
+  const cronFetch = pendingJobs.pop();
+  assert.equal(cronFetch.kind, "cron");
+  cronFetch.resolve();
+  await settle();
+  assert.match(page.markup, /id="kind-tab-cron" data-kind="cron" aria-pressed="true"/);
+  assert.match(page.markup, /<th>Schedule \(UTC\)<\/th>/);
+  assert.equal(page.jobsFrame.getAttribute("aria-busy"), null);
+});

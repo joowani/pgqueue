@@ -4987,3 +4987,126 @@ async fn test_unkeyed_authentication_throttle_warns_once(pool: PgPool) {
     );
     drop(guard);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_dashboard_enforces_allowed_hosts_on_unmatched_paths(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let open = dashboard([db.queue.clone()]).allowed_hosts(["dash.example"]).router().unwrap();
+    let authed =
+        dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").allowed_hosts(["dash.example"]).router().unwrap();
+
+    for router in [&open, &authed] {
+        for path in ["/nonexistent", "/api/unknown"] {
+            let refused = router
+                .clone()
+                .oneshot(Request::builder().uri(path).header(header::HOST, "evil.example").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path} must enforce allowed_hosts");
+
+            let missing = router
+                .clone()
+                .oneshot(Request::builder().uri(path).header(header::HOST, "dash.example").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{path} with allowed host must return 404");
+        }
+        let health = router
+            .clone()
+            .oneshot(
+                Request::builder().uri("/health").header(header::HOST, "evil.example").body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK, "/health must answer under any host name");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_dashboard_rejects_malformed_and_duplicate_host_origin_and_fetch_site_headers(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let router =
+        dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").allowed_hosts(["dash.example"]).router().unwrap();
+
+    // Duplicate `Host` headers are refused with 400 + Connection: close.
+    let duplicate_host = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/queues")
+                .header(header::HOST, "dash.example")
+                .header(header::HOST, "evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_host.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(duplicate_host.headers().get(header::CONNECTION).unwrap(), "close");
+
+    // Conflicting absolute URI authority with an allowed `Host` header is refused.
+    let conflicting_authority = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("http://evil.example/api/queues")
+                .header(header::HOST, "dash.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflicting_authority.status(), StatusCode::FORBIDDEN);
+
+    // Non-UTF-8 `Origin`, duplicate `Origin`, and duplicate `Sec-Fetch-Site` fail closed on POST /login.
+    let non_utf8_origin = axum::http::HeaderValue::from_bytes(b"https://dash.example/\xff").unwrap();
+    let refused_origin = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::HOST, "dash.example")
+                .header(header::ORIGIN, non_utf8_origin)
+                .body(Body::from("username=admin&password=s3cretpw"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused_origin.status(), StatusCode::FORBIDDEN);
+
+    let duplicate_origin = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::HOST, "dash.example")
+                .header(header::ORIGIN, "https://dash.example")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::from("username=admin&password=s3cretpw"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_origin.status(), StatusCode::FORBIDDEN);
+
+    let duplicate_site = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::HOST, "dash.example")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::from("username=admin&password=s3cretpw"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_site.status(), StatusCode::FORBIDDEN);
+}
