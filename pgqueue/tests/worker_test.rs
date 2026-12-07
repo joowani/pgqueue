@@ -333,6 +333,13 @@ async fn succeeds_as_sweeper_marks(_: (), state: JobState<AbortSuccessRace>) -> 
 }
 
 #[pgqueue::job(max_attempts = 1, timeout_ms = 30_000)]
+async fn finishes_on_cancellation(_: (), ctx: JobContext, state: JobState<AbortSuccessRace>) -> anyhow::Result<()> {
+    state.0.started.notify_one();
+    ctx.cancellation().cancelled().await;
+    Ok(())
+}
+
+#[pgqueue::job(max_attempts = 1, timeout_ms = 30_000)]
 async fn fails_during_abort(_: (), state: JobState<AbortFailureRace>) -> anyhow::Result<()> {
     state.0.started.notify_one();
     state.0.release.notified().await;
@@ -2886,24 +2893,39 @@ async fn test_burst_fails_instead_of_hanging_when_finalization_keeps_failing(poo
     .await
     .expect("install persistent finalization failure");
 
-    let error = tokio::time::timeout(
-        Duration::from_secs(30),
-        test_worker(db.queue.clone())
-            .register_job(repro_noop)
-            .concurrency(1)
-            .burst(true)
-            .dequeue_timeout(Duration::from_secs(1))
-            .shutdown_grace(Duration::from_millis(500))
-            .build()
-            .unwrap()
-            .run_until(CancellationToken::new()),
-    )
+    let worker = test_worker(db.queue.clone())
+        .register_job(repro_noop)
+        .concurrency(1)
+        .burst(true)
+        .dequeue_timeout(Duration::from_millis(200))
+        .shutdown_grace(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let mut health = worker.health();
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    let first_failure = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = health.changed().await;
+            if !snapshot.failures.is_empty() || snapshot.status == WorkerHealthStatus::Stopped {
+                return std::time::Instant::now();
+            }
+        }
+    })
     .await
-    .expect("a burst whose finalizations all fail must still return")
-    .expect_err("a burst that could not record its outcomes must not report a drain");
+    .expect("finalization never reported its persistent failure");
+    let error = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("a burst whose finalizations all fail must still return")
+        .unwrap()
+        .expect_err("a burst that could not record its outcomes must not report a drain");
     assert!(
         error.to_string().contains("injected persistent finalization failure"),
         "the burst must report the failure that ended it: {error}"
+    );
+    assert!(
+        first_failure.elapsed() < Duration::from_millis(900),
+        "burst finalization retry pause overshot dequeue_timeout by sleeping a full 1s: {:?}",
+        first_failure.elapsed()
     );
     // Left for recovery rather than lost: the attempt is still the worker's own, and its lease is gone.
     assert_eq!(handle.fetch_job().await.unwrap().status, JobStatus::Running);
@@ -3410,6 +3432,15 @@ async fn test_worker_builder_rejects_invalid_configuration(pool: PgPool) {
 
     let err = Worker::builder(db.queue.clone()).register_job(always_fails).max_burst_jobs(5).build().unwrap_err();
     assert!(err.to_string().contains("max_burst_jobs requires"), "{err}");
+
+    let err = Worker::builder(db.queue.clone())
+        .register_job(always_fails)
+        .burst(true)
+        .dequeue_timeout(Duration::from_secs(1))
+        .max_burst_jobs(0)
+        .build()
+        .unwrap_err();
+    assert!(err.to_string().contains("max_burst_jobs must be greater than zero"), "{err}");
 
     Worker::builder(db.queue.clone()).register_job(always_fails).register_job(always_fails).build().unwrap();
 
@@ -7364,4 +7395,219 @@ async fn test_a_finalization_retried_behind_a_row_lock_parks_one_connection(pool
     assert_eq!(wait_terminal(&db.queue, handle.id(), 10).await.status, JobStatus::Complete);
     token.cancel();
     tokio::time::timeout(Duration::from_secs(30), run).await.expect("worker did not stop").unwrap().unwrap();
+}
+
+/// Counts backends on this database waiting on a lock inside PostgreSQL.
+async fn locked_backends(pool: &PgPool) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*)::bigint FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Graceful shutdown completes cleanly and leaves no lingering server lock waiter when another session holds the
+/// worker's lease row `FOR UPDATE`.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_shutdown_succeeds_promptly_when_worker_lease_row_is_locked(pool: PgPool) {
+    let db = TestDb::new(pool_with_max(&pool, 8).await).await;
+    // Keep periodic heartbeats (which use the 5s `HEARTBEAT_DEADLINE_FLOOR`) out of the 2s shutdown window so this
+    // test observes only the shutdown lease writes' own server lock waits.
+    let timers = WorkerTimers { worker_info: Duration::from_secs(30), ..test_timers() };
+    let worker = test_worker(db.queue.clone())
+        .register_job(always_fails)
+        .timers(timers)
+        .shutdown_grace(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let worker_id = worker.id();
+    let health = worker.health();
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+
+    wait_until(Duration::from_secs(5), Duration::from_millis(20), "worker did not become ready", || async {
+        health.snapshot().status == WorkerHealthStatus::Ready
+    })
+    .await;
+    // Wait for `worker_info_loop`'s immediate `t = 0` tick to commit its update (advancing the tuple's `ctid` past the
+    // startup insert) so the periodic heartbeat is asleep for 30s and only the shutdown writes touch the locked row.
+    wait_until(Duration::from_secs(5), Duration::from_millis(20), "initial heartbeat tick did not land", || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT ctid::text FROM pgqueue.workers WHERE id = $1")
+            .bind(worker_id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .flatten()
+            .is_some_and(|ctid| ctid != "(0,1)")
+    })
+    .await;
+
+    let mut operator = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM pgqueue.workers WHERE id = $1 FOR UPDATE")
+        .bind(worker_id)
+        .fetch_one(&mut *operator)
+        .await
+        .unwrap();
+
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("worker shutdown hung behind locked lease row")
+        .unwrap()
+        .expect("graceful shutdown must succeed even when lease expiry times out");
+    wait_until(
+        Duration::from_millis(500),
+        Duration::from_millis(20),
+        "shutdown left a server backend waiting behind the worker lease lock",
+        || async { locked_backends(&pool).await == 0 },
+    )
+    .await;
+
+    operator.rollback().await.unwrap();
+}
+
+/// Shutdown completes cleanly and leaves no lingering server lock waiter when a running job's row is locked
+/// `FOR UPDATE`, both for a force-stopped attempt and for one already finalizing when `shutdown_grace` expires.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_shutdown_succeeds_promptly_when_job_row_is_locked(pool: PgPool) {
+    let db = TestDb::new(pool_with_max(&pool, 8).await).await;
+
+    // Case 1: force-stopped attempt enters `finalize` after `shutdown_grace` expires.
+    let state = AbortSuccessRace {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let handle = db.queue.enqueue(succeeds_during_abort::job(())).await.unwrap().unwrap();
+    let worker = test_worker(db.queue.clone())
+        .register_job(succeeds_during_abort)
+        .state(state.clone())
+        .concurrency(1)
+        .shutdown_grace(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+
+    state.started.notified().await;
+    let mut operator = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
+        .bind(handle.id())
+        .fetch_one(&mut *operator)
+        .await
+        .unwrap();
+
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("forced shutdown hung behind locked job row")
+        .unwrap()
+        .expect("forced shutdown must settle Unconfirmed rather than timing out processors");
+    wait_until(
+        Duration::from_millis(500),
+        Duration::from_millis(20),
+        "forced shutdown left a server backend waiting behind the job lock",
+        || async { locked_backends(&pool).await == 0 },
+    )
+    .await;
+    operator.rollback().await.unwrap();
+
+    // Case 2: attempt enters `finalize` during `shutdown_grace`, which expires while the job row stays locked.
+    let state2 = AbortSuccessRace {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let handle2 = db.queue.enqueue(finishes_on_cancellation::job(())).await.unwrap().unwrap();
+    let worker2 = test_worker(db.queue.clone())
+        .register_job(finishes_on_cancellation)
+        .state(state2.clone())
+        .concurrency(1)
+        .shutdown_grace(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let token2 = CancellationToken::new();
+    let run2 = tokio::spawn(worker2.run_until(token2.clone()));
+
+    state2.started.notified().await;
+    let mut operator2 = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
+        .bind(handle2.id())
+        .fetch_one(&mut *operator2)
+        .await
+        .unwrap();
+
+    token2.cancel();
+    tokio::time::timeout(Duration::from_secs(10), run2)
+        .await
+        .expect("grace-expiry shutdown hung behind locked job row")
+        .unwrap()
+        .expect("grace-expiry shutdown must settle Unconfirmed rather than timing out processors");
+    wait_until(
+        Duration::from_millis(500),
+        Duration::from_millis(20),
+        "grace-expiry shutdown left a server backend waiting behind the lock",
+        || async { locked_backends(&pool).await == 0 },
+    )
+    .await;
+    operator2.rollback().await.unwrap();
+}
+
+/// A locked front row in the shutdown drain buffer must not consume the entire `HARD_SHUTDOWN_TIMEOUT` window and
+/// starve unlocked buffered rows behind it.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_job_is_locked(pool: PgPool) {
+    let control = TestDb::new(pool_with_max(&pool, 6).await).await;
+    let db = TestDb::with(pool_with_max(&pool, 6).await, |builder| builder.sweep_grace(Duration::from_secs(60))).await;
+    install_dequeue_handoff_gate(control.queue.pool()).await;
+    // Block shutdown requeue for only the priority-0 front job; priority-1 stays unlocked.
+    install_statement_gate(
+        control.queue.pool(),
+        "wait_at_front_buffered_requeue",
+        SHUTDOWN_REQUEUE_GATE,
+        "UPDATE",
+        "OLD.priority = 0 AND OLD.status = 'running' AND NEW.status = 'queued' AND NEW.error = 'cancelled'",
+    )
+    .await;
+
+    let dequeue_gate = hold_gate(control.queue.pool(), DEQUEUE_HANDOFF_GATE, &control.database).await;
+    let front_gate = hold_gate(control.queue.pool(), SHUTDOWN_REQUEUE_GATE, &control.database).await;
+
+    let front = control.queue.enqueue(counts::job(()).priority(0)).await.unwrap().unwrap();
+    let back = control.queue.enqueue(counts::job(()).priority(1)).await.unwrap().unwrap();
+    let counter = Arc::new(AtomicU32::new(0));
+    let worker = test_worker(db.queue.clone())
+        .register_job(counts)
+        .state(counter.clone())
+        .concurrency(2)
+        .shutdown_grace(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let worker_id = worker.id();
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+
+    wait_for_lock_waiter(&control, DEQUEUE_STATEMENT, "worker did not pause while dequeuing").await;
+    token.cancel();
+    wait_for_worker_intake_closed(&control, worker_id).await;
+    dequeue_gate.rollback().await.unwrap();
+
+    // `front` times out its 2s drain attempt and rotates to the back; `back` must requeue while `front` stays locked.
+    wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(50),
+        "unlocked buffered job behind a locked front row was not requeued before hard shutdown",
+        || async { back.fetch_job().await.unwrap().status == JobStatus::Queued },
+    )
+    .await;
+    assert_eq!(back.fetch_job().await.unwrap().max_attempts, 2, "requeued buffered job must receive an attempt refund");
+
+    front_gate.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("worker shutdown did not finish after releasing front job lock")
+        .unwrap()
+        .expect("worker shutdown must succeed cleanly");
+    assert_eq!(front.fetch_job().await.unwrap().status, JobStatus::Queued);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
 }

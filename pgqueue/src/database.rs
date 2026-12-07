@@ -300,6 +300,65 @@ struct PoolConnectionGuard {
     close_on_drop: bool,
 }
 
+/// A transaction started through [`PoolConnectionGuard::begin_transaction`].
+///
+/// The guard stays armed until [`GuardedTransaction::commit`] or [`GuardedTransaction::rollback`] succeeds, so a
+/// transaction dropped on a deadline or cancellation closes its pooled connection via SQLx's bounded `close_on_drop`
+/// path rather than handing a potentially stalled or lock-blocked connection to SQLx's unbounded `return_to_pool`
+/// ping.
+///
+/// Callers whose transaction takes locks with **no** server-side `lock_timeout` call [`GuardedTransaction::disarm`]
+/// right after `BEGIN`: PostgreSQL ignores TCP close while a backend waits on a lock
+/// (`client_connection_check_interval` defaults to 0), so closing the socket on drop would let the pool open
+/// replacements while old backends accumulate until PostgreSQL's server-wide `max_connections` is reached. Disarming
+/// caps abandoned unbounded lock waiters at the pool's own `max_connections` instead.
+struct GuardedTransaction<'a> {
+    transaction: Transaction<'a, Postgres>,
+    close_on_drop: &'a mut bool,
+}
+
+impl<'a> GuardedTransaction<'a> {
+    fn as_transaction_mut(&mut self) -> &mut Transaction<'a, Postgres> {
+        &mut self.transaction
+    }
+
+    fn into_inner(self) -> Transaction<'a, Postgres> {
+        self.transaction
+    }
+
+    /// Disarms `close_on_drop` for transactions that wait on locks without a server-side `lock_timeout`; see
+    /// [`GuardedTransaction`].
+    fn disarm(&mut self) {
+        *self.close_on_drop = false;
+    }
+
+    async fn commit(self) -> Result<(), sqlx::Error> {
+        self.transaction.commit().await?;
+        *self.close_on_drop = false;
+        Ok(())
+    }
+
+    async fn rollback(self) -> Result<(), sqlx::Error> {
+        self.transaction.rollback().await?;
+        *self.close_on_drop = false;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for GuardedTransaction<'_> {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.transaction
+    }
+}
+
+impl std::ops::DerefMut for GuardedTransaction<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.transaction
+    }
+}
+
 impl PoolConnectionGuard {
     fn new(connection: PoolConnection<Postgres>) -> Self {
         Self { connection, close_on_drop: true }
@@ -314,14 +373,14 @@ impl PoolConnectionGuard {
     }
 
     /// Begins one of the queue's own transactions, bounded as [`BEGIN_BOUNDED_TRANSACTION_SQL`] describes.
-    async fn begin_transaction(&mut self) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-        // SQLx 0.9 can miss the rollback when BEGIN is cancelled before it records the transaction depth. Keep the
-        // connection out of the pool until BEGIN succeeds and SQLx's transaction guard can perform that rollback. The
-        // same covers the bound failing after `BEGIN` succeeded, which SQLx reports before it records the depth.
+    async fn begin_transaction(&mut self) -> Result<GuardedTransaction<'_>, sqlx::Error> {
+        // Keep the connection armed across BEGIN and the whole transaction body until `commit()`, `rollback()`, or an
+        // explicit `disarm()` for deadline-less lock waits: SQLx 0.9.0 can miss the rollback when BEGIN is cancelled
+        // before recording depth, and dropping a bounded or non-blocking transaction with `close_on_drop == false`
+        // sends the connection to SQLx's unbounded `return_to_pool` ping while still holding its pool slot.
         self.close_on_drop = true;
         let transaction = self.connection.begin_with(BEGIN_BOUNDED_TRANSACTION_SQL).await?;
-        self.close_on_drop = false;
-        Ok(transaction)
+        Ok(GuardedTransaction { transaction, close_on_drop: &mut self.close_on_drop })
     }
 }
 
@@ -422,7 +481,11 @@ mod connection_guard_tests {
 
             let reused_pid =
                 sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
-            assert_eq!(reused_pid, original_pid, "a completed BEGIN must allow connection reuse after {outcome}");
+            if outcome == "drop" {
+                assert_ne!(reused_pid, original_pid, "an uncommitted dropped transaction must discard its connection");
+            } else {
+                assert_eq!(reused_pid, original_pid, "a completed {outcome} must allow connection reuse");
+            }
             let visible = sqlx::query_scalar::<_, i64>(
                 "-- noinspection SqlResolve
                  SELECT count(*) FROM pgqueue.workers WHERE id = $1",
@@ -444,6 +507,50 @@ mod connection_guard_tests {
             .unwrap();
             assert!(lease, "the pooled connection must return to autocommit after {outcome}");
         }
+        queue.pool().close().await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_cancelled_transaction_behind_a_lock_does_not_pin_its_pool_slot(pool: PgPool) {
+        let queue = connect_single_connection_queue(&pool).await;
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293402)").execute(&mut *gate).await.unwrap();
+
+        let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
+        let mut transaction = connection.begin_transaction().await.unwrap();
+        poll_once_and_cancel(sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293402)").execute(&mut *transaction)).await;
+        drop(transaction);
+        drop(connection);
+
+        // Even while `gate` still holds the lock, the single-connection pool must recover its slot instead of hanging
+        // in SQLx's unbounded `return_to_pool` ping.
+        let one = tokio::time::timeout(
+            Duration::from_secs(3),
+            sqlx::query_scalar::<_, i32>("SELECT 1::integer").fetch_one(queue.pool()),
+        )
+        .await
+        .expect("dropping a lock-blocked transaction pinned its pool slot")
+        .unwrap();
+        assert_eq!(one, 1);
+
+        gate.rollback().await.unwrap();
+        queue.pool().close().await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_disarmed_transaction_reuses_connection_on_drop(pool: PgPool) {
+        let queue = connect_single_connection_queue(&pool).await;
+        let original_pid =
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
+
+        let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
+        let mut transaction = connection.begin_transaction().await.unwrap();
+        transaction.disarm();
+        drop(transaction);
+        drop(connection);
+
+        let reused_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
+        assert_eq!(reused_pid, original_pid, "a disarmed transaction must return its connection to the pool on drop");
         queue.pool().close().await;
     }
 }
@@ -1652,8 +1759,11 @@ async fn write_lease_on(
     query: sqlx::query::QueryScalar<'_, Postgres, Uuid, sqlx::postgres::PgArguments>,
 ) -> Result<Option<Uuid>, Error> {
     let transaction = connection.begin_with(BEGIN_BOUNDED_TRANSACTION_SQL).await?;
-    bounded_write_in(transaction, deadline, async move |connection| query.fetch_optional(connection).await).await
+    bounded_write_in(transaction, deadline, async move |connection| query.fetch_optional(connection).await).await.0
 }
+
+/// What a burst cron scheduling pass reports when its server-side lock wait reaches the pass deadline.
+pub(crate) const CRON_PASS_DEADLINE_EXCEEDED: &str = "cron scheduling pass exceeded its deadline";
 
 /// Runs `write` as the one statement of a transaction on `connection` whose lock waits end on the server at
 /// `deadline`. The transaction costs a `BEGIN`, the bound and a `COMMIT` over the statement's own round trip — the
@@ -1665,24 +1775,42 @@ async fn bounded_write<T>(
     write: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
 ) -> Result<T, Error> {
     let transaction = connection.begin_transaction().await?;
-    bounded_write_in(transaction, deadline, write).await
+    let (written, reusable) = bounded_write_in(transaction.into_inner(), deadline, write).await;
+    if reusable {
+        connection.disarm();
+    }
+    written
 }
 
 /// [`bounded_write`] in a transaction its caller began with [`BEGIN_BOUNDED_TRANSACTION_SQL`] itself, for a connection
-/// it keeps out of the pool by other means.
+/// it keeps out of the pool by other means. Returns whether the connection committed or cleanly rolled back and may be
+/// reused.
 async fn bounded_write_in<T>(
     mut transaction: Transaction<'_, Postgres>,
     deadline: WriteDeadline,
     write: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
-) -> Result<T, Error> {
+) -> (Result<T, Error>, bool) {
     let exceeded = || Error::WorkerTask(deadline.exceeded);
-    let bounded = bound_lock_waits(&mut transaction, deadline.at).await?.ok_or_else(exceeded)?;
-    let written = match write(&mut transaction).await {
-        Ok(written) => transaction.commit().await.map(|()| written),
-        Err(error) => Err(error),
+    let bounded = match bound_lock_waits(&mut transaction, deadline.at).await {
+        Ok(Some(bounded)) => bounded,
+        Ok(None) => return (Err(exceeded()), transaction.rollback().await.is_ok()),
+        Err(error) => return (Err(error), false),
     };
-    // Under the bound, a refused lock is the deadline reached on the server rather than on the client.
-    written.map_err(Error::from).map_err(|error| if bounded && is_lock_refusal(&error) { exceeded() } else { error })
+    match write(&mut transaction).await {
+        Ok(written) => match transaction.commit().await {
+            Ok(()) => (Ok(written), true),
+            Err(error) => (Err(Error::from(error)), false),
+        },
+        Err(error) => {
+            // When the server answered with a database error (e.g. `55P03` lock timeout or a failing trigger), roll
+            // back so a healthy connection returns to the pool instead of reconnecting.
+            let reusable = matches!(&error, sqlx::Error::Database(_)) && transaction.rollback().await.is_ok();
+            let error = Error::from(error);
+            // Under the bound, a refused lock is the deadline reached on the server rather than on the client.
+            let error = if bounded && is_lock_refusal(&error) { exceeded() } else { error };
+            (Err(error), reusable)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1780,6 +1908,125 @@ mod lock_wait_bound_tests {
         assert_eq!(database.job(job).await.unwrap().unwrap().retried_at, None, "a refused retry marked its source");
         let rows = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs").fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 1, "a refused retry created its occurrence");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_burst_schedule_cron_bounds_schedule_row_and_dedupe_lock_waits(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let database = queue.database();
+        let now = database.now().await.unwrap();
+        // Hourly schedule anchored 30 minutes behind the DB clock so `current < successor` has ~30 minutes of slack
+        // and cannot flake when a wall-clock minute rolls over mid-test.
+        let half_hour_ago = now - SignedDuration::from_mins(30);
+        let minute = half_hour_ago.to_zoned(jiff::tz::TimeZone::UTC).minute();
+        let expression = format!("{minute} * * * *");
+        let mut template = JobRequest::new("burst-cron", serde_json::json!({}));
+        template.dedupe_key = Some("burst-cron-key".into());
+        let entry = JobCronEntry::with_options(
+            &expression,
+            template,
+            crate::CronOptions { revision: 1, misfire: CronMisfirePolicy::FireOnce },
+        )
+        .unwrap();
+        database.reconcile_cron(&entry, now).await.unwrap();
+        let due_at = half_hour_ago - SignedDuration::from_hours(1);
+        sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
+            .bind(queue.name())
+            .bind(&entry.dedupe_key)
+            .bind(due_at.to_sqlx())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Exclusive table lock on `pgqueue.cron_schedules`: even the initial read must stop at `lock_deadline`.
+        let mut schedules_table_holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.cron_schedules IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *schedules_table_holder)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let refused =
+            tokio::time::timeout(Duration::from_secs(10), database.schedule_cron(&entry, Some(now), Some(deadline)))
+                .await
+                .expect("nothing on the server ended the burst cron schedules-table lock wait");
+        assert!(
+            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
+            "expected cron pass deadline refusal on locked cron_schedules table"
+        );
+        schedules_table_holder.rollback().await.unwrap();
+
+        // Schedule row locked `FOR UPDATE`: burst scheduling must stop at `lock_deadline`.
+        let mut row_holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM pgqueue.cron_schedules WHERE queue = $1 AND dedupe_key = $2 FOR UPDATE")
+            .bind(queue.name())
+            .bind(&entry.dedupe_key)
+            .execute(&mut *row_holder)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let refused =
+            tokio::time::timeout(Duration::from_secs(10), database.schedule_cron(&entry, Some(now), Some(deadline)))
+                .await
+                .expect("nothing on the server ended the burst cron schedule-row lock wait");
+        assert!(
+            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
+            "expected cron pass deadline refusal on locked schedule row"
+        );
+        row_holder.rollback().await.unwrap();
+
+        // Dedupe key advisory lock held: burst scheduling must also stop at `lock_deadline`.
+        let mut key_holder = pool.begin().await.unwrap();
+        let mut keyed = JobRequest::new("burst-cron", serde_json::json!({}));
+        keyed.dedupe_key = Some(entry.dedupe_key.clone());
+        database.enqueue_raw_delayed_in_result(&mut key_holder, keyed, None, false).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let refused =
+            tokio::time::timeout(Duration::from_secs(10), database.schedule_cron(&entry, Some(now), Some(deadline)))
+                .await
+                .expect("nothing on the server ended the burst cron dedupe lock wait");
+        assert!(
+            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
+            "expected cron pass deadline refusal on locked dedupe key"
+        );
+        key_holder.rollback().await.unwrap();
+
+        // Foreign writer holding an uncommitted unique-index conflict on `pgqueue.jobs` without taking the advisory
+        // lock: the transactional `INSERT` must also map `55P03` to `CRON_PASS_DEADLINE_EXCEEDED`.
+        let mut insert_holder = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO pgqueue.jobs (queue, name, dedupe_key, status, kind)
+             VALUES ($1, 'burst-cron', $2, 'queued', 'cron')",
+        )
+        .bind(queue.name())
+        .bind(&entry.dedupe_key)
+        .execute(&mut *insert_holder)
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let refused =
+            tokio::time::timeout(Duration::from_secs(10), database.schedule_cron(&entry, Some(now), Some(deadline)))
+                .await
+                .expect("nothing on the server ended the burst cron insert conflict lock wait");
+        assert!(
+            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
+            "expected cron pass deadline refusal on conflicting job insert"
+        );
+        insert_holder.rollback().await.unwrap();
+
+        // Exclusive table lock on `pgqueue.jobs`: `live_dedupe_holder` (the first query in the transaction touching
+        // `pgqueue.jobs`) must also map `55P03` to `CRON_PASS_DEADLINE_EXCEEDED`.
+        let mut table_holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *table_holder).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let refused =
+            tokio::time::timeout(Duration::from_secs(10), database.schedule_cron(&entry, Some(now), Some(deadline)))
+                .await
+                .expect("nothing on the server ended the burst cron jobs-table lock wait");
+        assert!(
+            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
+            "expected cron pass deadline refusal on locked jobs table"
+        );
+        table_holder.rollback().await.unwrap();
     }
 }
 
@@ -2076,12 +2323,26 @@ impl Database {
             let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
             let mut transaction = connection.begin_transaction().await?;
             let bounded = match deadline {
-                Some(deadline) => bound_lock_waits(&mut transaction, deadline).await?.ok_or(Error::WaitTimeout)?,
-                None => false,
+                Some(deadline) => match bound_lock_waits(transaction.as_transaction_mut(), deadline).await? {
+                    Some(bounded) => bounded,
+                    None => {
+                        let _ = transaction.rollback().await;
+                        return Err(Error::WaitTimeout);
+                    }
+                },
+                None => {
+                    transaction.disarm();
+                    false
+                }
             };
-            let result = match self.enqueue_validated_in(&mut transaction, job, delay, awaited).await {
+            let result = match self.enqueue_validated_in(transaction.as_transaction_mut(), job, delay, awaited).await {
                 Ok(result) => transaction.commit().await.map(|()| result).map_err(Error::from),
-                Err(error) => Err(error),
+                Err(error) => {
+                    if matches!(&error, Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) {
+                        let _ = transaction.rollback().await;
+                    }
+                    Err(error)
+                }
             };
             // Under the bound, a refused lock is the deadline reached on the server rather than on the client.
             return result.map_err(|error| if bounded && is_lock_refusal(&error) { Error::WaitTimeout } else { error });
@@ -2189,7 +2450,16 @@ impl Database {
         if batch.iter().any(|(job, _)| job.dedupe_key.is_some()) {
             let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
             let mut transaction = connection.begin_transaction().await?;
-            let results = self.enqueue_batch_validated_in(&mut transaction, batch).await?;
+            transaction.disarm();
+            let results = match self.enqueue_batch_validated_in(transaction.as_transaction_mut(), batch).await {
+                Ok(results) => results,
+                Err(error) => {
+                    if matches!(&error, Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) {
+                        let _ = transaction.rollback().await;
+                    }
+                    return Err(error);
+                }
+            };
             transaction.commit().await?;
             return Ok(results);
         }
@@ -2435,7 +2705,7 @@ impl Database {
         let grace_ms = entry.options.misfire.grace_ms();
         let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
         let mut tx = connection.begin_transaction().await?;
-        bound_lock_waits(&mut tx, tokio::time::Instant::now() + CRON_RECONCILE_LOCK_WAIT).await?;
+        bound_lock_waits(tx.as_transaction_mut(), tokio::time::Instant::now() + CRON_RECONCILE_LOCK_WAIT).await?;
         let upserted = sqlx::query(
             r#"
             INSERT INTO pgqueue.cron_schedules (
@@ -2477,8 +2747,13 @@ impl Database {
             tx.rollback().await?;
             return Ok(DatabaseCronAuthority::Contended);
         }
-        upserted?;
-        let authority = sqlx::query_as::<_, CronAuthority>(
+        if let Err(error) = upserted {
+            if matches!(&error, Error::Db(sqlx::Error::Database(_))) {
+                let _ = tx.rollback().await;
+            }
+            return Err(error);
+        }
+        let authority = match sqlx::query_as::<_, CronAuthority>(
             r#"
             SELECT name, expression, revision, misfire_policy, grace_ms,
                    definition = $3::jsonb AS definition_matches
@@ -2490,7 +2765,16 @@ impl Database {
         .bind(&entry.dedupe_key)
         .bind(&entry.definition)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        {
+            Ok(authority) => authority,
+            Err(error) => {
+                if matches!(&error, sqlx::Error::Database(_)) {
+                    let _ = tx.rollback().await;
+                }
+                return Err(error.into());
+            }
+        };
         tx.commit().await?;
 
         if authority.revision > revision {
@@ -2563,6 +2847,7 @@ impl Database {
         &self,
         entry: &JobCronEntry,
         through: Option<Timestamp>,
+        lock_deadline: Option<tokio::time::Instant>,
     ) -> Result<DatabaseCronScheduleResult, Error> {
         let revision = i64::try_from(entry.options.revision)
             .map_err(|_| Error::Config("cron revision must fit PostgreSQL bigint".into()))?;
@@ -2570,288 +2855,317 @@ impl Database {
         let grace_ms = entry.options.misfire.grace_ms();
         let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
         let mut tx = connection.begin_transaction().await?;
-        let observed = sqlx::query_as::<_, ObservedCron>(
-            r#"
-            SELECT name, expression, revision, misfire_policy, grace_ms,
-                   next_run_at, now() AS now,
-                   definition = $3::jsonb AS definition_matches
-            FROM pgqueue.cron_schedules
-            WHERE queue = $1 AND dedupe_key = $2
-            "#,
-        )
-        .bind(&self.name)
-        .bind(&entry.dedupe_key)
-        .bind(&entry.definition)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(observed) = observed else {
-            tx.rollback().await?;
-            return Err(Error::Config(format!("cron schedule {:?} was not reconciled", entry.dedupe_key)));
-        };
-        if observed.revision > revision {
-            tx.rollback().await?;
-            return Ok(DatabaseCronScheduleResult::Inactive { revision: observed.revision });
-        }
-        // Everything else that does not match is a definition conflict at this
-        // worker's own revision or below — a deploy mistake, not a deploy in
-        // progress.
-        if observed.revision != revision
-            || observed.name != entry.template.name
-            || observed.expression != entry.expr
-            || !observed.definition_matches
-            || observed.misfire_policy != policy
-            || observed.grace_ms != grace_ms
-        {
-            tx.rollback().await?;
-            return Ok(DatabaseCronScheduleResult::Conflicting { revision: observed.revision });
-        }
-        if observed.next_run_at > through.unwrap_or(observed.now) {
-            tx.rollback().await?;
-            return Ok(DatabaseCronScheduleResult::NotDue);
-        }
+        let mut bounded = false;
+        let outcome: Result<(DatabaseCronScheduleResult, bool), Error> = async {
+            if through.is_some()
+                && let Some(lock_deadline) = lock_deadline
+            {
+                bounded = bound_lock_waits(tx.as_transaction_mut(), lock_deadline)
+                    .await?
+                    .ok_or(Error::WorkerTask(CRON_PASS_DEADLINE_EXCEEDED))?;
+            }
+            let observed = sqlx::query_as::<_, ObservedCron>(
+                r#"
+                SELECT name, expression, revision, misfire_policy, grace_ms,
+                       next_run_at, now() AS now,
+                       definition = $3::jsonb AS definition_matches
+                FROM pgqueue.cron_schedules
+                WHERE queue = $1 AND dedupe_key = $2
+                "#,
+            )
+            .bind(&self.name)
+            .bind(&entry.dedupe_key)
+            .bind(&entry.definition)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(observed) = observed else {
+                return Err(Error::Config(format!("cron schedule {:?} was not reconciled", entry.dedupe_key)));
+            };
+            if observed.revision > revision {
+                return Ok((DatabaseCronScheduleResult::Inactive { revision: observed.revision }, false));
+            }
+            // Everything else that does not match is a definition conflict at this
+            // worker's own revision or below — a deploy mistake, not a deploy in
+            // progress.
+            if observed.revision != revision
+                || observed.name != entry.template.name
+                || observed.expression != entry.expr
+                || !observed.definition_matches
+                || observed.misfire_policy != policy
+                || observed.grace_ms != grace_ms
+            {
+                return Ok((DatabaseCronScheduleResult::Conflicting { revision: observed.revision }, false));
+            }
+            if observed.next_run_at > through.unwrap_or(observed.now) {
+                return Ok((DatabaseCronScheduleResult::NotDue, false));
+            }
 
-        // A continuous scheduler must not let one locked row stall every cron,
-        // so it skips contention and tries again on its next tick. A burst has
-        // a finite scheduling boundary and no later tick: wait for rows that
-        // were due at that boundary, then re-check the predicate after the lock
-        // is acquired. If another scheduler advanced the cursor while we
-        // waited, PostgreSQL re-evaluates the predicate and returns no row.
-        let due = if let Some(through) = through {
-            sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
-                r#"
-                SELECT next_run_at
-                FROM pgqueue.cron_schedules
-                WHERE queue = $1 AND dedupe_key = $2
-                  AND revision = $3 AND definition = $4
-                  AND next_run_at <= $5
-                FOR UPDATE
-                "#,
-            )
-            .bind(&self.name)
-            .bind(&entry.dedupe_key)
-            .bind(revision)
-            .bind(&entry.definition)
-            .bind(through.to_sqlx())
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(jiff_sqlx::Timestamp::to_jiff)
-        } else {
-            sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
-                r#"
-                SELECT next_run_at
-                FROM pgqueue.cron_schedules
-                WHERE queue = $1 AND dedupe_key = $2
-                  AND revision = $3 AND definition = $4
-                  AND next_run_at <= now()
-                FOR UPDATE SKIP LOCKED
-                "#,
-            )
-            .bind(&self.name)
-            .bind(&entry.dedupe_key)
-            .bind(revision)
-            .bind(&entry.definition)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(jiff_sqlx::Timestamp::to_jiff)
-        };
-        let Some(due) = due else {
-            // An empty `SKIP LOCKED` claim cannot say why it is empty: the row is locked, or a peer already published
-            // this occurrence and advanced the cursor between the read above and the claim. The second is the ordinary
-            // outcome of every multi-worker race for a due cron, and reporting it as contention logged "locked by
-            // another transaction; occurrence deferred" for an occurrence that had just been published, on most
-            // occurrences of every cron with more than one worker. A fresh statement sees the peer's commit, so a row
-            // still due here is one somebody holds: a peer still publishing it, or an outside holder, which the
-            // scheduler tells apart by whether its next pass finds the row held again. A burst waited for the lock
-            // instead, so its empty claim is not due.
-            let contended = through.is_none()
-                && sqlx::query_scalar::<_, bool>(
+            // A continuous scheduler must not let one locked row stall every cron,
+            // so it skips contention and tries again on its next tick. A burst has
+            // a finite scheduling boundary and no later tick: wait for rows that
+            // were due at that boundary, then re-check the predicate after the lock
+            // is acquired. If another scheduler advanced the cursor while we
+            // waited, PostgreSQL re-evaluates the predicate and returns no row.
+            let due = if let Some(through) = through {
+                sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
                     r#"
-                    SELECT EXISTS (
-                        SELECT 1 FROM pgqueue.cron_schedules
-                        WHERE queue = $1 AND dedupe_key = $2
-                          AND revision = $3 AND definition = $4
-                          AND next_run_at <= now()
-                    )
+                    SELECT next_run_at
+                    FROM pgqueue.cron_schedules
+                    WHERE queue = $1 AND dedupe_key = $2
+                      AND revision = $3 AND definition = $4
+                      AND next_run_at <= $5
+                    FOR UPDATE
                     "#,
                 )
                 .bind(&self.name)
                 .bind(&entry.dedupe_key)
                 .bind(revision)
                 .bind(&entry.definition)
-                .fetch_one(&mut *tx)
-                .await?;
-            tx.rollback().await?;
-            return Ok(if contended {
-                DatabaseCronScheduleResult::Contended
+                .bind(through.to_sqlx())
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(jiff_sqlx::Timestamp::to_jiff)
             } else {
-                DatabaseCronScheduleResult::NotDue
-            });
-        };
+                sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
+                    r#"
+                    SELECT next_run_at
+                    FROM pgqueue.cron_schedules
+                    WHERE queue = $1 AND dedupe_key = $2
+                      AND revision = $3 AND definition = $4
+                      AND next_run_at <= now()
+                    FOR UPDATE SKIP LOCKED
+                    "#,
+                )
+                .bind(&self.name)
+                .bind(&entry.dedupe_key)
+                .bind(revision)
+                .bind(&entry.definition)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(jiff_sqlx::Timestamp::to_jiff)
+            };
+            let Some(due) = due else {
+                // An empty `SKIP LOCKED` claim cannot say why it is empty: the row is locked, or a peer already
+                // published this occurrence and advanced the cursor between the read above and the claim. The second
+                // is the ordinary outcome of every multi-worker race for a due cron, and reporting it as contention
+                // logged "locked by another transaction; occurrence deferred" for an occurrence that had just been
+                // published, on most occurrences of every cron with more than one worker. A fresh statement sees the
+                // peer's commit, so a row still due here is one somebody holds: a peer still publishing it, or an
+                // outside holder, which the scheduler tells apart by whether its next pass finds the row held again.
+                // A burst waited for the lock instead, so its empty claim is not due.
+                let contended = through.is_none()
+                    && sqlx::query_scalar::<_, bool>(
+                        r#"
+                        SELECT EXISTS (
+                            SELECT 1 FROM pgqueue.cron_schedules
+                            WHERE queue = $1 AND dedupe_key = $2
+                              AND revision = $3 AND definition = $4
+                              AND next_run_at <= now()
+                        )
+                        "#,
+                    )
+                    .bind(&self.name)
+                    .bind(&entry.dedupe_key)
+                    .bind(revision)
+                    .bind(&entry.definition)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                return Ok((
+                    if contended { DatabaseCronScheduleResult::Contended } else { DatabaseCronScheduleResult::NotDue },
+                    false,
+                ));
+            };
 
-        let stored_occurrence = due;
-        if through.is_some() {
-            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(length($2)::text || ':' || $2 || $3))")
+            let stored_occurrence = due;
+            if through.is_some() {
+                sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(length($2)::text || ':' || $2 || $3))")
+                    .bind(self.dedupe_enqueue_lock_key)
+                    .bind(&self.name)
+                    .bind(&entry.dedupe_key)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                // A caller's enqueue transaction can hold this key indefinitely. Like the schedule-row claim above,
+                // continuous scheduling skips it so unrelated crons still run and no abandoned wait keeps a pool slot.
+                // A burst has no later tick, so it keeps the blocking acquisition and its fixed publication boundary.
+                let locked = sqlx::query_scalar::<_, bool>(
+                    "SELECT pg_try_advisory_xact_lock($1, hashtext(length($2)::text || ':' || $2 || $3))",
+                )
                 .bind(self.dedupe_enqueue_lock_key)
                 .bind(&self.name)
                 .bind(&entry.dedupe_key)
-                .execute(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
-        } else {
-            // A caller's enqueue transaction can hold this key indefinitely. Like the schedule-row claim above,
-            // continuous scheduling skips it so unrelated crons still run and no abandoned wait keeps a pool slot.
-            // A burst has no later tick, so it keeps the blocking acquisition and its fixed publication boundary.
-            let locked = sqlx::query_scalar::<_, bool>(
-                "SELECT pg_try_advisory_xact_lock($1, hashtext(length($2)::text || ':' || $2 || $3))",
-            )
-            .bind(self.dedupe_enqueue_lock_key)
-            .bind(&self.name)
-            .bind(&entry.dedupe_key)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !locked {
-                tx.rollback().await?;
-                return Ok(DatabaseCronScheduleResult::Contended);
+                if !locked {
+                    return Ok((DatabaseCronScheduleResult::Contended, false));
+                }
             }
-        }
-        // The dedupe-key lock may have been held by a long caller-owned
-        // transaction. Use wall-clock database time after that wait so an
-        // occurrence cannot be published after its grace or successor.
-        let current = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?
-            .to_jiff();
-        // Burst scheduling chooses an occurrence at its fixed boundary. The
-        // actual clock still decides whether lock waiting made that occurrence
-        // stale; importantly, it never moves the burst forward into a later
-        // recurrence.
-        let scheduling_time = through.unwrap_or(current);
-        let (occurrence, successor, publish) = match entry.options.misfire {
-            CronMisfirePolicy::Skip { .. } => self.skip_catch_up(entry, stored_occurrence, scheduling_time)?,
-            CronMisfirePolicy::FireOnce => {
-                let occurrence = entry.previous_occurrence(scheduling_time)?;
-                let successor = entry.next_occurrence(occurrence)?;
-                (occurrence, successor, true)
-            }
-        };
-        let publish = publish && current < entry.publication_deadline(occurrence, successor);
-        let next_run_at = if publish { successor } else { entry.next_occurrence(scheduling_time)? };
-        let claim_expires_at = successor.max(current + SignedDuration::from_secs(1));
+            // The dedupe-key lock may have been held by a long caller-owned
+            // transaction. Use wall-clock database time after that wait so an
+            // occurrence cannot be published after its grace or successor.
+            let current = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?
+                .to_jiff();
+            // Burst scheduling chooses an occurrence at its fixed boundary. The
+            // actual clock still decides whether lock waiting made that occurrence
+            // stale; importantly, it never moves the burst forward into a later
+            // recurrence.
+            let scheduling_time = through.unwrap_or(current);
+            let (occurrence, successor, publish) = match entry.options.misfire {
+                CronMisfirePolicy::Skip { .. } => self.skip_catch_up(entry, stored_occurrence, scheduling_time)?,
+                CronMisfirePolicy::FireOnce => {
+                    let occurrence = entry.previous_occurrence(scheduling_time)?;
+                    let successor = entry.next_occurrence(occurrence)?;
+                    (occurrence, successor, true)
+                }
+            };
+            let publish = publish && current < entry.publication_deadline(occurrence, successor);
+            let next_run_at = if publish { successor } else { entry.next_occurrence(scheduling_time)? };
+            let claim_expires_at = successor.max(current + SignedDuration::from_secs(1));
 
-        let claimed = sqlx::query_scalar::<_, bool>(
-            r#"
-            INSERT INTO pgqueue.cron_occurrences (
-                queue, dedupe_key, scheduled_at, expires_at
-            ) VALUES ($1, $2, $3, $4)
-            ON CONFLICT DO NOTHING
-            RETURNING true
-            "#,
-        )
-        .bind(&self.name)
-        .bind(&entry.dedupe_key)
-        .bind(occurrence.to_sqlx())
-        .bind(claim_expires_at.to_sqlx())
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(false);
-
-        let result = if !claimed {
-            DatabaseCronScheduleResult::AlreadyPublished { occurrence }
-        } else if !publish {
-            DatabaseCronScheduleResult::SkippedStale { occurrence }
-        } else if let Some(holder) = self.live_dedupe_holder(&entry.dedupe_key, &mut tx).await? {
-            DatabaseCronScheduleResult::SkippedHeld { occurrence, existing: holder }
-        } else {
-            let job = entry.job_for(occurrence);
-            let backoff = serde_json::to_value(job.config.backoff)?;
-            let inserted = sqlx::query_scalar::<_, Uuid>(
+            let claimed = sqlx::query_scalar::<_, bool>(
                 r#"
-                WITH inserted AS (
-                    INSERT INTO pgqueue.jobs (
-                        queue, name, payload, dedupe_key, priority,
-                        max_attempts, timeout_ms, retry_delay_ms,
-                        backoff, result_ttl_ms, failed_ttl_ms, scheduled_at, enqueued_at, meta, kind,
-                        cron_expr
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-                            $9, $10, $15, $11, clock_timestamp(), $12, 'cron', $13)
-                    ON CONFLICT (queue, dedupe_key) WHERE dedupe_key IS NOT NULL
-                        AND status IN ('queued', 'running', 'aborting') DO NOTHING
-                    RETURNING id
-                )
-                SELECT id, pg_notify($14, 'enqueue') IS NULL AS notified
-                FROM inserted
+                INSERT INTO pgqueue.cron_occurrences (
+                    queue, dedupe_key, scheduled_at, expires_at
+                ) VALUES ($1, $2, $3, $4)
+                ON CONFLICT DO NOTHING
+                RETURNING true
                 "#,
             )
             .bind(&self.name)
-            .bind(&job.name)
-            .bind(&job.payload)
-            .bind(&job.dedupe_key)
-            .bind(job.config.priority)
-            .bind(job.config.max_attempts as i32)
-            .bind(job.config.timeout.map(duration_to_ms))
-            .bind(duration_to_ms(job.config.retry_delay))
-            .bind(&backoff)
-            .bind(job.config.retention.as_result_ttl_ms())
+            .bind(&entry.dedupe_key)
             .bind(occurrence.to_sqlx())
-            .bind(&job.meta)
-            .bind(&entry.expr)
-            .bind(&self.notify_channel)
-            .bind(job.config.failed_retention.as_result_ttl_ms())
+            .bind(claim_expires_at.to_sqlx())
             .fetch_optional(&mut *tx)
-            .await?;
-            // The only conflict target is the partial dedupe-key index over
-            // `queued`/`running`/`aborting`, and the query just above found no
-            // such row — but the two are separate statements in one READ
-            // COMMITTED transaction, and the advisory lock they run under binds
-            // only writers that take it. Anything writing `pgqueue.jobs`
-            // directly (application SQL, a backfill, an ops script) can commit a
-            // conflicting row in between, leaving `DO NOTHING` nothing to
-            // return. Re-read the holder and report it, exactly as the branch
-            // above does: this runs in the worker's schedule loop, where a panic
-            // takes the whole worker down instead of degrading the scheduler.
-            // Reporting it as `SkippedStale` would point the operator at misfire
-            // grace instead of at the live holder, and unlike `SkippedHeld` that
-            // warning is not de-duplicated, so it would repeat every tick.
-            match inserted {
-                Some(id) => DatabaseCronScheduleResult::Published { id, occurrence },
-                None => match self.live_dedupe_holder(&entry.dedupe_key, &mut tx).await? {
-                    Some(holder) => DatabaseCronScheduleResult::SkippedHeld { occurrence, existing: holder },
-                    // The row that blocked the insert left the live statuses
-                    // again before it could be named. Rolling back releases this
-                    // occurrence's claim too, so the next tick republishes it —
-                    // and `DedupeRace`, not `Config`, keeps the scheduler's
-                    // "`Config` is permanent" taxonomy intact.
-                    None => {
-                        tx.rollback().await?;
-                        return Err(Error::DedupeRace(format!(
-                            "cron {:?} lost its dedupe key to a writer that did not take the \
-                             enqueue lock; the occurrence will be retried",
-                            entry.dedupe_key
-                        )));
-                    }
-                },
-            }
-        };
+            .await?
+            .unwrap_or(false);
 
-        // `FOR UPDATE` above pinned this row for the rest of the transaction,
-        // and it already matched this revision and definition, so the primary
-        // key alone identifies it and the update always lands. Re-stating the
-        // revision/definition guards here would only add an outcome that cannot
-        // occur and so can never be tested.
-        sqlx::query(
-            r#"
-            UPDATE pgqueue.cron_schedules
-            SET next_run_at = $3, updated_at = now()
-            WHERE queue = $1 AND dedupe_key = $2
-            "#,
-        )
-        .bind(&self.name)
-        .bind(&entry.dedupe_key)
-        .bind(next_run_at.to_sqlx())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(result)
+            let result = if !claimed {
+                DatabaseCronScheduleResult::AlreadyPublished { occurrence }
+            } else if !publish {
+                DatabaseCronScheduleResult::SkippedStale { occurrence }
+            } else if let Some(holder) = self.live_dedupe_holder(&entry.dedupe_key, tx.as_transaction_mut()).await? {
+                DatabaseCronScheduleResult::SkippedHeld { occurrence, existing: holder }
+            } else {
+                let job = entry.job_for(occurrence);
+                let backoff = serde_json::to_value(job.config.backoff)?;
+                let inserted = sqlx::query_scalar::<_, Uuid>(
+                    r#"
+                    WITH inserted AS (
+                        INSERT INTO pgqueue.jobs (
+                            queue, name, payload, dedupe_key, priority,
+                            max_attempts, timeout_ms, retry_delay_ms,
+                            backoff, result_ttl_ms, failed_ttl_ms, scheduled_at, enqueued_at, meta, kind,
+                            cron_expr
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                                $9, $10, $15, $11, clock_timestamp(), $12, 'cron', $13)
+                        ON CONFLICT (queue, dedupe_key) WHERE dedupe_key IS NOT NULL
+                            AND status IN ('queued', 'running', 'aborting') DO NOTHING
+                        RETURNING id
+                    )
+                    SELECT id, pg_notify($14, 'enqueue') IS NULL AS notified
+                    FROM inserted
+                    "#,
+                )
+                .bind(&self.name)
+                .bind(&job.name)
+                .bind(&job.payload)
+                .bind(&job.dedupe_key)
+                .bind(job.config.priority)
+                .bind(job.config.max_attempts as i32)
+                .bind(job.config.timeout.map(duration_to_ms))
+                .bind(duration_to_ms(job.config.retry_delay))
+                .bind(&backoff)
+                .bind(job.config.retention.as_result_ttl_ms())
+                .bind(occurrence.to_sqlx())
+                .bind(&job.meta)
+                .bind(&entry.expr)
+                .bind(&self.notify_channel)
+                .bind(job.config.failed_retention.as_result_ttl_ms())
+                .fetch_optional(&mut *tx)
+                .await?;
+                // The only conflict target is the partial dedupe-key index over
+                // `queued`/`running`/`aborting`, and the query just above found no
+                // such row — but the two are separate statements in one READ
+                // COMMITTED transaction, and the advisory lock they run under binds
+                // only writers that take it. Anything writing `pgqueue.jobs`
+                // directly (application SQL, a backfill, an ops script) can commit a
+                // conflicting row in between, leaving `DO NOTHING` nothing to
+                // return. Re-read the holder and report it, exactly as the branch
+                // above does: this runs in the worker's schedule loop, where a panic
+                // takes the whole worker down instead of degrading the scheduler.
+                // Reporting it as `SkippedStale` would point the operator at misfire
+                // grace instead of at the live holder, and unlike `SkippedHeld` that
+                // warning is not de-duplicated, so it would repeat every tick.
+                match inserted {
+                    Some(id) => DatabaseCronScheduleResult::Published { id, occurrence },
+                    None => match self.live_dedupe_holder(&entry.dedupe_key, tx.as_transaction_mut()).await? {
+                        Some(holder) => DatabaseCronScheduleResult::SkippedHeld { occurrence, existing: holder },
+                        // The row that blocked the insert left the live statuses
+                        // again before it could be named. Rolling back releases this
+                        // occurrence's claim too, so the next tick republishes it —
+                        // and `DedupeRace`, not `Config`, keeps the scheduler's
+                        // "`Config` is permanent" taxonomy intact.
+                        None => {
+                            return Err(Error::DedupeRace(format!(
+                                "cron {:?} lost its dedupe key to a writer that did not take the \
+                                 enqueue lock; the occurrence will be retried",
+                                entry.dedupe_key
+                            )));
+                        }
+                    },
+                }
+            };
+
+            // `FOR UPDATE` above pinned this row for the rest of the transaction,
+            // and it already matched this revision and definition, so the primary
+            // key alone identifies it and the update always lands. Re-stating the
+            // revision/definition guards here would only add an outcome that cannot
+            // occur and so can never be tested.
+            sqlx::query(
+                r#"
+                UPDATE pgqueue.cron_schedules
+                SET next_run_at = $3, updated_at = now()
+                WHERE queue = $1 AND dedupe_key = $2
+                "#,
+            )
+            .bind(&self.name)
+            .bind(&entry.dedupe_key)
+            .bind(next_run_at.to_sqlx())
+            .execute(&mut *tx)
+            .await?;
+            Ok((result, true))
+        }
+        .await;
+        match outcome {
+            Ok((result, true)) => {
+                tx.commit().await?;
+                Ok(result)
+            }
+            Ok((result, false)) => {
+                tx.rollback().await?;
+                Ok(result)
+            }
+            Err(error) => {
+                let error = if bounded && is_lock_refusal(&error) {
+                    Error::WorkerTask(CRON_PASS_DEADLINE_EXCEEDED)
+                } else {
+                    error
+                };
+                if matches!(
+                    &error,
+                    Error::Db(sqlx::Error::Database(_))
+                        | Error::Config(_)
+                        | Error::DedupeRace(_)
+                        | Error::WorkerTask(_)
+                ) {
+                    let _ = tx.rollback().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Which occurrence a [`CronMisfirePolicy::Skip`] schedule publishes now:
@@ -3749,8 +4063,19 @@ impl Database {
             Some(deadline) => {
                 let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
                 let mut transaction = connection.begin_transaction().await?;
-                bound_lock_waits(&mut transaction, deadline).await?.ok_or(Error::WaitTimeout)?;
-                let row = abort.fetch_optional(&mut *transaction).await?;
+                if bound_lock_waits(transaction.as_transaction_mut(), deadline).await?.is_none() {
+                    let _ = transaction.rollback().await;
+                    return Err(Error::WaitTimeout);
+                }
+                let row = match abort.fetch_optional(&mut *transaction).await {
+                    Ok(row) => row,
+                    Err(error) => {
+                        if matches!(&error, sqlx::Error::Database(_)) {
+                            let _ = transaction.rollback().await;
+                        }
+                        return Err(error.into());
+                    }
+                };
                 transaction.commit().await?;
                 row
             }
@@ -3791,7 +4116,12 @@ impl Database {
         let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
         let mut tx = connection.begin_transaction().await?;
         if let Some(deadline) = deadline {
-            bound_lock_waits(&mut tx, deadline).await?.ok_or(Error::WaitTimeout)?;
+            if bound_lock_waits(tx.as_transaction_mut(), deadline).await?.is_none() {
+                let _ = tx.rollback().await;
+                return Err(Error::WaitTimeout);
+            }
+        } else {
+            tx.disarm();
         }
         let new_id = sqlx::query_scalar::<_, Uuid>(
             r#"
@@ -3841,9 +4171,18 @@ impl Database {
         .bind(&self.name)
         .bind(self.dedupe_enqueue_lock_key)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await;
+        let new_id = match new_id {
+            Ok(new_id) => new_id,
+            Err(error) => {
+                if matches!(&error, sqlx::Error::Database(_)) {
+                    let _ = tx.rollback().await;
+                }
+                return Err(error.into());
+            }
+        };
         if new_id.is_some() {
-            self.notify(&mut tx, &self.notify_channel, "enqueue").await?;
+            self.notify(tx.as_transaction_mut(), &self.notify_channel, "enqueue").await?;
             tx.commit().await?;
             self.counters.record_retry();
         } else {
@@ -3932,9 +4271,10 @@ impl Database {
         };
         let claim = match claim {
             Ok((jobs, unreadable)) if unreadable.is_empty() => Ok((jobs, unreadable)),
-            Ok((jobs, unreadable)) => {
-                self.fail_unreadable_claims(&mut transaction, worker_id, &unreadable).await.map(|()| (jobs, unreadable))
-            }
+            Ok((jobs, unreadable)) => self
+                .fail_unreadable_claims(transaction.as_transaction_mut(), worker_id, &unreadable)
+                .await
+                .map(|()| (jobs, unreadable)),
             Err(error) => Err(error),
         };
         let (mut jobs, unreadable) = match claim {

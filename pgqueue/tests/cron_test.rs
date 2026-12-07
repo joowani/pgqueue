@@ -496,6 +496,77 @@ async fn test_burst_worker_upgrades_a_cron_its_startup_budget_left_unreconciled(
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// Persistent `schedule_cron` failures (for example a failing trigger on `pgqueue.jobs`) must count against the burst
+/// worker's `dequeue_timeout` even when `pgqueue.cron_schedules` stays reconcilable, instead of reconciling back to
+/// `Active` on every pass and spinning forever.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_burst_worker_fails_at_dequeue_timeout_when_schedule_cron_fails_persistently(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let counter = Arc::new(AtomicU32::new(0));
+    let dedupe_key = "burst-persistent-schedule-failure";
+    let (expression, missed) = hourly_schedule_half_an_hour_ago(&pool).await;
+    let options = CronOptions { revision: 1, misfire: CronMisfirePolicy::FireOnce };
+    register_dynamic_schedule(&db, &expression, dedupe_key, options, counter.clone()).await;
+    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
+        .bind(db.queue.name())
+        .bind(dedupe_key)
+        .bind(missed.to_sqlx())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Fail every cron insert into `pgqueue.jobs` while leaving `pgqueue.cron_schedules` completely intact and
+    // reconcilable.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION pgqueue.fail_cron_job_insert() RETURNS trigger AS $$
+         BEGIN
+             RAISE EXCEPTION 'injected cron job insert failure';
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER fail_cron_job_insert
+         BEFORE INSERT ON pgqueue.jobs
+         FOR EACH ROW
+         WHEN (NEW.kind = 'cron')
+         EXECUTE FUNCTION pgqueue.fail_cron_job_insert();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let worker = Worker::builder(db.queue.clone())
+        .schedule_cron_with_options(&expression, dynamic_tick::job(()).dedupe_key(dedupe_key), options)
+        .state(counter.clone())
+        .timers(timers())
+        .poll_interval(Duration::from_millis(20))
+        .concurrency(1)
+        .burst(true)
+        .dequeue_timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let mut health = worker.health();
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    let first_failure = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = health.changed().await;
+            if !snapshot.failures.is_empty() || snapshot.status == WorkerHealthStatus::Stopped {
+                return std::time::Instant::now();
+            }
+        }
+    })
+    .await
+    .expect("scheduler never reported its persistent failure");
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("burst worker spun past dequeue_timeout on persistent schedule_cron failure")
+        .unwrap();
+    assert!(matches!(result, Err(Error::WorkerTask(_))), "expected burst timeout error, got {result:?}");
+    assert!(
+        first_failure.elapsed() < Duration::from_millis(900),
+        "burst cron retry pause overshot dequeue_timeout by sleeping a full 1s: {:?}",
+        first_failure.elapsed()
+    );
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn test_burst_worker_leaves_cron_occurrences_after_its_start_boundary(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;

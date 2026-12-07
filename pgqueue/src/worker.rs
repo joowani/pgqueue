@@ -21,8 +21,8 @@ use crate::dashboard::{
     DashboardRuntime, DashboardServer, DashboardServerConfig, bind_dashboard, wait_for_dashboard_exit,
 };
 use crate::database::{
-    Database, DatabaseAbortClaim, DatabaseCronAuthority, DatabaseCronScheduleResult, LeaseConnection, LeaseIntake,
-    WriteDeadline,
+    CRON_PASS_DEADLINE_EXCEEDED, Database, DatabaseAbortClaim, DatabaseCronAuthority, DatabaseCronScheduleResult,
+    LeaseConnection, LeaseIntake, WriteDeadline,
 };
 use crate::job::{
     CronDefinition, CronOptions, JobBuilder, JobContext, JobCronEntry, JobDefinition, JobError, JobErrorKind, JobRow,
@@ -46,6 +46,23 @@ const FINALIZE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// it anyway. A cooperative handler stops at its next `.await`, so this only
 /// bounds handlers that block their runtime thread.
 const ATTEMPT_ABORT_JOIN_GRACE: Duration = Duration::from_secs(1);
+/// How long a finalization try may run once `force_shutdown` has fired — both
+/// for a force-stopped attempt entering `finalize` and for a try already in
+/// flight when `shutdown_grace` expires. Fits alongside
+/// [`ATTEMPT_ABORT_JOIN_GRACE`] inside [`HARD_SHUTDOWN_TIMEOUT`] so
+/// `drain_processors` does not abort processors behind a locked job row while
+/// leaving room for high-concurrency forced finalizations sharing a smaller
+/// pool.
+const FORCE_SHUTDOWN_FINALIZE_TIMEOUT: Duration = Duration::from_millis(3500);
+const _: () = assert!(
+    ATTEMPT_ABORT_JOIN_GRACE.as_millis() + FORCE_SHUTDOWN_FINALIZE_TIMEOUT.as_millis()
+        < HARD_SHUTDOWN_TIMEOUT.as_millis()
+);
+/// Per-write bound for requeuing or abort-finalizing buffered rows in
+/// `drain_on_shutdown`: strictly under [`HARD_SHUTDOWN_TIMEOUT`] so one locked
+/// front row rotates to the back before `retire_fetcher` aborts the drain.
+const DRAIN_SHUTDOWN_ROW_TIMEOUT: Duration = Duration::from_secs(2);
+const _: () = assert!(DRAIN_SHUTDOWN_ROW_TIMEOUT.as_millis() < HARD_SHUTDOWN_TIMEOUT.as_millis());
 const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(1);
 const MAX_SWEEP_DRAIN_TIME: Duration = Duration::from_secs(1);
 /// Secondary bound on one drain, for when passes are fast enough that the wall
@@ -839,8 +856,8 @@ impl WorkerBuilder {
     }
 
     /// In burst mode, stop after processing this many jobs even if the queue
-    /// isn't drained. Requires [`WorkerBuilder::burst`]; `build()` rejects it
-    /// otherwise.
+    /// isn't drained. Must be greater than zero and requires
+    /// [`WorkerBuilder::burst`]; `build()` rejects it otherwise.
     pub fn max_burst_jobs(mut self, max: usize) -> Self {
         self.max_burst_jobs = Some(max);
         self
@@ -1007,8 +1024,13 @@ impl WorkerBuilder {
         if self.burst && self.dequeue_timeout.is_none() {
             return Err(Error::Config("burst mode requires WorkerBuilder::dequeue_timeout".into()));
         }
-        if self.max_burst_jobs.is_some() && !self.burst {
-            return Err(Error::Config("max_burst_jobs requires WorkerBuilder::burst(true)".into()));
+        if let Some(max) = self.max_burst_jobs {
+            if !self.burst {
+                return Err(Error::Config("max_burst_jobs requires WorkerBuilder::burst(true)".into()));
+            }
+            if max == 0 {
+                return Err(Error::Config("max_burst_jobs must be greater than zero".into()));
+            }
         }
         if self.concurrency == 0 {
             return Err(Error::Config("worker concurrency must be greater than zero".into()));
@@ -1109,6 +1131,7 @@ impl WorkerBuilder {
                 finalize_deadline: self.finalize_deadline,
                 id: Uuid::now_v7(),
                 started: OnceLock::new(),
+                shutdown_grace_deadline: OnceLock::new(),
                 counters: QueueCounters::default(),
                 inflight: Mutex::new(HashMap::new()),
                 burst_budget: self.max_burst_jobs.map(AtomicUsize::new),
@@ -1154,6 +1177,10 @@ struct WorkerInner {
     finalize_deadline: Duration,
     id: Uuid,
     started: OnceLock<std::time::Instant>,
+    /// Set as shutdown begins, so finalization writes started during
+    /// `shutdown_grace` bound their server lock wait inside the forced-shutdown
+    /// window.
+    shutdown_grace_deadline: OnceLock<tokio::time::Instant>,
     counters: QueueCounters,
     /// In-flight attempts, keyed by job id *and* attempt number: recovery can
     /// take a row from a live attempt and this worker can then re-claim it as
@@ -1522,6 +1549,7 @@ impl WorkerShutdown {
         // Graceful shutdown: stop taking work, signal cooperative cancellation,
         // then force-stop any attempts that outlive the grace period.
         let grace_deadline = tokio::time::Instant::now() + inner.shutdown_grace;
+        let _ = inner.shutdown_grace_deadline.set(grace_deadline);
         self.close_intake(inner, grace_deadline).await;
 
         // A fetcher may be between a committed dequeue and returning its rows
@@ -1531,8 +1559,12 @@ impl WorkerShutdown {
         // shutdown bound before aborting it and letting the lease expire.
         let release_fetcher_lease = CancellationToken::new();
         let fetcher_abort = self.fetcher.as_ref().map(JoinHandle::abort_handle);
-        let fetcher_caretaker =
-            tokio::spawn(finish_fetcher_shutdown(inner.clone(), self.fetcher.take(), release_fetcher_lease.clone()));
+        let fetcher_caretaker = tokio::spawn(finish_fetcher_shutdown(
+            inner.clone(),
+            self.intake.clone(),
+            self.fetcher.take(),
+            release_fetcher_lease.clone(),
+        ));
 
         self.drain_processors(inner, grace_deadline, run_error).await;
         self.stop_timers(inner, run_error).await;
@@ -1765,7 +1797,13 @@ async fn retire_startup_lease(inner: &Arc<WorkerInner>) {
             );
         }
     }
-    if tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, write_worker_info(inner, Duration::ZERO)).await.is_err() {
+    if tokio::time::timeout(
+        SHUTDOWN_STEP_TIMEOUT,
+        write_worker_info_within(inner, Duration::ZERO, SHUTDOWN_STEP_TIMEOUT),
+    )
+    .await
+    .is_err()
+    {
         tracing::warn!(
             worker.id = %inner.id,
             "worker lease expiry timed out while stopping during startup"
@@ -2365,6 +2403,54 @@ mod worker_intake_tests {
         intake.prove_drained(intake.register_demand());
         assert_eq!(woken(&mut waiters), 8, "and so is a drain proof");
     }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_finish_fetcher_shutdown_drains_buffered_rows_when_fetcher_exited_early(pool: sqlx::PgPool) {
+        #[derive(Clone, Copy)]
+        struct NoopJob;
+        impl JobType for NoopJob {
+            type Args = ();
+            type Output = ();
+            const NAME: &'static str = "noop";
+            fn config() -> crate::JobConfig {
+                crate::JobConfig::default()
+            }
+            fn erased() -> TypeErasedJobHandler {
+                TypeErasedJobHandler::new::<Self>(|_| Box::pin(async { Ok(serde_json::json!(null)) }))
+            }
+        }
+        impl JobDefinition for NoopJob {}
+
+        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
+        let crate::EnqueueResult::Enqueued(id) =
+            queue.enqueue_raw(crate::JobRequest::new("noop", serde_json::json!({}))).await.unwrap()
+        else {
+            panic!("expected job to be enqueued");
+        };
+        let worker = Worker::builder(queue.clone()).register_job(NoopJob).build().unwrap();
+        let worker_id = worker.id();
+        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
+        let claimed = queue.database().dequeue_consumer(1, worker_id).await.unwrap().remove(0);
+
+        let intake = Arc::new(WorkerIntake::new(true));
+        intake.begin_shutdown();
+        intake.lock_buffer().push_back(claimed);
+        let release_lease = CancellationToken::new();
+        release_lease.cancel();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            finish_fetcher_shutdown(worker.inner.clone(), intake.clone(), None, release_lease),
+        )
+        .await
+        .expect("finish_fetcher_shutdown hung")
+        .unwrap();
+
+        assert!(intake.lock_buffer().is_empty(), "buffered rows must be drained even when fetcher exited early");
+        let row = queue.fetch_job(id).await.unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Queued);
+        assert_eq!(row.max_attempts, 2, "requeued buffered row must receive an attempt refund");
+    }
 }
 
 /// The worker's single dequeuer: fetches `idle`-sized batches on wakeup hints
@@ -2529,7 +2615,9 @@ async fn fetch_loop(
                     if inner.health.is_failing(WorkerComponent::WorkerInfo) {
                         let since = *intake_closed_since.get_or_insert_with(tokio::time::Instant::now);
                         if unclaimable_budget.is_some_and(|budget| since.elapsed() >= budget) {
-                            drain_on_shutdown(&inner, &intake).await;
+                            // Leave any buffered rows for `finish_fetcher_shutdown` so
+                            // `WorkerShutdown` freezes intake and bounds the drain under
+                            // `HARD_SHUTDOWN_TIMEOUT`.
                             return Some(Error::WorkerTask(
                                 "worker lease could not be maintained for the whole dequeue timeout",
                             ));
@@ -2580,7 +2668,9 @@ async fn fetch_loop(
                     // the silent failure this whole path exists to avoid.
                     let since = *failing_since.get_or_insert_with(tokio::time::Instant::now);
                     if unclaimable_budget.is_some_and(|budget| since.elapsed() >= budget) {
-                        drain_on_shutdown(&inner, &intake).await;
+                        // Leave any buffered rows for `finish_fetcher_shutdown` so
+                        // `WorkerShutdown` freezes intake and bounds the drain under
+                        // `HARD_SHUTDOWN_TIMEOUT`.
                         return Some(error);
                     }
                     let pause = budget_pause(unclaimable_budget, failing_since, Duration::from_secs(1));
@@ -2656,6 +2746,7 @@ async fn sleep_unless_stopped(stop: &CancellationToken, duration: Duration) -> b
 /// committed row, then expires the lease once processor shutdown permits it.
 async fn finish_fetcher_shutdown(
     inner: Arc<WorkerInner>,
+    intake: Arc<WorkerIntake>,
     fetcher: Option<JoinHandle<()>>,
     release_lease: CancellationToken,
 ) -> Result<(), Error> {
@@ -2676,6 +2767,18 @@ async fn finish_fetcher_shutdown(
             }
         }
     }
+    // Drain any rows still buffered if the fetcher exited early (burst failure
+    // or panic) before `WorkerShutdown` froze intake; when the fetcher stopped
+    // via `stop`, its own drain already emptied the buffer and this returns at
+    // once.
+    let mut drain = std::pin::pin!(drain_on_shutdown(&inner, &intake));
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut drain => break,
+            _ = heartbeat.tick() => refresh_fetcher_lease(&inner).await,
+        }
+    }
     loop {
         tokio::select! {
             biased;
@@ -2683,7 +2786,15 @@ async fn finish_fetcher_shutdown(
             _ = heartbeat.tick() => refresh_fetcher_lease(&inner).await,
         }
     }
-    write_worker_info(&inner, Duration::ZERO).await;
+    if tokio::time::timeout(
+        SHUTDOWN_STEP_TIMEOUT,
+        write_worker_info_within(&inner, Duration::ZERO, SHUTDOWN_STEP_TIMEOUT),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(worker.id = %inner.id, "worker lease expiry timed out during shutdown");
+    }
     match fetch_error {
         Some(error) => Err(error),
         None => Ok(()),
@@ -2704,14 +2815,14 @@ async fn refresh_fetcher_lease(inner: &Arc<WorkerInner>) {
 
 /// Requeues buffered-but-unclaimed jobs when the worker stops taking work.
 ///
-/// Each write is held to [`HARD_SHUTDOWN_TIMEOUT`], on the server as well, and a row whose write fails goes to the back
-/// of the buffer. Unbounded, one row parked behind a lock held the rest until the fetcher's hard shutdown bound aborted
-/// the drain, and every row still buffered was left `running` for the sweeper, which recovers it without the refund.
-/// The bound is the hard one, not a shutdown step's second, because a bounded write is a short transaction of several
-/// round trips, which a second would cut off on a link with a few hundred milliseconds of latency every time.
+/// Each write is held to [`DRAIN_SHUTDOWN_ROW_TIMEOUT`], on the server as well, and a row whose write fails goes to the
+/// back of the buffer. Bounding each write strictly inside [`HARD_SHUTDOWN_TIMEOUT`] keeps one locked front row from
+/// consuming the entire fetcher shutdown window and leaving every unlocked row behind it `running` for the sweeper
+/// (which recovers without the refund), while still giving a multi-round-trip bounded write enough room on
+/// high-latency links.
 async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
     let step = || WriteDeadline {
-        at: tokio::time::Instant::now() + HARD_SHUTDOWN_TIMEOUT,
+        at: tokio::time::Instant::now() + DRAIN_SHUTDOWN_ROW_TIMEOUT,
         exceeded: DB_OPERATION_DEADLINE_EXCEEDED,
     };
     loop {
@@ -3086,15 +3197,37 @@ async fn finalize(
     let mut failing_since: Option<tokio::time::Instant> = None;
     let mut failure = FinalizeFailure { inner, counted: false };
     loop {
-        let deadline = tokio::time::Instant::now() + inner.finalize_deadline;
+        let forced = force_shutdown.is_cancelled();
+        let now = tokio::time::Instant::now();
+        let deadline = if forced {
+            now + inner.finalize_deadline.min(FORCE_SHUTDOWN_FINALIZE_TIMEOUT)
+        } else if let Some(&grace) = inner.shutdown_grace_deadline.get() {
+            (now + inner.finalize_deadline).min(grace.max(now) + FORCE_SHUTDOWN_FINALIZE_TIMEOUT)
+        } else {
+            now + inner.finalize_deadline
+        };
         // A retry's writes end their lock waits on the server at the deadline it is abandoned at, so retrying behind a
         // row lock — an operator's `SELECT ... FOR UPDATE` left open, say — leaves behind no statement still queued
         // there to keep its connection, as every try abandoned on the client alone did, one more per retry, until the
-        // worker's pool was gone. The first try keeps the hot path's single round trip per write; see
-        // `Database::finish`.
-        let bound = failing_since.map(|_| WriteDeadline { at: deadline, exceeded: DB_OPERATION_DEADLINE_EXCEEDED });
+        // worker's pool was gone. Tries started during shutdown bound their first try too so force-stopped or
+        // grace-window writes finish their server lock wait inside `HARD_SHUTDOWN_TIMEOUT`. Outside shutdown, the
+        // first try keeps the hot path's single round trip per write; see `Database::finish`.
+        let bound = (failing_since.is_some() || forced || cooperative_shutdown.is_cancelled())
+            .then_some(WriteDeadline { at: deadline, exceeded: DB_OPERATION_DEADLINE_EXCEEDED });
         let attempt = try_finalize(inner, job, &end, abort_reason, cooperative_shutdown, bound);
-        match with_db_deadline_at(deadline, attempt).await {
+        let outcome = if forced {
+            with_db_deadline_at(deadline, attempt).await
+        } else {
+            let mut attempt = std::pin::pin!(attempt);
+            tokio::select! {
+                result = with_db_deadline_at(deadline, &mut attempt) => result,
+                _ = force_shutdown.cancelled() => {
+                    let cap = deadline.min(tokio::time::Instant::now() + FORCE_SHUTDOWN_FINALIZE_TIMEOUT);
+                    with_db_deadline_at(cap, attempt).await
+                }
+            }
+        };
+        match outcome {
             Ok(result) => {
                 failure.settle();
                 return Ok(result);
@@ -3108,6 +3241,10 @@ async fn finalize(
                 // refused transition is `Ok(false)`, not an error, so the
                 // ordinary "the row moved on" path never lands here.
                 failure.failed(&error);
+                if force_shutdown.is_cancelled() {
+                    tracing::warn!(%error, "failed to finalize job during forced shutdown");
+                    return Ok(WorkerProcessResult::Unconfirmed);
+                }
                 let since = *failing_since.get_or_insert_with(tokio::time::Instant::now);
                 if !cooperative_shutdown.is_cancelled() && burst_budget.is_some_and(|budget| since.elapsed() >= budget)
                 {
@@ -3115,9 +3252,15 @@ async fn finalize(
                     return Err(error);
                 }
                 tracing::error!(%error, "failed to finalize job; retrying");
+                let pause = if cooperative_shutdown.is_cancelled() {
+                    FINALIZE_RETRY_INTERVAL
+                } else {
+                    budget_pause(burst_budget, failing_since, FINALIZE_RETRY_INTERVAL)
+                };
                 tokio::select! {
+                    biased;
                     _ = force_shutdown.cancelled() => return Ok(WorkerProcessResult::Unconfirmed),
-                    _ = tokio::time::sleep(FINALIZE_RETRY_INTERVAL) => {}
+                    _ = tokio::time::sleep(pause) => {}
                 }
             }
         }
@@ -3167,7 +3310,7 @@ impl Drop for FinalizeFailure<'_> {
     }
 }
 
-/// One try at recording `end`. `bound` is set for a retry: see [`finalize`].
+/// One try at recording `end`. `bound` is set for retries and for tries started during shutdown; see [`finalize`].
 async fn try_finalize(
     inner: &Arc<WorkerInner>,
     job: &JobRow,
@@ -3559,11 +3702,11 @@ async fn schedule_loop(
             _ = token.cancelled() => return,
             outcome = tokio::time::timeout(
                 WORKER_DB_OPERATION_TIMEOUT,
-                schedule_crons_once(&inner, &mut holder_warned, &mut state, None),
+                schedule_crons_once(&inner, &mut holder_warned, &mut state, None, None),
             ) => {
-                if outcome.is_err() {
-                    inner.health.failed(WorkerComponent::Scheduler, &"cron scheduling pass exceeded its deadline");
-                    tracing::warn!(worker.id = %inner.id, "cron scheduling pass exceeded its deadline");
+                if !matches!(outcome, Ok(Some(_))) {
+                    inner.health.failed(WorkerComponent::Scheduler, &CRON_PASS_DEADLINE_EXCEEDED);
+                    tracing::warn!(worker.id = %inner.id, "{CRON_PASS_DEADLINE_EXCEEDED}");
                 }
             }
         }
@@ -3607,10 +3750,11 @@ async fn schedule_burst_crons(
                 let mut failures = state.failures();
                 failures.push(format!("could not read burst cron boundary: {error}"));
                 inner.health.failed(WorkerComponent::Scheduler, &failures.join("; "));
-                if tokio::time::Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
                     return Err(FAILED);
                 }
-                tokio::time::sleep(RETRY_INTERVAL).await;
+                tokio::time::sleep(RETRY_INTERVAL.min(remaining)).await;
             }
         }
     };
@@ -3626,16 +3770,17 @@ async fn schedule_burst_crons(
         // budget governs *failures*: a pass that returns trouble consults it
         // above, and one wedged past the operation deadline is cut and then
         // fails the run through the same check.
-        let advanced = match tokio::time::timeout(
-            WORKER_DB_OPERATION_TIMEOUT,
-            schedule_crons_once(inner, holder_warned, state, Some(through)),
+        let pass_deadline = tokio::time::Instant::now() + WORKER_DB_OPERATION_TIMEOUT;
+        let outcome = match tokio::time::timeout_at(
+            pass_deadline,
+            schedule_crons_once(inner, holder_warned, state, Some(through), Some(pass_deadline)),
         )
         .await
         {
-            Ok(advanced) => advanced,
-            Err(_) => {
-                inner.health.failed(WorkerComponent::Scheduler, &"cron scheduling pass exceeded its deadline");
-                tracing::warn!(worker.id = %inner.id, "burst cron scheduling pass exceeded its deadline");
+            Ok(Some(outcome)) => outcome,
+            Ok(None) | Err(_) => {
+                inner.health.failed(WorkerComponent::Scheduler, &CRON_PASS_DEADLINE_EXCEEDED);
+                tracing::warn!(worker.id = %inner.id, "burst {CRON_PASS_DEADLINE_EXCEEDED}");
                 if tokio::time::Instant::now() >= deadline {
                     return Err(FAILED);
                 }
@@ -3643,16 +3788,17 @@ async fn schedule_burst_crons(
                 continue;
             }
         };
-        if state.unreconciled.is_empty() {
-            if advanced {
+        if state.unreconciled.is_empty() && !outcome.had_scheduling_failure {
+            if outcome.advance_again {
                 continue;
             }
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return Err(FAILED);
         }
-        tokio::time::sleep(RETRY_INTERVAL).await;
+        tokio::time::sleep(RETRY_INTERVAL.min(remaining)).await;
     }
 }
 
@@ -3819,11 +3965,17 @@ async fn reconcile_crons_into(
     }
 }
 
+struct CronPassOutcome {
+    advance_again: bool,
+    had_scheduling_failure: bool,
+}
+
 /// One scheduling pass: publishes whatever is due among the crons this worker
 /// has reconciled, then retries reconciling the rest, and reports the outcome
-/// on [`WorkerComponent::Scheduler`]. Returns whether a burst, whose passes run
-/// back to back until one changes nothing, has another to make: it published or
-/// skipped an occurrence, or reconciled a cron for the next pass to schedule.
+/// on [`WorkerComponent::Scheduler`]. Returns `None` if a burst pass hit its
+/// server-side lock deadline, or `Some(outcome)` telling a burst whether
+/// another immediate pass is warranted and whether any scheduling failure
+/// remains unresolved.
 ///
 /// Reconciliation goes second so that it cannot hold back the rest. A cron is
 /// retried here because something kept it from settling — a database blip, a
@@ -3836,8 +3988,10 @@ async fn schedule_crons_once(
     holder_warned: &mut HashSet<String>,
     state: &mut CronSchedulingState,
     through: Option<Timestamp>,
-) -> bool {
+    lock_deadline: Option<tokio::time::Instant>,
+) -> Option<CronPassOutcome> {
     let mut pass_failures = Vec::new();
+    let mut failed_keys = HashSet::new();
     let candidates: Vec<String> = inner
         .crons
         .iter()
@@ -3866,7 +4020,10 @@ async fn schedule_crons_once(
         if !due.contains(&entry.dedupe_key) {
             continue;
         }
-        let scheduled = inner.database.schedule_cron(entry, through).await;
+        let scheduled = inner.database.schedule_cron(entry, through, lock_deadline).await;
+        if matches!(&scheduled, Err(Error::WorkerTask(message)) if *message == CRON_PASS_DEADLINE_EXCEEDED) {
+            return None;
+        }
         if !matches!(&scheduled, Ok(DatabaseCronScheduleResult::Contended)) {
             state.contended.remove(&entry.dedupe_key);
         }
@@ -3987,6 +4144,7 @@ async fn schedule_crons_once(
             Err(error) => {
                 tracing::warn!(%error, cron = %entry.template.name, "cron scheduling failed");
                 state.unreconciled.insert(entry.dedupe_key.clone());
+                failed_keys.insert(entry.dedupe_key.clone());
                 pass_failures.push(format!("{}: {error}", entry.template.name));
             }
         }
@@ -4000,10 +4158,14 @@ async fn schedule_crons_once(
         state.rejected.clear();
         let retry_keys = state.unreconciled.clone();
         reconcile_crons_into(inner, state, Some(&retry_keys)).await;
-        // A cron settled here is scheduled from the next pass on, which a burst
-        // would otherwise not make.
-        advance_again |= state.unreconciled.len() < retry_keys.len();
+        // Only a cron that was *already* unreconciled before this pass counts
+        // as progress toward another immediate pass; a cron whose
+        // `schedule_cron` failed this pass and whose schedule row still
+        // reconciled as active made no progress and must honor `dequeue_timeout`
+        // and `RETRY_INTERVAL`.
+        advance_again |= retry_keys.iter().any(|key| !failed_keys.contains(key) && !state.unreconciled.contains(key));
     }
+    let had_scheduling_failure = failed_keys.iter().any(|key| !state.disabled.contains(key));
     let mut failed = state.failures();
     failed.extend(pass_failures);
     if failed.is_empty() {
@@ -4011,7 +4173,7 @@ async fn schedule_crons_once(
     } else {
         inner.health.failed(WorkerComponent::Scheduler, &failed.join("; "));
     }
-    advance_again
+    Some(CronPassOutcome { advance_again, had_scheduling_failure })
 }
 
 /// Runs the sweeper on its timer; leadership is advisory-lock coordinated.
@@ -4146,14 +4308,9 @@ async fn worker_info_loop(inner: Arc<WorkerInner>, token: CancellationToken) {
 }
 
 /// Writes this worker's lease and statistics on its queue's pool, reporting the outcome on
-/// [`WorkerComponent::WorkerInfo`].
-async fn write_worker_info(inner: &Arc<WorkerInner>, ttl: Duration) {
-    write_worker_info_within(inner, ttl, WORKER_DB_OPERATION_TIMEOUT).await;
-}
-
-/// [`write_worker_info`] with the write itself — not the wait for a connection to make it on, which stays under the
-/// pool's `acquire_timeout` and [`WORKER_DB_OPERATION_TIMEOUT`] like every other operation's — abandoned after
-/// `deadline`, and its wait for the lease row's lock ended there on the server too; see
+/// [`WorkerComponent::WorkerInfo`], with the write itself — not the wait for a connection to make it on, which stays
+/// under the pool's `acquire_timeout` and [`WORKER_DB_OPERATION_TIMEOUT`] like every other operation's — abandoned
+/// after `deadline`, and its wait for the lease row's lock ended there on the server too; see
 /// `Database::write_worker_lease_within`.
 async fn write_worker_info_within(inner: &Arc<WorkerInner>, ttl: Duration, deadline: Duration) {
     let Some((stats, intake)) = worker_info(inner) else {
@@ -4164,8 +4321,8 @@ async fn write_worker_info_within(inner: &Arc<WorkerInner>, ttl: Duration, deadl
     report_worker_info(inner, with_db_deadline(write).await);
 }
 
-/// One periodic heartbeat: [`write_worker_info`] on the heartbeat loop's own `lease` connection rather than the pool,
-/// held to [`heartbeat_deadline`] with opening that connection included; see `Database::renew_worker_lease`.
+/// One periodic heartbeat: [`write_worker_info_within`] on the heartbeat loop's own `lease` connection rather than the
+/// pool, held to [`heartbeat_deadline`] with opening that connection included; see `Database::renew_worker_lease`.
 async fn renew_worker_info(inner: &Arc<WorkerInner>, lease: &mut LeaseConnection) {
     let Some((stats, intake)) = worker_info(inner) else {
         return;
