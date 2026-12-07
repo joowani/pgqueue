@@ -325,7 +325,6 @@ impl Sweeper {
                         queue = %self.database.name(), failures = self.failed_passes,
                         "released sweep leadership after consecutive failed passes"
                     );
-                    self.failed_passes = 0;
                     self.release().await;
                 }
             }
@@ -768,6 +767,7 @@ impl Sweeper {
     /// second; past that, or if it fails, the close still ends the session and frees the lock. The close is bounded
     /// too, past which the connection is dropped, which ends the session just the same.
     pub async fn release(&mut self) {
+        self.failed_passes = 0;
         if let Some(mut conn) = self.conn.take() {
             let unlock = sqlx::query("SELECT pg_advisory_unlock($1)").bind(self.database.sweep_lock_key());
             let _ = tokio::time::timeout(RELEASE_UNLOCK_TIMEOUT, unlock.execute(&mut conn)).await;
@@ -782,6 +782,7 @@ impl Sweeper {
     /// the server. The lock then goes once the server's keepalive gives up on
     /// the session, which [`ACQUIRE_LEADERSHIP_SQL`] bounds at about 30 seconds.
     async fn abandon(&mut self) {
+        self.failed_passes = 0;
         if let Some(conn) = self.conn.take() {
             let _ = tokio::time::timeout(RELEASE_CLOSE_TIMEOUT, conn.close()).await;
         }
@@ -879,13 +880,13 @@ impl Drop for LeadershipAcquisition {
     }
 }
 
-/// Closes `conn` without awaiting it. With a runtime to hand that is a graceful
-/// close; without one, dropping the connection closes its socket, which ends the
-/// session — and so releases its advisory lock — either way.
+/// Closes `conn` without awaiting it. With a runtime to hand that is a bounded
+/// graceful close; without one, dropping the connection closes its socket,
+/// which ends the session — and so releases its advisory lock — either way.
 fn close_in_background(conn: PgConnection) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            let _ = conn.close().await;
+            let _ = tokio::time::timeout(RELEASE_CLOSE_TIMEOUT, conn.close()).await;
         });
     }
 }
@@ -895,5 +896,29 @@ impl Drop for Sweeper {
         if let Some(conn) = self.conn.take() {
             close_in_background(conn);
         }
+    }
+}
+
+#[cfg(test)]
+mod sweeper_tests {
+    use super::*;
+    use crate::Queue;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_release_and_abandon_reset_failed_passes(pool: sqlx::PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
+        let mut sweeper = queue.sweeper();
+
+        assert!(sweeper.sweep().await.unwrap().leader);
+        sweeper.failed_passes = MAX_LEADER_SWEEP_FAILURES - 1;
+        sweeper.release().await;
+        assert!(!sweeper.is_leader());
+        assert_eq!(sweeper.failed_passes, 0);
+
+        assert!(sweeper.sweep().await.unwrap().leader);
+        sweeper.failed_passes = MAX_LEADER_SWEEP_FAILURES - 1;
+        sweeper.abandon().await;
+        assert!(!sweeper.is_leader());
+        assert_eq!(sweeper.failed_passes, 0);
     }
 }

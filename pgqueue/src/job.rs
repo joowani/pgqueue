@@ -99,7 +99,9 @@ pub(crate) fn retry_delay_for(retry_delay_ms: i64, backoff: &JobRetryBackoff, at
 /// keeps the error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobRetention {
-    /// Keep the row for this long after it finishes, then the sweeper purges it.
+    /// Keep the row for this long after it finishes (must be greater than zero;
+    /// use [`JobRetention::DeleteImmediately`] for zero retention), then the
+    /// sweeper purges it.
     For(Duration),
     /// Keep the row forever. Reused dedupe keys and cron schedules retain one
     /// row per occurrence, so high-frequency recurring jobs should normally
@@ -325,9 +327,22 @@ impl JobConfig {
             validate_nonzero_duration("job timeout", timeout)?;
         }
         if let JobRetention::For(ttl) = self.retention {
+            if ttl.is_zero() {
+                return Err(Error::Config(
+                    "job retention must be greater than zero; use JobRetention::DeleteImmediately for zero retention"
+                        .into(),
+                ));
+            }
             validate_duration("job retention", ttl)?;
         }
         if let JobRetention::For(ttl) = self.failed_retention {
+            if ttl.is_zero() {
+                return Err(Error::Config(
+                    "job failed retention must be greater than zero; use JobRetention::DeleteImmediately for zero \
+                     retention"
+                        .into(),
+                ));
+            }
             validate_duration("job failed retention", ttl)?;
         }
         validate_duration("job retry delay", self.retry_delay)?;
@@ -462,6 +477,16 @@ mod config_tests {
             ..JobConfig::default()
         };
         assert!(config.validate().is_err());
+        let config = JobConfig { retention: JobRetention::For(Duration::ZERO), ..JobConfig::default() };
+        assert!(config.validate().is_err());
+        let config = JobConfig { failed_retention: JobRetention::For(Duration::ZERO), ..JobConfig::default() };
+        assert!(config.validate().is_err());
+        let config = JobConfig {
+            retention: JobRetention::For(Duration::from_nanos(1)),
+            failed_retention: JobRetention::DeleteImmediately,
+            ..JobConfig::default()
+        };
+        assert!(config.validate().is_ok());
     }
 
     #[test]
