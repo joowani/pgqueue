@@ -132,7 +132,8 @@ different jobs.
 `Queue::enqueue_in` and `Queue::enqueue_batch_in` publish inside your own transaction, which holds each dedupe key's
 lock until it ends. Every such lock takes an entry of PostgreSQL's lock table, which all sessions on the server share,
 so one transaction may hold half of the table that `max_locks_per_transaction` × `max_connections` sizes, and at least
-1,000. Past that, a keyed publish fails with `Error::Config`; commit large keyed publishes in chunks.
+1,000. Beyond that limit, enqueuing a job with a dedupe key returns `Error::Config`. Split large batches across
+transactions.
 
 ## Cron Jobs
 
@@ -267,7 +268,7 @@ more restricted role, apply migrations as the owner of the `pgqueue` schema with
 same release, since the command applies every migration it carries:
 
 ```sh
-cargo install pgqueue --version =0.3.6 --locked
+cargo install pgqueue --version =0.3.7 --locked
 DATABASE_URL=postgres://schema_owner@localhost/app pgqueue-migrate
 ```
 

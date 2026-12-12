@@ -24,7 +24,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.package]
-version = "0.3.6"
+version = "0.3.7"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT"
@@ -40,13 +40,13 @@ hyper = { version = "1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 jiff = { version = "0.2.38", features = ["serde"] }
 jiff-sqlx = { version = "0.2.0", features = ["postgres"] }
-pgqueue-macros = { path = "pgqueue-macros", version = "=0.3.6" }
+pgqueue-macros = { path = "pgqueue-macros", version = "=0.3.7" }
 proc-macro-crate = "3.5.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 rand = "0.10.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sqlx = { version = "0.9.0", default-features = false, features = [
     "postgres",
     "runtime-tokio",
