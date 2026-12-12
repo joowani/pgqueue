@@ -2088,6 +2088,59 @@ mod lock_wait_bound_tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    async fn test_shutdown_reuses_a_busy_session_when_new_connections_are_refused(pool: PgPool) {
+        let options = pool.connect_options().as_ref().clone();
+        let shared = PgPoolOptions::new().max_connections(2).connect_with(options.clone()).await.unwrap();
+        let queue = Queue::builder("postgres://unused").pool(shared.clone()).connect().await.unwrap();
+        let database = queue.database();
+        let id = Uuid::now_v7();
+        let stats = serde_json::json!({});
+        database.write_worker_info(id, stats.clone(), None, Duration::from_secs(60), LeaseIntake::Open).await.unwrap();
+
+        // Leave one healthy session in use and an empty slot that PostgreSQL refuses to fill.
+        let held = shared.acquire().await.unwrap();
+        shared.acquire().await.unwrap().close().await.unwrap();
+        shared.set_connect_options(options.database(&format!("absent_{id}")));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut close = std::pin::pin!(database.stop_worker_intake(id, deadline));
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut close).await.is_err());
+        drop(held);
+        tokio::time::timeout_at(deadline, close).await.unwrap().unwrap();
+
+        let held = tokio::time::timeout_at(deadline, async {
+            loop {
+                if let Some(idle) = shared.try_acquire() {
+                    break idle;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut expire = std::pin::pin!(database.write_worker_lease_within(
+            id,
+            stats,
+            None,
+            Duration::ZERO,
+            LeaseIntake::Closed,
+            Duration::from_secs(1),
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut expire).await.is_err());
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), expire).await.unwrap().unwrap();
+
+        let retired = sqlx::query_scalar::<_, bool>(
+            "SELECT NOT accepting AND expires_at <= now() FROM pgqueue.workers WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(retired);
+        shared.close().await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn test_burst_schedule_cron_bounds_schedule_row_and_dedupe_lock_waits(pool: PgPool) {
         let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
         let database = queue.database();
@@ -4074,6 +4127,7 @@ impl Database {
         let query = self.worker_info_query(worker_id, stats, metadata, ttl, intake);
         let pooled = match self.pool.try_acquire() {
             Some(idle) => idle,
+            None if intake == LeaseIntake::Closed => self.acquire_for_shutdown().await?,
             None => self.pool.acquire().await?,
         };
         let mut connection = PoolConnectionGuard::new(pooled);
@@ -4210,6 +4264,26 @@ impl Database {
         .bind(intake.accepts_when_created())
     }
 
+    /// When a pool has a free slot but no idle session, SQLx tries to open a new connection. A refusal can then
+    /// lose both the intake close and the final expiry while healthy sessions are still finishing their work.
+    /// Give those sessions up to half a second to return, without opening more connections or extending the
+    /// caller's shutdown deadline.
+    async fn acquire_for_shutdown(&self) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+        let wait = self.pool.options().get_acquire_timeout().min(Duration::from_millis(500));
+        let until = tokio::time::Instant::now() + wait;
+        let error = match self.pool.acquire().await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => error,
+        };
+        while self.pool.size() > 0 && !self.pool.is_closed() && tokio::time::Instant::now() < until {
+            if let Some(idle) = self.pool.try_acquire() {
+                return Ok(idle);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err(error)
+    }
+
     /// Closes `worker_id`'s lease to new work, as a [`bounded_write`] whose wait for the lease row's lock ends on the
     /// server at `deadline`. Its callers give up on it at the same moment, and a write abandoned on the client alone
     /// stayed queued behind an outside lock on the row — an operator's `SELECT ... FOR UPDATE` — holding a pooled
@@ -4228,7 +4302,7 @@ impl Database {
         .bind(worker_id)
         .bind(&self.name);
         let bound = WriteDeadline { at: deadline, exceeded: INTAKE_CLOSE_DEADLINE_EXCEEDED };
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = PoolConnectionGuard::new(self.acquire_for_shutdown().await?);
         bounded_write(&mut connection, bound, None, async move |connection| query.execute(connection).await).await?;
         Ok(())
     }
