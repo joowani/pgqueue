@@ -21,8 +21,8 @@ use crate::dashboard::{
     DashboardRuntime, DashboardServer, DashboardServerConfig, bind_dashboard, wait_for_dashboard_exit,
 };
 use crate::database::{
-    CRON_PASS_DEADLINE_EXCEEDED, Database, DatabaseAbortClaim, DatabaseCronAuthority, DatabaseCronScheduleResult,
-    LeaseConnection, LeaseIntake, WriteDeadline,
+    CRON_PASS_DEADLINE_EXCEEDED, CronPass, Database, DatabaseAbortClaim, DatabaseCronAuthority,
+    DatabaseCronScheduleResult, FinalizeMode, LeaseConnection, LeaseIntake, WriteDeadline,
 };
 use crate::job::{
     CronDefinition, CronOptions, JobBuilder, JobContext, JobCronEntry, JobDefinition, JobError, JobErrorKind, JobRow,
@@ -46,7 +46,7 @@ const FINALIZE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// it anyway. A cooperative handler stops at its next `.await`, so this only
 /// bounds handlers that block their runtime thread.
 const ATTEMPT_ABORT_JOIN_GRACE: Duration = Duration::from_secs(1);
-/// How long a finalization try may run once `force_shutdown` has fired — both
+/// How long all finalization tries together may run once `force_shutdown` has fired, both
 /// for a force-stopped attempt entering `finalize` and for a try already in
 /// flight when `shutdown_grace` expires. Fits alongside
 /// [`ATTEMPT_ABORT_JOIN_GRACE`] inside [`HARD_SHUTDOWN_TIMEOUT`] so
@@ -112,16 +112,10 @@ const MAX_WORKER_CONCURRENCY: usize = 65_536;
 ///
 /// The bound sits well past sqlx's default 30s `acquire_timeout` for the same reason the dashboard's round bound does:
 /// a saturated pool spends that long before the query even starts, and a merely queued operation must not be read as a
-/// wedged one. Expiry is reported exactly like any other failed operation — every caller already survives those. It
-/// frees the loop, not the connection: sqlx returns a dropped operation's connection to the pool only after pinging it,
-/// and the ping first drains the abandoned reply, so a connection that will never answer keeps its pool slot until the
-/// operating system gives up on the socket.
-///
-/// A statement waiting on a row lock keeps its slot the same way, for as long as the lock's holder stays open, and that
-/// cost is per try, not per connection: the loops that retry a write — a finalization's tries, the lease heartbeat, a
-/// cron's reconciliation — parked one more connection per retry behind one operator's `SELECT ... FOR UPDATE`, until
-/// the pool was gone. Their retried writes therefore end their lock waits on the server at the same deadline (see
-/// `WriteDeadline`), and a reconciliation at a shorter one of its own (`CRON_RECONCILE_LOCK_WAIT`).
+/// wedged one. Expiry is reported like any other failed operation. A deadline alone can still leave the pool waiting
+/// for a reply because SQLx pings a connection before returning it to the pool. Guarded worker operations close
+/// cancelled connections and set a server-side lock timeout so a backend waiting on a table or row also gives up.
+/// Retries use the remaining operation deadline or a shorter lock timeout.
 const WORKER_DB_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs one worker database operation under [`WORKER_DB_OPERATION_TIMEOUT`].
@@ -1297,6 +1291,11 @@ impl Worker {
             concurrency = inner.concurrency, burst = inner.burst, "worker starting"
         );
         let mut cron_state = CronSchedulingState::default();
+        let period = if inner.burst {
+            inner.timers.schedule
+        } else {
+            schedule_interval(inner.timers.schedule, &inner.crons, Timestamp::now())
+        };
         if !inner.crons.is_empty() {
             // A burst exists to have bounded runtime, so its startup reconciliation gets the same `dequeue_timeout`
             // budget its other stalls get: each wedged operation is otherwise entitled to a whole
@@ -1310,7 +1309,7 @@ impl Worker {
             // conflict and disabled the cron, while `run_until` still returned `Ok`.
             cron_state.unreconciled.extend(inner.crons.iter().map(|entry| entry.dedupe_key.clone()));
             let reconcile = async {
-                let reconcile = reconcile_all_crons(&inner, &mut cron_state);
+                let reconcile = reconcile_all_crons(&inner, &mut cron_state, period);
                 match inner.burst.then_some(inner.dequeue_timeout).flatten() {
                     Some(budget) => {
                         let _ = tokio::time::timeout(budget, reconcile).await;
@@ -1419,7 +1418,7 @@ impl Worker {
             let timer_inner = inner.clone();
             let schedule_token = timer_token.clone();
             timer_tasks.spawn(async move {
-                schedule_loop(timer_inner, schedule_token, cron_holder_warned, cron_state).await;
+                schedule_loop(timer_inner, schedule_token, cron_holder_warned, cron_state, period).await;
                 "schedule loop"
             });
         }
@@ -2057,12 +2056,17 @@ struct WorkerIntake {
     demand: tokio::sync::Notify,
     /// Processors currently waiting for work — the fetcher's batch size.
     idle: AtomicUsize,
-    /// Monotonic demand and drain-proof generations. A burst processor can
+    /// Demand increases monotonically. A new fetch invalidates the last empty result. A burst processor can
     /// only drain after a valid underfilled fetch begun after its demand — one
     /// that either found nothing due, or spent the whole `dequeue_timeout`
     /// unable to claim what it did find.
     demand_generation: AtomicU64,
     drained_generation: AtomicU64,
+    /// Idle timeouts already observed by processors that have not yet taken a row or drained.
+    waiting_to_drain: AtomicUsize,
+    /// A capped burst can have its entire remaining budget reserved by idle processors.
+    /// A handler may publish more work or retry, invalidating an earlier empty fetch.
+    completion_generation: AtomicU64,
     /// Whether a dequeue sized by the current demand is in flight, from the
     /// snapshot that sized it until its rows are in the buffer. Both ends are
     /// under the buffer lock, as is a processor's decision to drain, which
@@ -2095,6 +2099,8 @@ impl WorkerIntake {
             idle: AtomicUsize::new(0),
             demand_generation: AtomicU64::new(0),
             drained_generation: AtomicU64::new(0),
+            waiting_to_drain: AtomicUsize::new(0),
+            completion_generation: AtomicU64::new(0),
             fetching: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             burst,
@@ -2121,7 +2127,12 @@ impl WorkerIntake {
     /// a drain is concluded only while no dequeue is in flight (see
     /// [`WorkerIntake::fetching`]): checked apart from that lock, the decision
     /// could interleave with the snapshot that counted this processor.
-    fn claim_or_drain(&self, generation: u64, deadline_elapsed: bool) -> Option<WorkerFetch> {
+    fn claim_or_drain(
+        &self,
+        generation: u64,
+        deadline_elapsed: bool,
+        budget: Option<&AtomicUsize>,
+    ) -> Option<WorkerFetch> {
         let mut buffer = self.lock_buffer();
         if self.stopping.load(Ordering::Acquire) {
             return None;
@@ -2132,9 +2143,14 @@ impl WorkerIntake {
         }
         if deadline_elapsed
             && !self.fetching.load(Ordering::Acquire)
-            && self.drained_generation.load(Ordering::Acquire) >= generation
+            && self.drained_generation.load(Ordering::Acquire)
+                >= generation.max(self.completion_generation.load(Ordering::Acquire))
         {
             self.idle.fetch_sub(1, Ordering::AcqRel);
+            // A peer finishing its job must see either this idle processor or its returned reservation.
+            if let Some(budget) = budget {
+                budget.fetch_add(1, Ordering::AcqRel);
+            }
             return Some(WorkerFetch::Drained);
         }
         None
@@ -2154,11 +2170,21 @@ impl WorkerIntake {
     /// it sized does.
     fn begin_fetch(&self) -> (usize, u64) {
         let buffer = self.lock_buffer();
+        let generation = self.demand_generation.load(Ordering::Acquire);
         let want = self.idle.load(Ordering::Acquire).saturating_sub(buffer.len());
+        // A ready notification can otherwise revoke every drain before another runtime
+        // thread observes it. Let expired waiters consume this result first. New demand
+        // or a handler completion invalidates it immediately, even without a notification.
+        if self.burst
+            && self.waiting_to_drain.load(Ordering::Acquire) != 0
+            && self.drained_generation.load(Ordering::Acquire) == generation
+        {
+            return (0, generation);
+        }
         if want > 0 {
             self.fetching.store(true, Ordering::Release);
         }
-        (want, self.demand_generation.load(Ordering::Acquire))
+        (want, generation)
     }
 
     /// Ends the fetch [`WorkerIntake::begin_fetch`] started: buffers what its
@@ -2184,11 +2210,15 @@ impl WorkerIntake {
     /// A burst worker still wakes every idle processor: one whose idle timeout
     /// has run out may be waiting on nothing but this fetch ending (see
     /// [`WorkerIntake::fetching`]), with no row of its own to be woken for.
-    fn end_fetch(&self, jobs: Vec<JobRow>) -> usize {
+    fn end_fetch(&self, jobs: Vec<JobRow>, drained: Option<u64>) -> usize {
         let fetched = jobs.len();
         {
             let mut buffer = self.lock_buffer();
             buffer.extend(jobs);
+            // Publish the classification with the rows before waking any processor.
+            if self.burst {
+                self.drained_generation.store(drained.unwrap_or(0), Ordering::Release);
+            }
             self.fetching.store(false, Ordering::Release);
         }
         if self.burst {
@@ -2199,16 +2229,6 @@ impl WorkerIntake {
             }
         }
         fetched
-    }
-
-    /// Records that a fetch sized by the demand at `generation` proved it
-    /// drained, and on a burst worker — the only kind whose processors ever act
-    /// on a proof — lets every idle processor re-check.
-    fn prove_drained(&self, generation: u64) {
-        self.drained_generation.fetch_max(generation, Ordering::AcqRel);
-        if self.burst {
-            self.refilled.notify_waiters();
-        }
     }
 
     fn withdraw_demand(&self) {
@@ -2282,7 +2302,7 @@ mod worker_intake_tests {
         assert!(intake.buffer.is_poisoned());
         // The processor must still receive the buffered, database-claimed row,
         // and taking it must keep the fetcher's demand snapshot coherent.
-        let job = intake.claim_or_drain(generation, false);
+        let job = intake.claim_or_drain(generation, false, None);
         assert!(matches!(job, Some(WorkerFetch::Job(_))), "a buffered, database-claimed job must remain claimable");
         assert_eq!(intake.begin_fetch(), (0, generation));
         // The fetcher must keep seeing new demand, not a permanent zero.
@@ -2292,10 +2312,10 @@ mod worker_intake_tests {
         // The fetcher must still buffer rows it dequeued, and shutdown must
         // still freeze intake so no buffered row can race from fetcher cleanup
         // into a processor.
-        assert_eq!(intake.end_fetch(vec![buffered_job()]), 1);
+        assert_eq!(intake.end_fetch(vec![buffered_job()], None), 1);
         intake.begin_shutdown();
         assert!(
-            intake.claim_or_drain(next_generation, true).is_none(),
+            intake.claim_or_drain(next_generation, true, None).is_none(),
             "intake must stop handing out jobs once shutdown began"
         );
         assert_eq!(intake.lock_buffer().len(), 1, "the frozen row stays buffered for the shutdown drain to requeue");
@@ -2315,25 +2335,28 @@ mod worker_intake_tests {
         // A new job is due and the fetcher's next dequeue counts this processor.
         assert_eq!(intake.begin_fetch(), (1, generation));
         assert!(
-            intake.claim_or_drain(generation, true).is_none(),
+            intake.claim_or_drain(generation, true, None).is_none(),
             "a processor counted by a dequeue still in flight must wait for it rather than drain"
         );
-        assert_eq!(intake.end_fetch(vec![buffered_job()]), 1);
-        assert!(matches!(intake.claim_or_drain(generation, true), Some(WorkerFetch::Job(_))));
+        assert_eq!(intake.end_fetch(vec![buffered_job()], None), 1);
+        assert!(matches!(intake.claim_or_drain(generation, true, None), Some(WorkerFetch::Job(_))));
         assert_eq!(intake.idle.load(Ordering::Acquire), 0);
 
-        // Idle again; a dequeue sized by the new demand comes back empty this time, which settles it.
+        // Idle again. Only a new, confirmed empty result can settle this demand.
         let generation = intake.register_demand();
         intake.drained_generation.fetch_max(generation, Ordering::AcqRel);
         assert_eq!(intake.begin_fetch(), (1, generation));
-        assert!(intake.claim_or_drain(generation, true).is_none());
-        assert_eq!(intake.end_fetch(Vec::new()), 0);
-        assert!(matches!(intake.claim_or_drain(generation, true), Some(WorkerFetch::Drained)));
+        assert!(intake.claim_or_drain(generation, true, None).is_none());
+        assert_eq!(intake.end_fetch(Vec::new(), None), 0);
+        // An empty batch can also mean a failed dequeue, a closed lease or locked work.
+        assert!(intake.claim_or_drain(generation, true, None).is_none(), "a prior empty fetch is stale");
+        intake.end_fetch(Vec::new(), Some(generation));
+        assert!(matches!(intake.claim_or_drain(generation, true, None), Some(WorkerFetch::Drained)));
         assert_eq!(intake.idle.load(Ordering::Acquire), 0, "a drained processor withdraws its demand");
         // Without its idle timeout elapsed, nothing ever drains.
         let generation = intake.register_demand();
         intake.drained_generation.fetch_max(generation, Ordering::AcqRel);
-        assert!(intake.claim_or_drain(generation, false).is_none());
+        assert!(intake.claim_or_drain(generation, false, None).is_none());
     }
 
     type Waiter<'a> = std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>;
@@ -2363,13 +2386,13 @@ mod worker_intake_tests {
     fn test_a_continuous_fetch_wakes_one_idle_processor_per_row() {
         let intake = WorkerIntake::new(false);
         let mut waiters = idle_processors(&intake, 64);
-        assert_eq!(intake.end_fetch(vec![buffered_job()]), 1);
+        assert_eq!(intake.end_fetch(vec![buffered_job()], None), 1);
         assert_eq!(woken(&mut waiters), 1, "one buffered row is work for one idle processor");
         drop(waiters);
 
         let mut waiters = idle_processors(&intake, 64);
-        assert_eq!(intake.end_fetch(Vec::new()), 0);
-        intake.prove_drained(intake.register_demand());
+        assert_eq!(intake.end_fetch(Vec::new(), None), 0);
+        intake.end_fetch(Vec::new(), Some(intake.register_demand()));
         assert_eq!(
             woken(&mut waiters),
             0,
@@ -2378,7 +2401,7 @@ mod worker_intake_tests {
         drop(waiters);
 
         let mut waiters = idle_processors(&intake, 64);
-        assert_eq!(intake.end_fetch(vec![buffered_job(), buffered_job(), buffered_job()]), 3);
+        assert_eq!(intake.end_fetch(vec![buffered_job(), buffered_job(), buffered_job()], None), 3);
         assert_eq!(woken(&mut waiters), 3);
     }
 
@@ -2390,37 +2413,106 @@ mod worker_intake_tests {
         let intake = WorkerIntake::new(true);
         let generation = intake.register_demand();
         // An earlier fetch found nothing due; a newer one, which counted this processor, is still in flight.
-        intake.prove_drained(generation);
+        intake.end_fetch(Vec::new(), Some(generation));
         assert_eq!(intake.begin_fetch(), (1, generation));
         let mut waiters = idle_processors(&intake, 8);
-        assert!(intake.claim_or_drain(generation, true).is_none(), "the fetch in flight must be waited out");
-        assert_eq!(intake.end_fetch(Vec::new()), 0);
+        assert!(intake.claim_or_drain(generation, true, None).is_none(), "the fetch in flight must be waited out");
+        assert_eq!(intake.end_fetch(Vec::new(), None), 0);
         assert_eq!(woken(&mut waiters), 8, "the fetch's end is what a processor waiting to drain waits for");
-        assert!(matches!(intake.claim_or_drain(generation, true), Some(WorkerFetch::Drained)));
+        assert!(intake.claim_or_drain(generation, true, None).is_none());
+        intake.end_fetch(Vec::new(), Some(generation));
+        assert!(matches!(intake.claim_or_drain(generation, true, None), Some(WorkerFetch::Drained)));
         drop(waiters);
 
         let mut waiters = idle_processors(&intake, 8);
-        intake.prove_drained(intake.register_demand());
+        intake.end_fetch(Vec::new(), Some(intake.register_demand()));
         assert_eq!(woken(&mut waiters), 8, "and so is a drain proof");
+        // Simulate the fetcher winning the race against the woken processor on another thread.
+        intake.waiting_to_drain.store(1, Ordering::Release);
+        assert_eq!(intake.begin_fetch().0, 0, "a hint revoked the proof before an expired waiter ran");
+        let new_generation = intake.register_demand();
+        assert_eq!(intake.begin_fetch(), (2, new_generation), "new demand must be serviced");
+    }
+
+    #[derive(Clone, Copy)]
+    struct NoopJob;
+    impl JobType for NoopJob {
+        type Args = ();
+        type Output = ();
+        const NAME: &'static str = "noop";
+        fn config() -> crate::JobConfig {
+            crate::JobConfig::default()
+        }
+        fn erased() -> TypeErasedJobHandler {
+            TypeErasedJobHandler::new::<Self>(|_| Box::pin(async { Ok(serde_json::json!(null)) }))
+        }
+    }
+    impl JobDefinition for NoopJob {}
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_burst_processor_can_drain_between_queued_notifications(pool: sqlx::PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
+        let worker = Worker::builder(queue.clone())
+            .register_job(NoopJob)
+            .burst(true)
+            .dequeue_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        queue.consumer(worker.id()).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
+        let intake = Arc::new(WorkerIntake::new(true));
+        let generation = intake.register_demand();
+        let (hints, wakeup) = broadcast::channel(16);
+        // Enqueues outside the priority range can leave hints ready at the end of every empty fetch.
+        for _ in 0..16 {
+            hints.send(()).unwrap();
+        }
+        let mut fetcher = std::pin::pin!(fetch_loop(worker.inner, intake.clone(), CancellationToken::new(), wakeup));
+        for _ in 0..2 {
+            let refill = intake.refilled.notified();
+            tokio::pin!(refill);
+            refill.as_mut().enable();
+            tokio::select! {
+                biased;
+                result = &mut fetcher => panic!("fetcher exited early: {result:?}"),
+                _ = &mut refill => assert!(!intake.fetching.load(Ordering::Acquire)),
+            }
+        }
+        assert!(hints.is_empty(), "one follow-up fetch should cover all queued hints, {} left", hints.len());
+        assert!(matches!(intake.claim_or_drain(generation, true, None), Some(WorkerFetch::Drained)));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_swept_last_attempt_keeps_an_operator_abort_that_wins_before_finish(pool: sqlx::PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let worker = Worker::builder(queue.clone()).register_job(NoopJob).build().unwrap();
+        queue.consumer(worker.id()).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
+        queue.enqueue_raw(crate::JobRequest::new("noop", Value::Null)).await.unwrap();
+        let claimed = queue.database().dequeue_consumer(1, worker.id()).await.unwrap().remove(0);
+        sqlx::query("UPDATE pgqueue.jobs SET status = 'aborting', error = 'swept', result = $2 WHERE id = $1")
+            .bind(claimed.id)
+            .bind(crate::sweeper::swept_marker())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let reason = OnceLock::from(WorkerAbortReason::Swept);
+        assert!(queue.abort_job(claimed.id, "operator said stop").await.unwrap());
+        try_finalize(
+            &worker.inner,
+            &claimed,
+            &WorkerAttemptResult::Cancelled,
+            &reason,
+            &CancellationToken::new(),
+            FinalizeMode::First,
+        )
+        .await
+        .unwrap();
+        let row = queue.fetch_job(claimed.id).await.unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Aborted);
+        assert_eq!(row.error.as_deref(), Some("operator said stop"));
     }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn test_finish_fetcher_shutdown_drains_buffered_rows_when_fetcher_exited_early(pool: sqlx::PgPool) {
-        #[derive(Clone, Copy)]
-        struct NoopJob;
-        impl JobType for NoopJob {
-            type Args = ();
-            type Output = ();
-            const NAME: &'static str = "noop";
-            fn config() -> crate::JobConfig {
-                crate::JobConfig::default()
-            }
-            fn erased() -> TypeErasedJobHandler {
-                TypeErasedJobHandler::new::<Self>(|_| Box::pin(async { Ok(serde_json::json!(null)) }))
-            }
-        }
-        impl JobDefinition for NoopJob {}
-
         let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
         let crate::EnqueueResult::Enqueued(id) =
             queue.enqueue_raw(crate::JobRequest::new("noop", serde_json::json!({}))).await.unwrap()
@@ -2510,8 +2602,16 @@ async fn fetch_loop(
             // Ended before anything below can await or return, whatever the dequeue did: the claimed rows enter
             // shared state at once, which keeps task cancellation lossless, and a processor waiting on this fetch
             // to decide whether it may drain is released.
-            let fetched =
-                intake.end_fetch(dequeue.as_mut().map(|batch| std::mem::take(&mut batch.jobs)).unwrap_or_default());
+            let drained = dequeue.as_ref().is_ok_and(|batch| {
+                batch.intake_open
+                    && batch.jobs.len() < want
+                    && (!batch.work_available
+                        || (batch.jobs.is_empty()
+                            && batch.quarantined == 0
+                            && budget_spent(unclaimable_budget, unclaimable_since)))
+            });
+            let jobs = dequeue.as_mut().map(|batch| std::mem::take(&mut batch.jobs)).unwrap_or_default();
+            let fetched = intake.end_fetch(jobs, drained.then_some(demand_generation));
             if let Ok(batch) = &dequeue {
                 inner.health.recovered(WorkerComponent::Dequeue);
                 failing_since = None;
@@ -2525,7 +2625,6 @@ async fn fetch_loop(
                     retry_max_ms = DEQUEUE_RETRY_INITIAL_MAX_MS;
                     unclaimable_since = None;
                     intake_closed_since = None;
-                    intake.prove_drained(demand_generation);
                     break;
                 }
                 // Every row the claim took was unreadable and failed in its transaction. That emptied the batch the way
@@ -2575,12 +2674,8 @@ async fn fetch_loop(
                     // idle `dequeue_timeout` on top before it acts on this, so
                     // nothing here shortens the patience that was configured.
                     intake_closed_since = None;
-                    let since = *unclaimable_since.get_or_insert_with(tokio::time::Instant::now);
-                    if unclaimable_budget.is_some_and(|budget| since.elapsed() >= budget) {
-                        intake.prove_drained(demand_generation);
-                        break;
-                    }
-                    if retry_max_ms >= DEQUEUE_RETRY_MAX_MS {
+                    unclaimable_since.get_or_insert_with(tokio::time::Instant::now);
+                    if drained || retry_max_ms >= DEQUEUE_RETRY_MAX_MS {
                         break;
                     }
                     if !wait_for_dequeue_retry(&stop, retry_max_ms).await {
@@ -2635,7 +2730,7 @@ async fn fetch_loop(
                     }
                     break;
                 }
-                Ok(result) => {
+                Ok(_) => {
                     retry_max_ms = DEQUEUE_RETRY_INITIAL_MAX_MS;
                     unclaimable_since = None;
                     intake_closed_since = None;
@@ -2646,8 +2741,7 @@ async fn fetch_loop(
                         drain_on_shutdown(&inner, &intake).await;
                         return None;
                     }
-                    if fetched < want && !result.work_available {
-                        intake.prove_drained(demand_generation);
+                    if drained {
                         break;
                     }
                 }
@@ -2685,6 +2779,11 @@ async fn fetch_loop(
                 }
             }
         }
+        // When other priorities keep producing notifications, the select below can always be ready.
+        // Let idle processors act on the empty fetch before the next one invalidates it.
+        if intake.burst && intake.drained_generation.load(Ordering::Acquire) != 0 {
+            tokio::task::yield_now().await;
+        }
         // A burst budget is only checked after a dequeue, so a running one cuts the wait short at its expiry: with a
         // `poll_interval` longer than `dequeue_timeout`, the burst otherwise ended a poll interval late, not on budget.
         // Only an expiry still ahead counts. The arms above fetch again at once for one that passes during their own
@@ -2706,7 +2805,13 @@ async fn fetch_loop(
                 drain_on_shutdown(&inner, &intake).await;
                 return None;
             }
-            _ = wakeup.recv() => {}
+            _ = wakeup.recv() => {
+                // One new snapshot covers all hints already delivered. Keep any that arrive
+                // after this point so a commit during the next claim still prompts a fetch.
+                if !wakeup.is_empty() {
+                    wakeup = wakeup.resubscribe();
+                }
+            }
             _ = intake.demand.notified() => {}
             _ = tokio::time::sleep_until(next_poll) => {}
         }
@@ -2813,54 +2918,56 @@ async fn refresh_fetcher_lease(inner: &Arc<WorkerInner>) {
     }
 }
 
+/// Give every pending shutdown write a turn, even on a one-connection pool. Bound the
+/// server lock wait separately so the rest of the operation retains its network deadline.
+fn shutdown_write(at: tokio::time::Instant, pending: usize) -> FinalizeMode {
+    let share = DRAIN_SHUTDOWN_ROW_TIMEOUT / u32::try_from(pending.max(1)).unwrap_or(u32::MAX);
+    FinalizeMode::Bounded {
+        deadline: WriteDeadline { at, exceeded: DB_OPERATION_DEADLINE_EXCEEDED },
+        lock_limit: share.clamp(Duration::from_millis(1), Duration::from_secs(1)),
+    }
+}
+
 /// Requeues buffered-but-unclaimed jobs when the worker stops taking work.
 ///
-/// Each write is held to [`DRAIN_SHUTDOWN_ROW_TIMEOUT`], on the server as well, and a row whose write fails goes to the
-/// back of the buffer. Bounding each write strictly inside [`HARD_SHUTDOWN_TIMEOUT`] keeps one locked front row from
-/// consuming the entire fetcher shutdown window and leaving every unlocked row behind it `running` for the sweeper
-/// (which recovers without the refund), while still giving a multi-round-trip bounded write enough room on
-/// high-latency links.
+/// Share the lock budget across all pending rows. Give each write its own network deadline
+/// so a large buffer does not shorten it below the time needed for an uncontended round trip.
 async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
-    let step = || WriteDeadline {
-        at: tokio::time::Instant::now() + DRAIN_SHUTDOWN_ROW_TIMEOUT,
-        exceeded: DB_OPERATION_DEADLINE_EXCEEDED,
-    };
     loop {
-        // Take the row rather than cloning it: these carry full payloads, and
-        // shutdown is the worst moment to allocate a copy per iteration.
-        let Some(job) = intake.lock_buffer().pop_front() else {
+        let pending = intake.lock_buffer().len();
+        if pending == 0 {
             return;
-        };
-        let bound = step();
-        let requeued = inner.database.requeue_shutdown(&job, "cancelled", Some(bound));
-        let settled = match with_db_deadline_at(bound.at, requeued).await {
-            Ok(true) => true,
-            Ok(false) => {
-                let bound = step();
-                let aborted = inner.database.finish(&job, JobStatus::Aborted, None, None, Some(bound));
-                match with_db_deadline_at(bound.at, aborted).await {
-                    Ok(true) => {
-                        inner.counters.record_abort();
-                        true
-                    }
-                    Ok(false) => true,
-                    Err(error) => {
-                        tracing::error!(
-                            job.id = %job.id,
-                            %error,
-                            "failed to finalize aborted buffered job during shutdown"
-                        );
-                        false
-                    }
+        }
+        for _ in 0..pending {
+            // Take the row rather than cloning it: these carry full payloads, and
+            // shutdown is the worst moment to allocate a copy per iteration.
+            let Some(job) = intake.lock_buffer().pop_front() else {
+                return;
+            };
+            let deadline = tokio::time::Instant::now() + DRAIN_SHUTDOWN_ROW_TIMEOUT;
+            let requeued = inner.database.requeue_shutdown(&job, "cancelled", shutdown_write(deadline, pending));
+            match with_db_deadline_at(deadline, requeued).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(job.id = %job.id, %error, "failed to requeue buffered job during shutdown");
+                    intake.lock_buffer().push_back(job);
+                    continue;
                 }
             }
-            Err(error) => {
-                tracing::error!(job.id = %job.id, %error, "failed to requeue buffered job during shutdown");
-                false
+            let deadline = tokio::time::Instant::now() + DRAIN_SHUTDOWN_ROW_TIMEOUT;
+            let aborted =
+                inner.database.finish(&job, JobStatus::Aborted, None, None, shutdown_write(deadline, pending));
+            match with_db_deadline_at(deadline, aborted).await {
+                Ok(true) => inner.counters.record_abort(),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(job.id = %job.id, %error, "failed to finalize aborted buffered job during shutdown");
+                    intake.lock_buffer().push_back(job);
+                }
             }
-        };
-        if !settled {
-            intake.lock_buffer().push_back(job);
+        }
+        if !intake.lock_buffer().is_empty() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -2873,21 +2980,44 @@ async fn processor_loop(
     cooperative_shutdown: CancellationToken,
     force_shutdown: CancellationToken,
 ) -> Result<(), Error> {
+    let mut processed = false;
     loop {
-        // Burst cap: reserve budget BEFORE fetching so `concurrency`
-        // processors can't all slip past the check together.
-        if inner.burst_budget.as_ref().is_some_and(|budget| {
-            budget.try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| remaining.checked_sub(1)).is_err()
-        }) {
-            return Ok(());
+        if let Some(budget) = &inner.burst_budget {
+            // Reserve before fetching. Serialize with a draining peer's return of unused budget.
+            let _buffer = intake.lock_buffer();
+            if budget.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err() {
+                if processed && intake.idle.load(Ordering::Acquire) > 0 {
+                    // A peer holds the remaining reservation. Require a fresh look after this
+                    // handler, even if its retry or child enqueue did not reach LISTEN.
+                    let generation = intake.demand_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    intake.completion_generation.store(generation, Ordering::Release);
+                    intake.demand.notify_one();
+                }
+                return Ok(());
+            }
         }
         match next_job(&inner, &intake, &stop).await {
-            WorkerFetch::Job(job) => process(&inner, *job, &cooperative_shutdown, &force_shutdown).await?,
+            WorkerFetch::Job(job) => {
+                process(&inner, *job, &cooperative_shutdown, &force_shutdown).await?;
+                processed = true;
+            }
             WorkerFetch::Stop => return Ok(()),
             WorkerFetch::Drained => {
                 tracing::debug!(worker.id = %inner.id, "processor drained");
                 return Ok(());
             }
+        }
+    }
+}
+
+/// A hint may have arrived while the fetcher was waiting for the last expired
+/// processor. Wake it even if that processor's task was cancelled.
+struct DrainWaiter<'a>(&'a WorkerIntake);
+
+impl Drop for DrainWaiter<'_> {
+    fn drop(&mut self) {
+        if self.0.waiting_to_drain.fetch_sub(1, Ordering::AcqRel) == 1 && self.0.idle.load(Ordering::Acquire) != 0 {
+            self.0.demand.notify_one();
         }
     }
 }
@@ -2902,7 +3032,7 @@ async fn next_job(inner: &Arc<WorkerInner>, intake: &WorkerIntake, stop: &Cancel
     // buffer check and the wait can't be missed.
     let demand_generation = intake.register_demand();
     intake.demand.notify_one();
-    let mut deadline_elapsed = false;
+    let mut draining = None;
     let refill = intake.refilled.notified();
     // Made once for the whole idle period, not once per wakeup: the token's
     // waiter, the in-memory re-check fallback (the fetcher owns all DB
@@ -2920,22 +3050,21 @@ async fn next_job(inner: &Arc<WorkerInner>, intake: &WorkerIntake, stop: &Cancel
         if stop.is_cancelled() {
             break WorkerFetch::Stop;
         }
-        if let Some(fetch) = intake.claim_or_drain(demand_generation, deadline_elapsed) {
+        if let Some(fetch) = intake.claim_or_drain(demand_generation, draining.is_some(), inner.burst_budget.as_ref()) {
             break fetch;
         }
         tokio::select! {
             _ = &mut stopped => break WorkerFetch::Stop,
             _ = &mut refill => refill.set(intake.refilled.notified()),
             _ = &mut recheck => recheck.as_mut().reset(tokio::time::Instant::now() + inner.poll_interval),
-            _ = &mut idle_timeout, if deadline.is_some() && !deadline_elapsed => deadline_elapsed = true,
+            _ = &mut idle_timeout, if deadline.is_some() && draining.is_none() => {
+                intake.waiting_to_drain.fetch_add(1, Ordering::AcqRel);
+                draining = Some(DrainWaiter(intake));
+            }
         }
     };
-    if !matches!(result, WorkerFetch::Job(_)) {
-        // `claim_or_drain` withdrew a drained processor's demand already, under the lock it decided under.
-        if matches!(result, WorkerFetch::Stop) {
-            intake.withdraw_demand();
-        }
-        // A processor that exits without taking a job returns its burst budget.
+    if matches!(result, WorkerFetch::Stop) {
+        intake.withdraw_demand();
         if let Some(budget) = &inner.burst_budget {
             budget.fetch_add(1, Ordering::AcqRel);
         }
@@ -3196,24 +3325,39 @@ async fn finalize(
     let burst_budget = inner.burst.then_some(inner.dequeue_timeout).flatten();
     let mut failing_since: Option<tokio::time::Instant> = None;
     let mut failure = FinalizeFailure { inner, counted: false };
+    let mut force_deadline = None;
     loop {
         let forced = force_shutdown.is_cancelled();
         let now = tokio::time::Instant::now();
         let deadline = if forced {
-            now + inner.finalize_deadline.min(FORCE_SHUTDOWN_FINALIZE_TIMEOUT)
+            let cap = *force_deadline.get_or_insert(now + FORCE_SHUTDOWN_FINALIZE_TIMEOUT);
+            if now >= cap {
+                return Ok(WorkerProcessResult::Unconfirmed);
+            }
+            (now + inner.finalize_deadline).min(cap)
         } else if let Some(&grace) = inner.shutdown_grace_deadline.get() {
             (now + inner.finalize_deadline).min(grace.max(now) + FORCE_SHUTDOWN_FINALIZE_TIMEOUT)
         } else {
             now + inner.finalize_deadline
         };
-        // A retry's writes end their lock waits on the server at the deadline it is abandoned at, so retrying behind a
-        // row lock — an operator's `SELECT ... FOR UPDATE` left open, say — leaves behind no statement still queued
-        // there to keep its connection, as every try abandoned on the client alone did, one more per retry, until the
-        // worker's pool was gone. Tries started during shutdown bound their first try too so force-stopped or
-        // grace-window writes finish their server lock wait inside `HARD_SHUTDOWN_TIMEOUT`. Outside shutdown, the
-        // first try keeps the hot path's single round trip per write; see `Database::finish`.
-        let bound = (failing_since.is_some() || forced || cooperative_shutdown.is_cancelled())
-            .then_some(WriteDeadline { at: deadline, exceeded: DB_OPERATION_DEADLINE_EXCEEDED });
+        // A row lock must leave other processors a chance to use even a one-connection pool between retries.
+        // A shutdown or retry also needs its tighter deadline on the server.
+        let grace_left = inner.shutdown_grace_deadline.get().map(|at| at.saturating_duration_since(now));
+        let bound = if forced
+            || (cooperative_shutdown.is_cancelled() && grace_left.is_none_or(|left| left <= DRAIN_SHUTDOWN_ROW_TIMEOUT))
+        {
+            // In-flight attempts finalize concurrently. Split the budget across the writes
+            // that must share each connection. Buffered refunds run serially and use the full count.
+            let slots = inner.database.pool().options().get_max_connections().max(1) as usize;
+            shutdown_write(deadline, lock_inflight(&inner.inflight).len().div_ceil(slots))
+        } else if failing_since.is_some() || cooperative_shutdown.is_cancelled() {
+            FinalizeMode::Bounded {
+                deadline: WriteDeadline { at: deadline, exceeded: DB_OPERATION_DEADLINE_EXCEEDED },
+                lock_limit: Duration::from_secs(1),
+            }
+        } else {
+            FinalizeMode::First
+        };
         let attempt = try_finalize(inner, job, &end, abort_reason, cooperative_shutdown, bound);
         let outcome = if forced {
             with_db_deadline_at(deadline, attempt).await
@@ -3222,8 +3366,9 @@ async fn finalize(
             tokio::select! {
                 result = with_db_deadline_at(deadline, &mut attempt) => result,
                 _ = force_shutdown.cancelled() => {
-                    let cap = deadline.min(tokio::time::Instant::now() + FORCE_SHUTDOWN_FINALIZE_TIMEOUT);
-                    with_db_deadline_at(cap, attempt).await
+                    let cap = tokio::time::Instant::now() + FORCE_SHUTDOWN_FINALIZE_TIMEOUT;
+                    force_deadline = Some(cap);
+                    with_db_deadline_at(deadline.min(cap), attempt).await
                 }
             }
         };
@@ -3242,8 +3387,16 @@ async fn finalize(
                 // ordinary "the row moved on" path never lands here.
                 failure.failed(&error);
                 if force_shutdown.is_cancelled() {
-                    tracing::warn!(%error, "failed to finalize job during forced shutdown");
-                    return Ok(WorkerProcessResult::Unconfirmed);
+                    // A short lock timeout gives other jobs a turn at the pool. Retry within
+                    // the original force window, even if force arrived during a prior try.
+                    let now = tokio::time::Instant::now();
+                    let cap = *force_deadline.get_or_insert(now + FORCE_SHUTDOWN_FINALIZE_TIMEOUT);
+                    if now >= cap || matches!(error, Error::Db(sqlx::Error::PoolClosed) | Error::Config(_)) {
+                        tracing::warn!(%error, "failed to finalize job during forced shutdown");
+                        return Ok(WorkerProcessResult::Unconfirmed);
+                    }
+                    tokio::time::sleep_until(cap.min(now + Duration::from_millis(100))).await;
+                    continue;
                 }
                 let since = *failing_since.get_or_insert_with(tokio::time::Instant::now);
                 if !cooperative_shutdown.is_cancelled() && burst_budget.is_some_and(|budget| since.elapsed() >= budget)
@@ -3259,7 +3412,7 @@ async fn finalize(
                 };
                 tokio::select! {
                     biased;
-                    _ = force_shutdown.cancelled() => return Ok(WorkerProcessResult::Unconfirmed),
+                    _ = force_shutdown.cancelled() => continue,
                     _ = tokio::time::sleep(pause) => {}
                 }
             }
@@ -3310,14 +3463,14 @@ impl Drop for FinalizeFailure<'_> {
     }
 }
 
-/// One try at recording `end`. `bound` is set for retries and for tries started during shutdown; see [`finalize`].
+/// One try at recording `end` under the lock policy chosen by [`finalize`].
 async fn try_finalize(
     inner: &Arc<WorkerInner>,
     job: &JobRow,
     end: &WorkerAttemptResult,
     abort_reason: &OnceLock<WorkerAbortReason>,
     cooperative_shutdown: &CancellationToken,
-    bound: Option<WriteDeadline>,
+    bound: FinalizeMode,
 ) -> Result<WorkerProcessResult, Error> {
     let database = &inner.database;
     match end {
@@ -3423,7 +3576,10 @@ async fn try_finalize(
                     }
                 };
                 let error = JobError::new(JobErrorKind::Aborted, reason);
-                match database.finish(job, JobStatus::Aborted, None, Some(reason), bound).await {
+                // The operator can take over a sweep request between the abort poll and this write.
+                // Preserve the current reason under the row lock, including a still-current sweep marker.
+                let stored = (!matches!(abort_reason, WorkerAbortReason::Swept)).then_some(reason);
+                match database.finish(job, JobStatus::Aborted, None, stored, bound).await {
                     Ok(true) => Ok(WorkerProcessResult::Aborted(error)),
                     Ok(false) => Ok(WorkerProcessResult::Unconfirmed),
                     Err(db_error) => Err(db_error),
@@ -3467,7 +3623,7 @@ async fn finish_with_swept_fallback(
     result: Option<Value>,
     error: Option<&str>,
     process_result: WorkerProcessResult,
-    bound: Option<WriteDeadline>,
+    bound: FinalizeMode,
 ) -> Result<WorkerProcessResult, Error> {
     // `Database::finish` already lets a handler complete through a sweeper's
     // grace window while never overwriting a user-requested abort.
@@ -3483,7 +3639,7 @@ async fn retry_swept_or_refuse(
     job: &JobRow,
     error: JobError,
     stored_error: Option<&str>,
-    bound: Option<WriteDeadline>,
+    bound: FinalizeMode,
 ) -> Result<WorkerProcessResult, Error> {
     match database.retry_swept(job, stored_error, bound).await {
         Ok(true) => Ok(WorkerProcessResult::Retried(error)),
@@ -3495,7 +3651,7 @@ async fn retry_swept_or_refuse(
 async fn finish_aborted_fallback(
     database: &Database,
     job: &JobRow,
-    bound: Option<WriteDeadline>,
+    bound: FinalizeMode,
 ) -> Result<WorkerProcessResult, Error> {
     let aborted = JobError::new(JobErrorKind::Aborted, "abort requested during attempt");
     match database.finish(job, JobStatus::Aborted, None, None, bound).await {
@@ -3512,9 +3668,17 @@ async fn swept_retry_refusal_result(
     database: &Database,
     job: &JobRow,
     retry_error: JobError,
-    bound: Option<WriteDeadline>,
+    bound: FinalizeMode,
 ) -> Result<WorkerProcessResult, Error> {
-    match database.job(job.id).await {
+    // The retry was refused. Only its attempt number, status and any abort reason matter here.
+    // A SQL writer can have changed the documents since the claim, even to values this worker cannot decode.
+    let deadline = match bound {
+        FinalizeMode::Bounded { deadline, lock_limit } => {
+            Some(deadline.at.min(tokio::time::Instant::now() + lock_limit))
+        }
+        _ => None,
+    };
+    match database.job_outcome(job.id, false, deadline).await {
         Ok(Some(current))
             if current.attempts > job.attempts || matches!(current.status, JobStatus::Queued | JobStatus::Running) =>
         {
@@ -3668,6 +3832,18 @@ fn schedule_interval(configured: Duration, crons: &[JobCronEntry], now: jiff::Ti
         .fold(configured, Duration::min)
 }
 
+// A writer may hold many keys at once. Where another cron could miss its grace, share at most
+// one polling period of lock waits across startup or a whole pass, including reconciliation.
+// Divide the server wait itself. Time spent on earlier network round trips must not
+// leave every later key subject to a one-millisecond timeout.
+fn cron_lock_share(period: Duration, count: usize, registered: usize) -> Duration {
+    let budget = Duration::from_millis(500);
+    if registered <= 1 {
+        return budget;
+    }
+    (budget.min(period) / u32::try_from(count.max(1)).unwrap_or(u32::MAX)).max(Duration::from_millis(1))
+}
+
 /// Advances durable cron cursors. Schedule rows are the authority; local
 /// entries only act when their revision and canonical definition still match.
 async fn schedule_loop(
@@ -3675,8 +3851,8 @@ async fn schedule_loop(
     token: CancellationToken,
     mut holder_warned: HashSet<String>,
     mut state: CronSchedulingState,
+    period: Duration,
 ) {
-    let period = schedule_interval(inner.timers.schedule, &inner.crons, jiff::Timestamp::now());
     if period < inner.timers.schedule {
         tracing::warn!(
             worker.id = %inner.id,
@@ -3702,7 +3878,7 @@ async fn schedule_loop(
             _ = token.cancelled() => return,
             outcome = tokio::time::timeout(
                 WORKER_DB_OPERATION_TIMEOUT,
-                schedule_crons_once(&inner, &mut holder_warned, &mut state, None, None),
+                schedule_crons_once(&inner, &mut holder_warned, &mut state, None, period),
             ) => {
                 if !matches!(outcome, Ok(Some(_))) {
                     inner.health.failed(WorkerComponent::Scheduler, &CRON_PASS_DEADLINE_EXCEEDED);
@@ -3773,7 +3949,7 @@ async fn schedule_burst_crons(
         let pass_deadline = tokio::time::Instant::now() + WORKER_DB_OPERATION_TIMEOUT;
         let outcome = match tokio::time::timeout_at(
             pass_deadline,
-            schedule_crons_once(inner, holder_warned, state, Some(through), Some(pass_deadline)),
+            schedule_crons_once(inner, holder_warned, state, Some((through, pass_deadline)), inner.timers.schedule),
         )
         .await
         {
@@ -3856,8 +4032,26 @@ impl CronSchedulingState {
 /// permanent state after an unsafe rollback. Both supersession and rejected
 /// definitions therefore degrade `Scheduler` health while ordinary jobs keep
 /// flowing.
-async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulingState) {
-    reconcile_crons_into(inner, state, None).await;
+async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulingState, period: Duration) {
+    // An unchanged registry should not make every restarting worker upsert every key.
+    // Bound the size of the JSONB arrays. A failed precheck leaves the regular path intact.
+    if !inner.burst && inner.crons.len() > 1 {
+        for entries in inner.crons.chunks(32) {
+            match with_db_deadline(inner.database.matching_crons(entries)).await {
+                Ok(keys) => {
+                    for key in keys {
+                        state.unreconciled.remove(&key);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "could not check stored cron definitions");
+                    break;
+                }
+            }
+        }
+    }
+    let lock_wait = (!inner.burst).then(|| cron_lock_share(period, state.unreconciled.len(), inner.crons.len()));
+    reconcile_crons_into(inner, state, lock_wait).await;
     let failures = state.failures();
     if failures.is_empty() {
         inner.health.recovered(WorkerComponent::Scheduler);
@@ -3866,16 +4060,12 @@ async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulin
     }
 }
 
-/// Reconciles the registered crons — all of them, or only `retry_keys` when the
-/// scheduling loop is retrying earlier failures — recording the outcome in
-/// `state`. Leaves health alone; the caller owns that.
-async fn reconcile_crons_into(
-    inner: &Arc<WorkerInner>,
-    state: &mut CronSchedulingState,
-    retry_keys: Option<&HashSet<String>>,
-) {
-    let selected = || inner.crons.iter().filter(|entry| retry_keys.is_none_or(|keys| keys.contains(&entry.dedupe_key)));
-    for entry in selected() {
+/// Reconciles pending crons, leaving health reporting to the caller.
+async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronSchedulingState, lock_wait: Option<Duration>) {
+    for entry in &inner.crons {
+        if !state.unreconciled.contains(&entry.dedupe_key) {
+            continue;
+        }
         // One clock reading per entry. `reconcile_cron` is a round trip of its
         // own, so a reading shared across the loop is already stale by the time
         // a large registry reaches its last entries — and a cursor computed
@@ -3899,7 +4089,7 @@ async fn reconcile_crons_into(
                 continue;
             }
         };
-        let reconciled = with_db_deadline(inner.database.reconcile_cron(entry, now)).await;
+        let reconciled = with_db_deadline(inner.database.reconcile_cron(entry, now, lock_wait)).await;
         if !matches!(reconciled, Ok(DatabaseCronAuthority::Contended)) {
             state.contended.remove(&entry.dedupe_key);
         }
@@ -3909,9 +4099,8 @@ async fn reconcile_crons_into(
             }
             // Another transaction held the schedule row for the whole wait
             // reconciliation allows it. Retried like a transient failure, and
-            // reported with a warning on the first pass of a run, since that
-            // wait already outlasted a peer's publication, and degraded health
-            // once the run persists.
+            // reported with a warning on the first pass of a run and degraded
+            // health once the run persists.
             Ok(DatabaseCronAuthority::Contended) => {
                 state.unreconciled.insert(entry.dedupe_key.clone());
                 let ticks = state.contended.entry(entry.dedupe_key.clone()).or_default();
@@ -3987,17 +4176,19 @@ async fn schedule_crons_once(
     inner: &Arc<WorkerInner>,
     holder_warned: &mut HashSet<String>,
     state: &mut CronSchedulingState,
-    through: Option<Timestamp>,
-    lock_deadline: Option<tokio::time::Instant>,
+    burst: Option<(Timestamp, tokio::time::Instant)>,
+    period: Duration,
 ) -> Option<CronPassOutcome> {
+    let through = burst.map(|(through, _)| through);
     let mut pass_failures = Vec::new();
     let mut failed_keys = HashSet::new();
-    let candidates: Vec<String> = inner
+    let (candidates, revisions): (Vec<_>, Vec<_>) = inner
         .crons
         .iter()
         .filter(|entry| !state.disabled.contains(&entry.dedupe_key) && !state.unreconciled.contains(&entry.dedupe_key))
-        .map(|entry| entry.dedupe_key.clone())
-        .collect();
+        // JobCronEntry validated the revision against PostgreSQL bigint at registration.
+        .map(|entry| (entry.dedupe_key.as_str(), entry.options.revision as i64))
+        .unzip();
     // One read for the whole registry instead of a transaction per cron, and
     // none at all for a worker whose crons are every one of them disabled —
     // the permanent state of a worker a higher revision has superseded. The
@@ -4006,21 +4197,26 @@ async fn schedule_crons_once(
     let due = if candidates.is_empty() {
         HashSet::new()
     } else {
-        match inner.database.due_crons(&candidates, through).await {
+        match inner.database.due_crons(&candidates, &revisions, through).await {
             Ok(due) => due,
             Err(error) => {
                 tracing::debug!(%error, "cron due-check failed; scheduling every cron directly");
-                candidates.iter().cloned().collect()
+                candidates.into_iter().map(str::to_owned).collect()
             }
         }
     };
     state.contended.retain(|key, _| due.contains(key) || state.unreconciled.contains(key));
     let mut advance_again = false;
+    let lock_wait = cron_lock_share(period, due.len() + state.unreconciled.len(), inner.crons.len());
+    let pass = match burst {
+        Some((through, deadline)) => CronPass::Burst { through, deadline },
+        None => CronPass::Continuous { lock_wait },
+    };
     for entry in &inner.crons {
         if !due.contains(&entry.dedupe_key) {
             continue;
         }
-        let scheduled = inner.database.schedule_cron(entry, through, lock_deadline).await;
+        let scheduled = inner.database.schedule_cron(entry, pass).await;
         if matches!(&scheduled, Err(Error::WorkerTask(message)) if *message == CRON_PASS_DEADLINE_EXCEEDED) {
             return None;
         }
@@ -4029,6 +4225,9 @@ async fn schedule_crons_once(
         }
         match scheduled {
             Ok(DatabaseCronScheduleResult::NotDue) => {}
+            // Continuous workers revisit a rolled-back cursor on the next tick. A burst needs
+            // another pass at the same boundary to record the skip and advance the cursor.
+            Ok(DatabaseCronScheduleResult::RecheckStale) => advance_again |= through.is_some(),
             // Another transaction holds the schedule row or dedupe key. Ordinarily that is a
             // peer's publication and gone within a round trip, which is why the
             // scheduler simply tries again next tick — but an *outside* holder
@@ -4157,7 +4356,7 @@ async fn schedule_crons_once(
         // while an unrelated transient one recovers.
         state.rejected.clear();
         let retry_keys = state.unreconciled.clone();
-        reconcile_crons_into(inner, state, Some(&retry_keys)).await;
+        reconcile_crons_into(inner, state, through.is_none().then_some(lock_wait)).await;
         // Only a cron that was *already* unreconciled before this pass counts
         // as progress toward another immediate pass; a cron whose
         // `schedule_cron` failed this pass and whose schedule row still

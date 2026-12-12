@@ -751,6 +751,15 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Queued,
+        Self::Running,
+        Self::Complete,
+        Self::Failed,
+        Self::Aborting,
+        Self::Aborted,
+    ];
+
     /// The lowercase string stored in the database.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -2898,14 +2907,8 @@ impl Queue {
                     .into(),
             ));
         }
-        // One deadline over the enqueue and the wait. Applied to the wait alone, it left a keyed enqueue free to block
-        // on its dedupe-key lock — held by a caller transaction for as long as that stays open — so a request/response
-        // caller that asked for one second could be parked indefinitely before its deadline even started. The keyed
-        // enqueue hands the same deadline to the server, because dropping the future ends only the client's side of a
-        // lock wait: the abandoned call kept waiting there, and kept its pooled connection with it. The wait needs no
-        // such bound, because nothing in it waits for a row lock — on a deduplicated job's row included, which this
-        // call registers on exactly as `JobHandle::wait` does.
-        //
+        // Use the same absolute deadline for publication, registration and each result read.
+        // Even when no row lock is needed, a table lock can block any of those statements.
         // `None` for a timeout past the clock's range, which no wait outlives anyway.
         let deadline = timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
         let enqueue_and_wait = async {
@@ -2926,7 +2929,7 @@ impl Queue {
                     JobHandle::new(id, self.clone(), retentions, false)
                 }
             };
-            handle.wait(None).await
+            Ok(serde_json::from_value(handle.wait_value_inner(deadline).await?)?)
         };
         match deadline {
             Some(deadline) => {
@@ -3043,20 +3046,20 @@ impl<J: JobType> JobHandle<J> {
 
     /// Like [`JobHandle::wait`] but returns the raw JSON result.
     pub async fn wait_value(&self, timeout: Option<Duration>) -> Result<Value, Error> {
-        match timeout {
-            Some(timeout) => {
-                tokio::time::timeout(timeout, self.wait_value_inner()).await.map_err(|_| Error::WaitTimeout)?
-            }
-            None => self.wait_value_inner().await,
+        match timeout.and_then(|wait| tokio::time::Instant::now().checked_add(wait)) {
+            Some(deadline) => tokio::time::timeout_at(deadline, self.wait_value_inner(Some(deadline)))
+                .await
+                .map_err(|_| Error::WaitTimeout)?,
+            None => self.wait_value_inner(None).await,
         }
     }
 
-    async fn wait_value_inner(&self) -> Result<Value, Error> {
+    async fn wait_value_inner(&self, deadline: Option<tokio::time::Instant>) -> Result<Value, Error> {
         if self.retentions.deletes_immediately() {
             // Queued aborts intentionally remain until sweep, so a caller that
             // already aborted may still read that terminal result. Running or
             // deleted rows cannot provide a reliable result.
-            if let Some(outcome) = self.queue.database().job_outcome(self.id).await?
+            if let Some(outcome) = self.queue.database().job_outcome(self.id, true, deadline).await?
                 && outcome.status.is_terminal()
             {
                 return resolve(outcome);
@@ -3065,7 +3068,7 @@ impl<J: JobType> JobHandle<J> {
                 "wait requires retention for both outcomes; a DeleteImmediately job has no durable row to read".into(),
             ));
         }
-        self.wait_inner().await
+        self.wait_inner(deadline).await
     }
 
     /// How a wait reports an id whose row is not there any more, given when the poll that last saw it claimed was sent.
@@ -3097,23 +3100,7 @@ impl<J: JobType> JobHandle<J> {
         }
     }
 
-    /// One attempt at the registration `wait_inner` describes. Answers whether a later poll may make another: not once
-    /// a write has failed, which is logged here instead.
-    async fn register_interest(&self) -> Result<bool, Error> {
-        match self.queue.database().mark_awaited(self.id).await {
-            Ok(()) => Ok(true),
-            Err(error @ Error::Db(sqlx::Error::PoolClosed)) => Err(error),
-            Err(error) => {
-                tracing::warn!(
-                    job.id = %self.id, %error,
-                    "could not register for the completion notification; polling"
-                );
-                Ok(false)
-            }
-        }
-    }
-
-    async fn wait_inner(&self) -> Result<Value, Error> {
+    async fn wait_inner(&self, deadline: Option<tokio::time::Instant>) -> Result<Value, Error> {
         // The fallback poll only matters when a notification was lost, so it
         // backs off: short waits stay snappy while long waits settle at the
         // maximum instead of hammering the pool even though completions arrive
@@ -3121,24 +3108,10 @@ impl<J: JobType> JobHandle<J> {
         const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
         const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-        // Register interest before subscribing: a finish emits its completion
-        // notification only for a row marked awaited, so every finish that
-        // lands after this write is pushed, and one that landed before it is
-        // caught by the first poll below. The write is skipped for a handle
-        // whose enqueue already set the flag. A registration that misses is a
-        // lost registration, not a lost wait — the poll loop resolves the job
-        // at its own cadence, exactly as it does while the listener is down —
-        // except on a closed pool, which the poll gives up on too.
-        //
-        // The write never waits for the row's lock (see `Database::mark_awaited`), so a row another transaction holds —
-        // a worker's claim of a job whose wait follows straight on from its enqueue, say — is left unmarked, and each
-        // poll that reads the row live and still unmarked tries again. Without that, a lock held for milliseconds would
-        // leave the rest of the wait to the poll's backed-off cadence, two seconds apart. A write that *fails* is not
-        // retried: a failure that persists, such as a role that may not update the table, would repeat on every poll.
+        // Read the outcome first. A retained terminal row needs no notification and
+        // remains readable even when PostgreSQL has blocked writes to the table.
         let mut registering = !self.awaited;
-        if registering {
-            registering = self.register_interest().await?;
-        }
+        let mut rechecking = false;
 
         // Subscribe before the first status check so a finish landing in
         // between can't be missed. The listener needs its own connection
@@ -3185,14 +3158,15 @@ impl<J: JobType> JobHandle<J> {
             // outcomes that mean something — a missing job, a failed job, an
             // expired result — are unaffected.
             let polled_at = tokio::time::Instant::now();
-            let outcome = match self.queue.database().job_outcome(self.id).await {
+            let outcome = match self.queue.database().job_outcome(self.id, true, deadline).await {
                 Ok(outcome) => outcome,
-                // A closed pool never reopens — the process is tearing this
-                // queue down — so retrying it is the one case that would spin to
-                // the caller's deadline (for ever, on a `None` timeout) with no
-                // possibility of an answer. The same exception the background
-                // resolvers make.
-                Err(error @ Error::Db(sqlx::Error::PoolClosed)) => return Err(error),
+                // Retrying cannot reopen the pool or make an unreadable stored result decodable.
+                Err(
+                    error
+                    @ (Error::WaitTimeout | Error::Db(sqlx::Error::PoolClosed | sqlx::Error::ColumnDecode { .. })),
+                ) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(job.id = %self.id, %error, "job result poll failed; retrying");
                     tokio::time::sleep(poll_interval).await;
@@ -3206,10 +3180,26 @@ impl<J: JobType> JobHandle<J> {
                     pending_terminal_event = None;
                     claimed_seen_at =
                         matches!(outcome.status, JobStatus::Running | JobStatus::Aborting).then_some(polled_at);
-                    // Left unmarked behind a lock; see the registration above.
-                    if registering && !outcome.awaited {
-                        registering = self.register_interest().await?;
+                    if registering && !outcome.awaited && !rechecking {
+                        match self.queue.database().mark_awaited(self.id, deadline).await {
+                            Ok(true) => registering = false,
+                            Ok(false) => {
+                                // A finish before registration emits no notification. Recheck
+                                // once immediately, then back off if the row is still locked.
+                                rechecking = true;
+                                continue 'poll;
+                            }
+                            Err(error @ (Error::WaitTimeout | Error::Db(sqlx::Error::PoolClosed))) => {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                // A persistent failure such as a read-only role must not repeat on every poll.
+                                tracing::warn!(job.id = %self.id, %error, "could not register for completion; polling");
+                                registering = false;
+                            }
+                        }
                     }
+                    rechecking = false;
                     false
                 }
                 // A delete-immediately finish commits the row deletion and
@@ -3241,10 +3231,13 @@ impl<J: JobType> JobHandle<J> {
                     // The subscription is keyed by this job's id, so an event here is always ours. Re-fetch for its
                     // result; if retention already removed the row, resolve from the event alone.
                     event = done.recv() => {
-                        match self.queue.database().job_outcome(self.id).await {
+                        match self.queue.database().job_outcome(self.id, true, deadline).await {
                             Ok(Some(outcome)) if outcome.status.is_terminal() => return resolve(outcome),
                             Ok(Some(_)) => {}
                             Ok(None) => return resolve_deleted(event),
+                            Err(error @ (Error::WaitTimeout | Error::Db(sqlx::Error::PoolClosed | sqlx::Error::ColumnDecode { .. }))) => {
+                                return Err(error);
+                            }
                             // The same rule as the poll above: a read that failed learned nothing, least of all that
                             // the row is gone. Keep the event while polling so a later missing row retains its terminal
                             // classification after retention deletes it.

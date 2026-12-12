@@ -139,9 +139,9 @@ pub(crate) struct QueueDoneEvent {
 /// the fan-out itself: O(waiters x completions).
 ///
 /// Keyed delivery makes a completion cost one map lookup and wakes only the
-/// waiters that asked for that id. Nothing else subscribed to completions, so
-/// this is the whole consumer set.
-type QueueDoneWaiters = std::sync::Mutex<HashMap<Uuid, Vec<(u64, mpsc::Sender<QueueDoneEvent>)>>>;
+/// waiters that asked for that id. Index by registration as well, so dropping N waiters on the same
+/// deduplicated job costs O(N) in total under the shared mutex.
+type QueueDoneWaiters = std::sync::Mutex<HashMap<Uuid, HashMap<u64, mpsc::Sender<QueueDoneEvent>>>>;
 
 /// One PostgreSQL listener fanned out to every subscriber on this queue handle.
 pub(crate) struct QueueNotifyListener {
@@ -186,7 +186,7 @@ impl Drop for QueueDoneSubscription {
     fn drop(&mut self) {
         let mut waiters = self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(registrations) = waiters.get_mut(&self.id) {
-            registrations.retain(|(key, _)| *key != self.key);
+            registrations.remove(&self.key);
             if registrations.is_empty() {
                 waiters.remove(&self.id);
             }
@@ -366,9 +366,7 @@ impl QueueNotifyListener {
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                                         .get(&event.id)
-                                        .map(|registrations| {
-                                            registrations.iter().map(|(_, sender)| sender.clone()).collect::<Vec<_>>()
-                                        })
+                                        .map(|registrations| registrations.values().cloned().collect::<Vec<_>>())
                                         .unwrap_or_default();
                                     for sender in registrations {
                                         let _ = sender.try_send(event.clone());
@@ -416,7 +414,7 @@ impl QueueNotifyListener {
     pub(crate) fn subscribe_done(&self, id: Uuid) -> QueueDoneSubscription {
         let (sender, receiver) = mpsc::channel(1);
         let key = self.next_done_key.fetch_add(1, Ordering::Relaxed);
-        self.done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id).or_default().push((key, sender));
+        self.done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id).or_default().insert(key, sender);
         QueueDoneSubscription { waiters: Arc::clone(&self.done), id, key, receiver }
     }
 
@@ -428,6 +426,29 @@ impl QueueNotifyListener {
 impl Drop for QueueNotifyListener {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_dropping_waiters_preserves_other_registrations_for_the_same_job(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
+        let listener = queue.notify_listener();
+        let id = Uuid::now_v7();
+        let mut keep = listener.subscribe_done(id);
+        let others = (0..1024).map(|_| listener.subscribe_done(id)).collect::<Vec<_>>();
+        drop(others);
+        {
+            let waiters = listener.done.lock().unwrap();
+            assert_eq!(waiters[&id].len(), 1);
+            waiters[&id][&keep.key].try_send(QueueDoneEvent { id, status: JobStatus::Complete }).unwrap();
+        }
+        assert_eq!(keep.try_recv().unwrap().id, id);
+        drop(keep);
+        assert!(listener.done.lock().unwrap().is_empty());
     }
 }
 
@@ -523,6 +544,8 @@ impl Consumer {
     ///
     /// Claims are taken with `FOR UPDATE SKIP LOCKED`, so concurrent consumers
     /// never wait on each other: a dequeue either claims rows or reports none.
+    /// Table locks can still block the claim. Dequeue limits each lock wait to
+    /// two seconds or the session's shorter timeout and returns a database error on timeout.
     pub async fn dequeue(&self, limit: i64) -> Result<Vec<Attempt>, Error> {
         let runtime = tokio::runtime::Handle::try_current().ok();
         Ok(self
@@ -583,7 +606,11 @@ impl Attempt {
     /// The capability is borrowed so callers can retry after a transient
     /// infrastructure error or apply a fallback after a refused transition.
     pub async fn finish(&self, status: JobStatus, result: Option<Value>, error: Option<&str>) -> Result<bool, Error> {
-        let finished = self.queue.database.finish(&self.row, status, result, error, None).await?;
+        let finished = self
+            .queue
+            .database
+            .finish(&self.row, status, result, error, crate::database::FinalizeMode::Consumer)
+            .await?;
         // A refused abort settles it too: finishing as aborted accepts every row this attempt still owns, so the
         // refusal means the row has moved on, and the drop recovery could only find the same.
         if finished || status == JobStatus::Aborted {
@@ -604,7 +631,7 @@ impl Attempt {
     /// infrastructure error, finish an exhausted final attempt as failed, or
     /// acknowledge an abort that landed mid-attempt by finishing as aborted.
     pub async fn retry(&self, error: &str) -> Result<bool, Error> {
-        let retried = self.queue.database.retry(&self.row, error, None).await?;
+        let retried = self.queue.database.retry(&self.row, error, crate::database::FinalizeMode::Consumer).await?;
         if retried {
             self.settled.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -1078,14 +1105,8 @@ impl Queue {
 
     /// Lists jobs for this queue, newest first, with optional filters.
     ///
-    /// The page *order* is index-backed; the `status` and `name` filters are
-    /// not. They are applied to rows already in that order, so a filter whose
-    /// matches sit far down the ordering reads every newer row first: the cost
-    /// of a filtered page grows with retention rather than with the page size.
-    /// The alternative is two more indexes on the queue's hot table, which
-    /// every enqueue and every attempt state change would pay for; the
-    /// dashboard does not need them, because its own listing pages through a
-    /// kind-qualified strategy that the existing indexes serve in full.
+    /// Filtered pages merge indexed results for both plain jobs and cron occurrences. Only rows on the
+    /// requested page are fetched with their full payloads and results.
     pub async fn jobs_page(&self, filter: JobFilter) -> Result<Vec<JobRow>, Error> {
         let limit = filter.limit()?;
         validate_name_filter(filter.name.as_deref())?;

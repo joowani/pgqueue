@@ -2085,8 +2085,7 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
     .await;
     // Sampled across a window rather than read once at a fixed offset: the invariant is that only one request is ever
     // in flight, and the window sits inside the request timeout the first one spends. Measured from `spawned`, where
-    // that timeout started: past it, the first request answers 504 while its statement stays parked on the lock, and
-    // the next request's parks beside it. Sampled at least once, so a detection above that took longer than the window
+    // that timeout started. Sampled at least once, so a detection above that took longer than the window
     // still checks the invariant rather than passing without looking.
     let window = spawned + REQUEST_TIMEOUT / 2;
     loop {
@@ -2108,6 +2107,13 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
         assert!(response.contains("dashboard request timed out"), "{response}");
     }
 
+    wait_until(
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+        "a timed-out dashboard request was still waiting for the table lock",
+        || async { blocked_backends(&pool, None).await == 0 },
+    )
+    .await;
     lock.rollback().await.unwrap();
     shutdown.cancel();
     run.await.unwrap().unwrap();
@@ -2953,7 +2959,10 @@ async fn test_the_name_filtered_listing_reaches_the_name_index(pool: PgPool) {
     );
     // The name as an index condition, not as a filter applied to rows the scan
     // had to read anyway — which is the whole difference.
-    assert!(plan.contains("(name = $4)"), "the name must be an index qual under the generic plan: {plan}");
+    assert!(
+        plan.contains("(name >= $4)") && plan.contains("(name <= $4)"),
+        "the name must be an index condition under the generic plan: {plan}"
+    );
     assert!(
         !plan.contains("jobs_dashboard_status_page_idx") && !plan.contains("Seq Scan on jobs"),
         "a name-filtered page must not read a whole status partition: {plan}"
@@ -3382,6 +3391,20 @@ async fn test_a_failed_queue_signal_cancels_the_siblings_still_waiting(pool: PgP
         "a round that has already answered must not go on spending the \
          worker's pool on the queues it never reported"
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_dashboard_read_reports_a_lock_outlasting_the_server_limit(pool: PgPool) {
+    let db = TestDb::new(crate::pool_with_max(&pool, 1).await).await;
+    let router = dashboard([db.queue]).router().unwrap();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(6), get_json(&router, "/api/queues/default/jobs"))
+        .await
+        .expect("the read waited for the entire request timeout");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    lock.rollback().await.unwrap();
+    assert_eq!(get_json(&router, "/api/queues/default/jobs").await.0, StatusCode::OK);
 }
 
 /// Waiters used to queue on the gate with no bound at all, so a wedged database

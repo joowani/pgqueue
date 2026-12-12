@@ -1829,12 +1829,23 @@ async fn test_user_abort_during_the_sweeper_marked_window_wins_over_the_retry(po
         db.queue.abort_job(handle.id(), "operator said stop").await.unwrap(),
         "the abort claims the sweeper-marked row"
     );
+    // Classifying a refused retry must not depend on decoding a document changed by a SQL writer.
+    sqlx::query("UPDATE pgqueue.jobs SET meta = (repeat('[', 130) || '0' || repeat(']', 130))::jsonb WHERE id = $1")
+        .bind(handle.id())
+        .execute(&pool)
+        .await
+        .unwrap();
     state.release.notify_one();
 
-    let row = wait_terminal(&db.queue, handle.id(), 5).await;
-    assert_eq!(row.status, JobStatus::Aborted);
-    assert_eq!(row.error.as_deref(), Some("operator said stop"));
-    assert_eq!(row.attempts, 1, "the job never ran again");
+    let error = handle.wait(Some(Duration::from_secs(5))).await.unwrap_err();
+    assert!(matches!(error, Error::Job(ref error) if error.kind == JobErrorKind::Aborted), "{error}");
+    assert!(error.to_string().contains("operator said stop"), "{error}");
+    let attempts = sqlx::query_scalar::<_, i32>("SELECT attempts FROM pgqueue.jobs WHERE id = $1")
+        .bind(handle.id())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 1, "the job never ran again");
 
     token.cancel();
     run.await.unwrap().unwrap();
@@ -2182,63 +2193,164 @@ async fn install_shutdown_requeue_gate(pool: &PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn test_dequeue_worker_returns_committed_batch_when_post_commit_probe_fails(pool: PgPool) {
-    let control = TestDb::new(pool_with_max(&pool, 5).await).await;
-    let worker_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_millis(500))
-        .connect_with(pool.connect_options().as_ref().clone())
+async fn test_cancelled_silent_sweep_releases_its_pool_slot(pool: PgPool) {
+    check_silent_query_cancellation(pool, SilentQuery::Sweep).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_cancelled_silent_wait_registration_releases_its_pool_slot(pool: PgPool) {
+    check_silent_query_cancellation(pool, SilentQuery::Wait).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_cancelled_silent_dashboard_read_releases_its_pool_slot(pool: PgPool) {
+    check_silent_query_cancellation(pool, SilentQuery::Dashboard).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_cancelled_silent_dequeue_ends_its_table_lock_wait(pool: PgPool) {
+    check_silent_query_cancellation(pool, SilentQuery::Dequeue).await;
+}
+
+enum SilentQuery {
+    Dequeue,
+    Sweep,
+    Wait,
+    Dashboard,
+}
+
+async fn check_silent_query_cancellation(pool: PgPool, query: SilentQuery) {
+    // Keep the observer connected before the short server-side lock timeout starts.
+    let control = TestDb::new(pool_with_max(&pool, 1).await).await;
+    let (relay, queue) = relayed_queue(&pool, 1).await;
+    let handle = queue.enqueue(counts::job(())).await.unwrap().unwrap();
+    let mut holder = pool.begin().await.unwrap();
+    // Registration follows the initial outcome read, so allow that read to complete.
+    let lock = match query {
+        SilentQuery::Wait => "LOCK TABLE pgqueue.jobs IN SHARE MODE",
+        _ => "LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE",
+    };
+    sqlx::query(lock).execute(&mut *holder).await.unwrap();
+    let pattern = match query {
+        SilentQuery::Dequeue => DEQUEUE_STATEMENT,
+        SilentQuery::Sweep => "%WITH expired AS (%",
+        SilentQuery::Wait => "%UPDATE pgqueue.jobs SET awaited%",
+        SilentQuery::Dashboard => "%WITH keys AS (%",
+    };
+    let worker = queue.clone();
+    let operation = tokio::spawn(async move {
+        match query {
+            SilentQuery::Dequeue => {
+                worker.dequeue(1, Uuid::now_v7()).await.unwrap();
+            }
+            SilentQuery::Sweep => {
+                worker.sweeper().sweep().await.unwrap();
+            }
+            SilentQuery::Wait => {
+                handle.wait(None).await.unwrap();
+            }
+            SilentQuery::Dashboard => {
+                let router = pgqueue::Dashboard::new([worker]).allow_unauthenticated().router().unwrap();
+                crate::dashboard_test::request(&router, "GET", "/api/queues/default/jobs", None).await;
+            }
+        }
+    });
+    wait_for_lock_waiter(&control, pattern, "query never reached the table lock").await;
+    relay.silence_open_connections();
+    operation.abort();
+    assert!(operation.await.unwrap_err().is_cancelled());
+    // PostgreSQL must abandon the lock wait even if a proxy never delivers the disconnect.
+    wait_until(Duration::from_secs(6), Duration::from_millis(20), "cancelled backend still waiting", || async {
+        locked_backends(control.queue.pool()).await == 0
+    })
+    .await;
+    holder.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), queue.counts())
         .await
+        .expect("cancelled query pinned the pool")
         .unwrap();
-    let worker_db = TestDb::new(worker_pool.clone()).await;
-    install_dequeue_handoff_gate(control.queue.pool()).await;
+    queue.pool().close().await;
+}
 
-    let dequeue_gate = hold_gate(control.queue.pool(), DEQUEUE_HANDOFF_GATE, &control.database).await;
-    let connection_gate = hold_gate(control.queue.pool(), DEQUEUE_CONNECTION_GATE, &control.database).await;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn test_cancelled_silent_probe_leaves_a_connection_for_claim_recovery(pool: PgPool) {
+    let control = TestDb::new(pool_with_max(&pool, 1).await).await;
+    let (relay, queue) = relayed_queue(&pool, 1).await;
     let worker_id = Uuid::now_v7();
     control.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(60)).await.unwrap();
     let handle = control.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+    install_dequeue_handoff_gate(&pool).await;
+    let gate = hold_gate(&pool, DEQUEUE_HANDOFF_GATE, &control.database).await;
+    let holder = pool.begin().await.unwrap();
+    let worker = queue.clone();
+    let dequeue = tokio::spawn(async move { pgqueue::__test_support::dequeue_worker(&worker, 2, worker_id).await });
+    wait_for_lock_waiter(&control, DEQUEUE_STATEMENT, "worker did not pause on the claim").await;
 
-    let worker_queue = worker_db.queue.clone();
-    let mut dequeue =
-        tokio::spawn(async move { pgqueue::__test_support::dequeue_worker(&worker_queue, 2, worker_id).await });
-    wait_for_lock_waiter(&control, DEQUEUE_STATEMENT, "worker did not pause while claiming the job").await;
+    let holder = block_post_commit_probe(&control, gate, holder).await;
+    relay.silence_open_connections();
+    dequeue.abort();
+    assert!(dequeue.await.unwrap_err().is_cancelled());
+    holder.rollback().await.unwrap();
 
-    let database = control.database.clone();
-    let connection_pool = worker_pool.clone();
-    let mut connection_stealer = tokio::spawn(async move {
-        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
-            .bind(DEQUEUE_CONNECTION_GATE)
-            .bind(database)
-            .execute(&connection_pool)
-            .await
+    let recovered = wait_status(&control.queue, handle.id(), JobStatus::Queued, 10).await;
+    assert_eq!(recovered.refunds, 1);
+    queue.pool().close().await;
+}
+
+async fn block_post_commit_probe(
+    control: &TestDb,
+    gate: sqlx::PgTransaction<'static>,
+    mut holder: sqlx::PgTransaction<'static>,
+) -> sqlx::PgTransaction<'static> {
+    // Queue the table lock behind the claim, so the underfilled batch commits before the probe blocks.
+    let lock = tokio::spawn(async move {
+        sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *holder).await.unwrap();
+        holder
     });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut connection_stealer).await.is_err(),
-        "probe connection was not queued behind the dequeue"
-    );
+    wait_for_lock_waiter(control, "%LOCK TABLE pgqueue.jobs%", "table lock was not queued").await;
+    gate.rollback().await.unwrap();
+    let holder = lock.await.unwrap();
+    wait_for_lock_waiter(control, DEQUEUE_PROBE, "worker did not reach the probe").await;
+    holder
+}
 
-    dequeue_gate.rollback().await.unwrap();
-    wait_for_lock_waiter(
-        &control,
-        "%SELECT pg_advisory_xact_lock($1, hashtext($2))%",
-        "connection stealer did not hold the committed dequeue connection",
-    )
-    .await;
-    let jobs = tokio::time::timeout(Duration::from_secs(2), &mut dequeue)
+#[sqlx::test(migrations = "./migrations")]
+async fn test_dequeue_worker_returns_committed_batch_when_post_commit_probe_fails(pool: PgPool) {
+    let control = TestDb::new(pool_with_max(&pool, 1).await).await;
+    let releases = Arc::new(AtomicU32::new(0));
+    let counter = releases.clone();
+    let worker_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_release(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let worker = TestDb::new(worker_pool).await.queue;
+    let worker_id = Uuid::now_v7();
+    control.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(60)).await.unwrap();
+    let handle = control.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+    install_dequeue_handoff_gate(&pool).await;
+    let gate = hold_gate(&pool, DEQUEUE_HANDOFF_GATE, &control.database).await;
+    let holder = pool.begin().await.unwrap();
+    let dequeue = tokio::spawn(async move { pgqueue::__test_support::dequeue_worker(&worker, 2, worker_id).await });
+    wait_for_lock_waiter(&control, DEQUEUE_STATEMENT, "worker did not pause while claiming the job").await;
+    let before = releases.load(Ordering::SeqCst);
+    let holder = block_post_commit_probe(&control, gate, holder).await;
+    assert_eq!(releases.load(Ordering::SeqCst), before, "a release ping could strand the unacknowledged claim");
+    let jobs = tokio::time::timeout(Duration::from_secs(5), dequeue)
         .await
         .expect("worker dequeue did not return after its probe timed out")
         .unwrap()
         .expect("post-commit probe failure discarded the committed batch");
-
+    holder.rollback().await.unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].id, handle.id());
     assert_eq!(jobs[0].status, JobStatus::Running);
     assert_eq!(jobs[0].worker_id, Some(worker_id));
 
-    connection_gate.rollback().await.unwrap();
-    connection_stealer.await.unwrap().unwrap();
     assert!(control.queue.finish(&jobs[0], JobStatus::Complete, Some(json!(null)), None).await.unwrap());
     assert_eq!(handle.fetch_job().await.unwrap().status, JobStatus::Complete);
 }
@@ -3101,6 +3213,77 @@ async fn test_idle_worker_polls_at_its_poll_interval_while_a_ready_row_is_locked
     assert_eq!(counter.load(Ordering::SeqCst), 1);
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker did not stop").unwrap().unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_capped_burst_rechecks_an_immediate_retry_without_a_listener(pool: PgPool) {
+    let (relay, queue) = relayed_queue(&pool, 4).await;
+    let database: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(&pool).await.unwrap();
+    let Some(mut stats) = Stats::new(&database).await else {
+        Stats::skipped("test_capped_burst_rechecks_an_immediate_retry_without_a_listener");
+        return;
+    };
+    let probes = stats.since_now(DEQUEUE_PROBE).await;
+    relay.refuse_new_connections();
+    let state = SweepFailureRace {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let handle = queue.enqueue(fails_as_sweeper_marks::job(()).retry_delay(Duration::ZERO)).await.unwrap().unwrap();
+    let worker = test_worker(queue.clone())
+        .register_job(fails_as_sweeper_marks)
+        .state(state.clone())
+        .burst(true)
+        .max_burst_jobs(2)
+        .concurrency(2)
+        .poll_interval(Duration::from_secs(30))
+        .dequeue_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    tokio::time::timeout(Duration::from_secs(5), state.started.notified()).await.unwrap();
+    stats.wait_for_calls(&probes, 1, "the idle processor never checked for more jobs").await;
+    state.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    let row = handle.fetch_job().await.unwrap();
+    assert_eq!((row.status, row.attempts), (JobStatus::Complete, 2));
+}
+
+#[pgqueue::job]
+async fn enqueues_child(_: (), ctx: JobContext, release: JobState<Arc<tokio::sync::Notify>>) -> anyhow::Result<()> {
+    release.0.notified().await;
+    ctx.queue().enqueue(counts::job(())).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_capped_burst_processes_a_child_when_notifications_are_throttled(pool: PgPool) {
+    let db = TestDb::with(pool, |builder| builder.notify_throttle(Duration::from_secs(30))).await;
+    let Some(mut stats) = Stats::new(&db.database).await else {
+        Stats::skipped("test_capped_burst_processes_a_child_when_notifications_are_throttled");
+        return;
+    };
+    let probes = stats.since_now(DEQUEUE_PROBE).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let counter = Arc::new(AtomicU32::new(0));
+    db.queue.enqueue(enqueues_child::job(())).await.unwrap().unwrap();
+    let worker = test_worker(db.queue.clone())
+        .register_job(enqueues_child)
+        .register_job(counts)
+        .state(release.clone())
+        .state(counter.clone())
+        .burst(true)
+        .max_burst_jobs(2)
+        .concurrency(2)
+        .poll_interval(Duration::from_secs(30))
+        .dequeue_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    stats.wait_for_calls(&probes, 1, "the idle processor never checked for more jobs").await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -4345,7 +4528,8 @@ impl SilenceableRelay {
 }
 
 async fn assert_recovery_replaces_a_silent_connection(pool: PgPool, refund: bool) {
-    let control = TestDb::new(pool.clone()).await;
+    // The first lock wait lasts 250ms. Later attempts may skip the locked row entirely.
+    let control = TestDb::new(pool_with_max(&pool, 1).await).await;
     let options = pool.connect_options();
     let relay = SilenceableRelay::start((options.get_host().to_string(), options.get_port())).await;
     // Named, so the test can end whichever relayed session recovery is on. A pass that hits its row-lock bound before
@@ -4451,7 +4635,7 @@ async fn test_dropped_attempt_recovery_releases_the_pool_while_a_job_is_locked(p
 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_deferred_claim_recovery_does_not_wait_for_a_release_ping(pool: PgPool) {
-    let control = TestDb::new(pool.clone()).await;
+    let control = TestDb::new(pool_with_max(&pool, 1).await).await;
     let options = pool.connect_options();
     let relay = SilenceableRelay::start((options.get_host().to_string(), options.get_port())).await;
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4477,7 +4661,15 @@ async fn test_deferred_claim_recovery_does_not_wait_for_a_release_ping(pool: PgP
     let worker_id = Uuid::now_v7();
     let consumer = leased_consumer(&queue, worker_id).await;
     queue.enqueue_raw(crate::with_config("deferred-recovery", |config| config.max_attempts = 2)).await.unwrap();
-    let claimed = queue.dequeue(1, worker_id).await.unwrap().remove(0);
+    queue.enqueue_raw(crate::with_config("partial-recovery", |config| config.max_attempts = 2)).await.unwrap();
+    let claims = queue.dequeue(2, worker_id).await.unwrap();
+    let (claimed, sibling) = (&claims[0], &claims[1]);
+    let mut row_holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
+        .bind(claimed.id)
+        .fetch_one(&mut *row_holder)
+        .await
+        .unwrap();
     let key = pgqueue::__test_support::claim_resolution_lock_key(&control.database);
     let mut holding = pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")
@@ -4489,15 +4681,33 @@ async fn test_deferred_claim_recovery_does_not_wait_for_a_release_ping(pool: PgP
     pgqueue::__test_support::drop_armed_dequeue_claim_guard(
         &queue,
         worker_id,
-        &[(claimed.id, claimed.attempts, claimed.started_at)],
+        &[
+            (claimed.id, claimed.attempts, claimed.started_at),
+            (sibling.id, sibling.attempts, sibling.started_at),
+        ],
     );
-    wait_for_advisory_waiter(&pool, key, "recovery never waited on the in-flight claim").await;
+    wait_for_advisory_waiter(&control.pool, key, "recovery never waited on the in-flight claim").await;
     // If a deferred pass returns its connection, silence it in the release hook before SQLx's unbounded ping.
     // Closing the deferred connection skips that hook and leaves capacity for the next recovery pass.
     armed.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    armed.store(false, Ordering::SeqCst);
     holding.rollback().await.unwrap();
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), "sibling did not recover", || {
+        let control = &control;
+        async move {
+            control.queue.fetch_job(sibling.id).await.unwrap().is_some_and(|row| row.status == JobStatus::Queued)
+        }
+    })
+    .await;
+    // A partial commit still leaves the locked claim pending. Keep the release trap armed until
+    // another pass starts, so even a late return of the partial pass's connection is detected.
+    let accepted = relay.accepted.load(Ordering::SeqCst);
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), "partial recovery lost its pool slot", || async {
+        !armed.load(Ordering::SeqCst) || relay.accepted.load(Ordering::SeqCst) > accepted
+    })
+    .await;
+    assert!(armed.swap(false, Ordering::SeqCst), "a partial pass returned its connection for a ping");
+    row_holder.rollback().await.unwrap();
     wait_until(Duration::from_secs(10), Duration::from_millis(20), "deferred recovery lost its pool slot", || {
         let control = &control;
         async move {
@@ -7345,22 +7555,32 @@ async fn blocked_finishes(pool: &PgPool) -> i64 {
     .unwrap()
 }
 
-/// A finalization retried behind a row lock keeps at most the one connection its first try is parked on. Every try
-/// used to be abandoned on the client alone, at its deadline, and an abandoned statement stays queued on the server
-/// behind the lock while the ping sqlx runs before pooling the connection again waits it out — so each retry parked one
-/// more pooled connection for as long as the lock was held. An operator's `SELECT ... FOR UPDATE` on a running job,
-/// left open, drained the pool and took the heartbeat, the abort poll and every other slot's finalization with it.
 #[sqlx::test(migrations = "./migrations")]
-async fn test_a_finalization_retried_behind_a_row_lock_parks_one_connection(pool: PgPool) {
-    let db = TestDb::new(pool_with_max(&pool, 8).await).await;
+async fn test_a_locked_finalization_releases_the_only_pool_slot_for_other_jobs(pool: PgPool) {
+    check_finalization_releases_pool_slot(pool, false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_silent_first_finalization_releases_the_only_pool_slot(pool: PgPool) {
+    check_finalization_releases_pool_slot(pool, true).await;
+}
+
+async fn check_finalization_releases_pool_slot(pool: PgPool, silence: bool) {
+    let db = TestDb::new(pool.clone()).await;
+    let (relay, worker_queue) = relayed_queue(&pool, 1).await;
     let state = AbortSuccessRace {
         started: Arc::new(tokio::sync::Notify::new()),
         release: Arc::new(tokio::sync::Notify::new()),
     };
     let handle = db.queue.enqueue(succeeds_during_abort::job(())).await.unwrap().unwrap();
-    // A try every one and a half seconds: half a second in flight, then the one-second retry interval.
+    // Keep the worker lease alive while waiting for a replacement connection.
     let worker = pgqueue::__test_support::worker_finalize_deadline(
-        test_worker(db.queue.clone()).register_job(succeeds_during_abort).state(state.clone()).concurrency(1),
+        test_worker(worker_queue)
+            .register_job(succeeds_during_abort)
+            .register_job(registration_collision_a)
+            .timers(WorkerTimers { worker_info: Duration::from_secs(30), ..test_timers() })
+            .state(state.clone())
+            .concurrency(2),
         Duration::from_millis(500),
     )
     .build()
@@ -7377,19 +7597,17 @@ async fn test_a_finalization_retried_behind_a_row_lock_parks_one_connection(pool
         .unwrap();
     state.release.notify_one();
 
-    // Six tries' worth, which parked six connections before.
-    let mut most = 0;
-    let until = tokio::time::Instant::now() + Duration::from_secs(9);
-    while tokio::time::Instant::now() < until {
-        most = most.max(blocked_finishes(&pool).await);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until(Duration::from_secs(5), Duration::from_millis(10), "finish never waited on the lock", || async {
+        blocked_finishes(&pool).await > 0
+    })
+    .await;
+    if silence {
+        // The server will time out on the row lock, but the first write will never get that reply.
+        relay.silence_open_connections();
     }
-    assert!(most >= 1, "the finalization never waited on the locked row, so nothing here was exercised");
-    assert!(
-        most <= 2,
-        "a finalization retried behind one row lock held {most} connections; the parked first try and the one retry in \
-         flight are all it may hold"
-    );
+    // The worker must be able to claim and settle a second job before the operator lets go of the first.
+    let other = db.queue.enqueue(registration_collision_a::job(())).await.unwrap().unwrap();
+    assert_eq!(wait_terminal(&db.queue, other.id(), 8).await.status, JobStatus::Complete);
 
     operator.rollback().await.unwrap();
     assert_eq!(wait_terminal(&db.queue, handle.id(), 10).await.status, JobStatus::Complete);
@@ -7466,6 +7684,129 @@ async fn test_shutdown_succeeds_promptly_when_worker_lease_row_is_locked(pool: P
     .await;
 
     operator.rollback().await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_concurrent_shutdown_refunds_close_intake_only_once(pool: PgPool) {
+    let db = TestDb::new(pool_with_max(&pool, 8).await).await;
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let (dropped, _drops) = tokio::sync::mpsc::unbounded_channel();
+    let worker = Worker::builder(db.queue.clone())
+        .register_job(waits_after_row_deletion)
+        .state(MissingRowProbe { started, dropped })
+        .concurrency(100)
+        .shutdown_grace(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    for tag in 0..100 {
+        db.queue.enqueue(waits_after_row_deletion::job(tag)).await.unwrap().unwrap();
+    }
+    // Only count attempts to close an already closed lease from the refund statement.
+    sqlx::raw_sql(
+        "CREATE TABLE redundant_closes (id uuid);
+         CREATE FUNCTION record_repeated_close() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF current_query() LIKE '%intake_closed AS%' THEN
+                 INSERT INTO redundant_closes VALUES (NEW.id);
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER record_repeated_close AFTER UPDATE ON pgqueue.workers
+             FOR EACH ROW WHEN (NOT OLD.accepting AND NOT NEW.accepting) EXECUTE FUNCTION record_repeated_close()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for _ in 0..100 {
+            starts.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    let (refunds, redundant) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*), (SELECT count(*) FROM redundant_closes)
+         FROM pgqueue.jobs WHERE status = 'queued' AND refunds = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((refunds, redundant), (100, 0));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_shutdown_gives_an_unlocked_attempt_a_turn_at_the_only_pool_slot(pool: PgPool) {
+    let db = TestDb::new(pool_with_max(&pool, 1).await).await;
+    let control = TestDb::new(pool.clone()).await;
+    let state = AbortSuccessRace {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let worker = Worker::builder(db.queue.clone())
+        .register_job(finishes_on_cancellation)
+        .register_job(succeeds_during_abort)
+        .state(state.clone())
+        .concurrency(6)
+        .shutdown_grace(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+    let mut operator = pool.begin().await.unwrap();
+    for _ in 0..5 {
+        let handle = control.queue.enqueue(finishes_on_cancellation::job(())).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), state.started.notified()).await.unwrap();
+        sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
+            .bind(handle.id())
+            .fetch_one(&mut *operator)
+            .await
+            .unwrap();
+    }
+    let handle = control.queue.enqueue(succeeds_during_abort::job(())).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), state.started.notified()).await.unwrap();
+    token.cancel();
+    let row = wait_status(&control.queue, handle.id(), JobStatus::Queued, 6).await;
+    assert_eq!(row.refunds, 1);
+    operator.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_forced_shutdown_refunds_an_attempt_when_the_lock_clears_within_budget(pool: PgPool) {
+    let db = TestDb::new(pool_with_max(&pool, 4).await).await;
+    let state = AbortSuccessRace {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let handle = db.queue.enqueue(succeeds_during_abort::job(())).await.unwrap().unwrap();
+    let worker = test_worker(db.queue.clone())
+        .register_job(succeeds_during_abort)
+        .state(state.clone())
+        .concurrency(1)
+        .shutdown_grace(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+    state.started.notified().await;
+    let mut operator = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
+        .bind(handle.id())
+        .fetch_one(&mut *operator)
+        .await
+        .unwrap();
+    token.cancel();
+    wait_for_lock_waiter(&db, "%WITH requeued AS (%", "shutdown did not attempt a refund").await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    operator.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), run).await.unwrap().unwrap().unwrap();
+    let row = handle.fetch_job().await.unwrap();
+    assert_eq!(row.status, JobStatus::Queued);
+    assert_eq!(row.refunds, 1);
 }
 
 /// Shutdown completes cleanly and leaves no lingering server lock waiter when a running job's row is locked
@@ -7556,7 +7897,7 @@ async fn test_shutdown_succeeds_promptly_when_job_row_is_locked(pool: PgPool) {
 /// A locked front row in the shutdown drain buffer must not consume the entire `HARD_SHUTDOWN_TIMEOUT` window and
 /// starve unlocked buffered rows behind it.
 #[sqlx::test(migrations = "./migrations")]
-async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_job_is_locked(pool: PgPool) {
+async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_jobs_are_locked(pool: PgPool) {
     let control = TestDb::new(pool_with_max(&pool, 6).await).await;
     let db = TestDb::with(pool_with_max(&pool, 6).await, |builder| builder.sweep_grace(Duration::from_secs(60))).await;
     install_dequeue_handoff_gate(control.queue.pool()).await;
@@ -7574,12 +7915,15 @@ async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_job_is_
     let front_gate = hold_gate(control.queue.pool(), SHUTDOWN_REQUEUE_GATE, &control.database).await;
 
     let front = control.queue.enqueue(counts::job(()).priority(0)).await.unwrap().unwrap();
+    for _ in 0..5 {
+        control.queue.enqueue(counts::job(()).priority(0)).await.unwrap();
+    }
     let back = control.queue.enqueue(counts::job(()).priority(1)).await.unwrap().unwrap();
     let counter = Arc::new(AtomicU32::new(0));
     let worker = test_worker(db.queue.clone())
         .register_job(counts)
         .state(counter.clone())
-        .concurrency(2)
+        .concurrency(7)
         .shutdown_grace(Duration::from_millis(50))
         .build()
         .unwrap();
@@ -7592,7 +7936,7 @@ async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_job_is_
     wait_for_worker_intake_closed(&control, worker_id).await;
     dequeue_gate.rollback().await.unwrap();
 
-    // `front` times out its 2s drain attempt and rotates to the back; `back` must requeue while `front` stays locked.
+    // All six blocked rows must leave enough time to refund the unlocked row.
     wait_until(
         Duration::from_secs(4),
         Duration::from_millis(50),

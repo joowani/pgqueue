@@ -459,6 +459,12 @@ pub mod __test_support {
         crate::database::JOBS_PAGE_SQL
     }
 
+    /// Filtered job pages and worker pages for generic query plan tests.
+    pub const JOBS_BY_STATUS_SQL: &str = crate::database::JOBS_BY_STATUS_SQL;
+    pub const JOBS_BY_NAME_SQL: &str = crate::database::JOBS_BY_NAME_SQL;
+    pub const WORKERS_PAGE_SQL: &str = crate::database::WORKERS_PAGE_SQL;
+    pub const DASHBOARD_WORKERS_PAGE_SQL: &str = crate::database::DASHBOARD_WORKERS_PAGE_SQL;
+
     /// The statement the `/health` liveness probe runs, so a plan-shape test
     /// can pin the shipped SQL rather than a copy of it.
     pub fn health_probe_sql() -> &'static str {
@@ -610,7 +616,7 @@ pub mod __test_support {
     /// refund and the unhandled delay, as a worker missing the job's handler
     /// does.
     pub async fn requeue_unhandled(queue: &Queue, job: &JobRow) -> Result<bool, Error> {
-        queue.database().requeue_unhandled(job, None).await
+        queue.database().requeue_unhandled(job, crate::database::FinalizeMode::Consumer).await
     }
 
     /// Raw access to guarded finalization.
@@ -621,24 +627,24 @@ pub mod __test_support {
         result: Option<Value>,
         error: Option<&str>,
     ) -> Result<bool, Error> {
-        queue.database().finish(job, status, result, error, None).await
+        queue.database().finish(job, status, result, error, crate::database::FinalizeMode::Consumer).await
     }
 
     /// Raw access to guarded retry.
     pub async fn retry(queue: &Queue, job: &JobRow, error: &str) -> Result<bool, Error> {
-        queue.database().retry(job, error, None).await
+        queue.database().retry(job, error, crate::database::FinalizeMode::Consumer).await
     }
 
     /// Raw access to the requeue of an attempt the sweeper marked for abort, on
     /// behalf of the worker that still owns it.
     pub async fn retry_swept(queue: &Queue, job: &JobRow, error: Option<&str>) -> Result<bool, Error> {
-        queue.database().retry_swept(job, error, None).await
+        queue.database().retry_swept(job, error, crate::database::FinalizeMode::Consumer).await
     }
 
     /// Raw access to the requeue a worker performs for an attempt it gave up on
     /// at shutdown.
     pub async fn requeue_shutdown(queue: &Queue, job: &JobRow, error: &str) -> Result<bool, Error> {
-        queue.database().requeue_shutdown(job, error, None).await
+        queue.database().requeue_shutdown(job, error, crate::database::FinalizeMode::Consumer).await
     }
 
     /// One claim as the dequeue commit guard records it: the row's id, the attempt number the claim wrote, and the

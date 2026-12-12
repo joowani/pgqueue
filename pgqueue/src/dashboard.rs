@@ -132,13 +132,13 @@ pub(crate) struct DashboardState {
     /// their leases lapse, and have the sweeper reclaim still-running
     /// attempts. `None` is a round that failed; it logged the error itself.
     queue_signals: RoundCache<Option<Vec<DashboardQueueSignals>>>,
-    /// How long Retry and Abort wait for a lock on their job in a request no [`ActionDeadline`] reached: one served by
+    /// How long a direct database call waits for a lock in a request without an [`ActionDeadline`], as served by
     /// [`Dashboard::router`] in an application's own server, which this crate sets no request deadline in.
     action_lock_wait: Duration,
 }
 
 impl DashboardState {
-    /// When an action in this request stops waiting for a lock: its [`ActionDeadline`], or for a router without
+    /// When a query in this request stops waiting for a lock. Use [`ActionDeadline`], or for a router without
     /// request limits, [`DashboardState::action_lock_wait`] from now. Bounded there too, because the application's
     /// own request timeout, or a client hanging up, drops the action exactly as the limiter does, and would park its
     /// connection just the same. `None` only past the clock's range.
@@ -164,7 +164,7 @@ const QUEUE_SIGNALS_TTL: Duration = Duration::from_secs(1);
 /// router no `DashboardServer` serves: see [`DashboardState::action_lock_wait`].
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// When Retry or Abort stops waiting for a lock another transaction holds on its job, handed to the action in the
+/// When direct reads, Retry and Abort stop waiting for database locks. Passed to handlers in the
 /// request's extensions by [`enforce_request_limits`].
 ///
 /// The abort waited for the job's row lock, and the retry for its dedupe key's, with no bound of the server's own,
@@ -1759,14 +1759,6 @@ fn dashboard_task_result(result: Result<std::io::Result<()>, tokio::task::JoinEr
 
 const MAX_PAGE_SIZE: i64 = 100;
 const JOB_NAME_SUGGESTION_LIMIT: i64 = 20;
-const ALL_STATUSES: [JobStatus; 6] = [
-    JobStatus::Queued,
-    JobStatus::Running,
-    JobStatus::Complete,
-    JobStatus::Failed,
-    JobStatus::Aborting,
-    JobStatus::Aborted,
-];
 
 /// API failure: infrastructure errors become 500s, malformed requests 400s,
 /// lookups 404s, rejected state-changing requests 403s, throttled requests
@@ -1816,6 +1808,13 @@ impl IntoResponse for DashboardApiError {
             }
             DashboardApiError::RoundFailed => {
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal server error" }))).into_response()
+            }
+            DashboardApiError::Internal(Error::WaitTimeout) => {
+                (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": "dashboard request timed out" }))).into_response()
+            }
+            DashboardApiError::Internal(error) if is_lock_refusal(&error) => {
+                DashboardApiError::Unavailable("the database is locked by another transaction; try again")
+                    .into_response()
             }
             DashboardApiError::Internal(error) => {
                 tracing::error!(%error, "dashboard api error");
@@ -2033,11 +2032,12 @@ pub(crate) async fn health(State(state): State<Arc<DashboardState>>) -> Response
         .get(|| {
             let queues = state.queues.clone();
             async move {
+                let deadline = tokio::time::Instant::now() + ROUND_TIMEOUT;
                 let mut probes = tokio::task::JoinSet::new();
                 for queue in queues {
                     // Logged here, once per round, so an `unhealthy` answer has a reason on record.
                     probes.spawn(async move {
-                        let probed = queue.database().dashboard_probe().await;
+                        let probed = queue.database().dashboard_probe(Some(deadline)).await;
                         if let Err(error) = &probed {
                             tracing::warn!(queue = %queue.name(), %error, "dashboard health probe failed");
                         }
@@ -2095,12 +2095,13 @@ pub(crate) async fn list_queues(State(state): State<Arc<DashboardState>>) -> Res
 /// connection long after the round it belonged to had already answered —
 /// against the pool the worker dequeues, heartbeats and finalizes with.
 async fn queue_signals_round(queues: Vec<Queue>) -> Option<Vec<DashboardQueueSignals>> {
+    let deadline = tokio::time::Instant::now() + ROUND_TIMEOUT;
     let tasks: Vec<_> = queues
         .into_iter()
         .map(|queue| {
-            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                async move { queue.database().dashboard_signals().await },
-            ))
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                queue.database().dashboard_signals(Some(deadline)).await
+            }))
         })
         .collect();
     let mut signals = Vec::with_capacity(tasks.len());
@@ -2151,7 +2152,7 @@ fn filter_statuses(status: Option<&str>) -> Result<Vec<JobStatus>, DashboardApiE
         }
     }
     if statuses.is_empty() {
-        statuses.extend(ALL_STATUSES);
+        statuses.extend(JobStatus::ALL);
     }
     Ok(statuses)
 }
@@ -2241,10 +2242,14 @@ pub(crate) async fn list_jobs(
     State(state): State<Arc<DashboardState>>,
     Path(name): Path<String>,
     Query(query): Query<DashboardJobsQuery>,
+    deadline: Option<Extension<ActionDeadline>>,
 ) -> Result<Response, DashboardApiError> {
     let queue = queue_of(&state, &name)?;
     let DashboardFilteredJobsQuery { statuses, name, kind, limit, cursor } = query.filter()?;
-    let mut jobs = queue.database().dashboard_jobs_page(&statuses, &kind, name.as_deref(), cursor, limit + 1).await?;
+    let mut jobs = queue
+        .database()
+        .dashboard_jobs_page(&statuses, &kind, name.as_deref(), cursor, limit + 1, state.action_deadline(deadline))
+        .await?;
     let next_cursor = next_cursor(&mut jobs, limit, |job| {
         json!({
             "enqueued_at": job.enqueued_at,
@@ -2262,11 +2267,13 @@ pub(crate) async fn list_workers(
     State(state): State<Arc<DashboardState>>,
     Path(name): Path<String>,
     Query(query): Query<DashboardWorkersQuery>,
+    deadline: Option<Extension<ActionDeadline>>,
 ) -> Result<Response, DashboardApiError> {
     let queue = queue_of(&state, &name)?;
     let limit = page_limit(query.limit);
     let cursor = cursor_pair(query.cursor_started_at, query.cursor_id)?;
-    let mut workers = queue.database().dashboard_workers_page(cursor, limit + 1).await?;
+    let mut workers =
+        queue.database().dashboard_workers_page(cursor, limit + 1, state.action_deadline(deadline)).await?;
     let next_cursor = next_cursor(&mut workers, limit, |row| {
         json!({
             "started_at": row.worker.started_at,
@@ -2284,6 +2291,7 @@ pub(crate) async fn list_job_names(
     State(state): State<Arc<DashboardState>>,
     Path(name): Path<String>,
     Query(query): Query<DashboardJobNamesQuery>,
+    deadline: Option<Extension<ActionDeadline>>,
 ) -> Result<Response, DashboardApiError> {
     let queue = queue_of(&state, &name)?;
     let kind = job_kind(query.kind.as_deref())?;
@@ -2302,7 +2310,10 @@ pub(crate) async fn list_job_names(
     let names = if prefix.is_empty() {
         Vec::new()
     } else {
-        queue.database().dashboard_job_names(&statuses, kind, &prefix, JOB_NAME_SUGGESTION_LIMIT).await?
+        queue
+            .database()
+            .dashboard_job_names(&statuses, kind, &prefix, JOB_NAME_SUGGESTION_LIMIT, state.action_deadline(deadline))
+            .await?
     };
     Ok(Json(json!({ "names": names })).into_response())
 }
@@ -2310,18 +2321,28 @@ pub(crate) async fn list_job_names(
 pub(crate) async fn worker_detail(
     State(state): State<Arc<DashboardState>>,
     Path((name, id)): Path<(String, Uuid)>,
+    deadline: Option<Extension<ActionDeadline>>,
 ) -> Result<Response, DashboardApiError> {
     let queue = queue_of(&state, &name)?;
-    let worker = queue.database().dashboard_worker(id).await?.ok_or(DashboardApiError::NotFound("worker not found"))?;
+    let worker = queue
+        .database()
+        .dashboard_worker(id, state.action_deadline(deadline))
+        .await?
+        .ok_or(DashboardApiError::NotFound("worker not found"))?;
     Ok(Json(json!({ "worker": worker })).into_response())
 }
 
 pub(crate) async fn job_detail(
     State(state): State<Arc<DashboardState>>,
     Path((name, id)): Path<(String, Uuid)>,
+    deadline: Option<Extension<ActionDeadline>>,
 ) -> Result<Response, DashboardApiError> {
     let queue = queue_of(&state, &name)?;
-    let job = queue.database().dashboard_job(id).await?.ok_or(DashboardApiError::NotFound("job not found"))?;
+    let job = queue
+        .database()
+        .dashboard_job(id, state.action_deadline(deadline))
+        .await?
+        .ok_or(DashboardApiError::NotFound("job not found"))?;
     Ok(Json(json!({ "job": job })).into_response())
 }
 
@@ -2332,16 +2353,13 @@ pub(crate) async fn retry_job(
     headers: HeaderMap,
 ) -> Result<Response, DashboardApiError> {
     require_action_header(&headers)?;
+    let deadline = state.action_deadline(deadline);
     let queue = queue_of(&state, &name)?;
-    let job_id = queue
-        .database()
-        .retry_job_occurrence_within(id, "retried from dashboard", state.action_deadline(deadline))
-        .await
-        .map_err(|error| {
-            action_error(error, "the job or its dedupe key is locked by another transaction; try again")
-        })?;
+    let job_id = queue.database().retry_job_occurrence_within(id, "retried from dashboard", deadline).await.map_err(
+        |error| action_error(error, "the job or its dedupe key is locked by another transaction; try again"),
+    )?;
     if job_id.is_none() {
-        require_job(&queue, id).await?;
+        require_job(&queue, id, deadline).await?;
     }
     Ok(Json(json!({ "retried": job_id.is_some(), "job_id": job_id })).into_response())
 }
@@ -2353,14 +2371,15 @@ pub(crate) async fn abort_job(
     headers: HeaderMap,
 ) -> Result<Response, DashboardApiError> {
     require_action_header(&headers)?;
+    let deadline = state.action_deadline(deadline);
     let queue = queue_of(&state, &name)?;
     let aborted = queue
         .database()
-        .abort_within(id, "aborted from dashboard", state.action_deadline(deadline))
+        .abort_within(id, "aborted from dashboard", deadline)
         .await
         .map_err(|error| action_error(error, "the job is locked by another transaction; try again"))?;
     if !aborted {
-        require_job(&queue, id).await?;
+        require_job(&queue, id, deadline).await?;
     }
     Ok(Json(json!({ "aborted": aborted })).into_response())
 }
@@ -2368,12 +2387,13 @@ pub(crate) async fn abort_job(
 /// Answers a declined action on a job that no longer exists — purged by retention between the page's render and the
 /// click — as the `404` a read of it gets. A `false` there read as a refusal on account of the job's state, which the
 /// page then explained with causes that could not apply to a job that is gone.
-async fn require_job(queue: &Queue, id: Uuid) -> Result<(), DashboardApiError> {
-    if queue.database().dashboard_job_exists(id).await? {
-        Ok(())
-    } else {
-        Err(DashboardApiError::NotFound("job not found"))
-    }
+async fn require_job(queue: &Queue, id: Uuid, deadline: Option<tokio::time::Instant>) -> Result<(), DashboardApiError> {
+    let exists = queue
+        .database()
+        .dashboard_job_exists(id, deadline)
+        .await
+        .map_err(|error| action_error(error, "the jobs table is locked by another transaction; try again"))?;
+    if exists { Ok(()) } else { Err(DashboardApiError::NotFound("job not found")) }
 }
 
 /// What an action answers when the bound [`ActionDeadline`] puts on its lock waits ended it, which leaves the job
@@ -2408,7 +2428,7 @@ mod dashboard_api_tests {
             panic!("valid jobs query should produce a filter");
         };
         assert_eq!(filter.limit, MAX_PAGE_SIZE);
-        assert_eq!(filter.statuses, ALL_STATUSES);
+        assert_eq!(filter.statuses, JobStatus::ALL);
         assert_eq!(filter.kind, "job");
 
         let query = DashboardJobsQuery {
@@ -2561,9 +2581,7 @@ async fn enforce_request_limits(
     };
     match tokio::time::timeout(limits.timeout, run).await {
         Ok(response) => response,
-        Err(_) => {
-            (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": "dashboard request timed out" }))).into_response()
-        }
+        Err(_) => DashboardApiError::from(Error::WaitTimeout).into_response(),
     }
 }
 
@@ -5087,13 +5105,7 @@ pub(crate) const JOB_NAME_TYPEAHEAD_SQL: &str = r#"
             LIMIT $5
             "#;
 
-/// The job listing's page, given the keyset source to page through and the
-/// placeholder that bounds it.
-///
-/// Two statements share this because the `?name=` filter cannot be a parameter
-/// inside one: see [`JOB_PAGE_BY_NAME_SQL`]. Only the `keys` CTE differs, and
-/// duplicating a twenty-two column projection to vary one function call is how
-/// two statements that must agree stop agreeing.
+/// The two listings use the same projection and different indexed lookups for their keys.
 ///
 /// The row lookup is a correlated `LATERAL`, and its `LIMIT 1` is what keeps it
 /// one: a subquery the planner can flatten is flattened straight back into
@@ -5118,19 +5130,10 @@ pub(crate) const JOB_NAME_TYPEAHEAD_SQL: &str = r#"
 /// got there because its keys estimate happened to land lower, which is luck.
 /// This makes it so by construction for both.
 macro_rules! job_page_sql {
-    ($keys:literal, $limit:literal) => {
+    ($name:literal, $order:literal, $at:literal, $id:literal, $limit:literal) => {
         concat!(
+            crate::database::job_page_keys_sql!("ARRAY[$3::text]", "$2", $name, $order, $at, $id, $limit),
             r#"
-            WITH keys AS (
-                SELECT enqueued_at, id
-                FROM "#,
-            $keys,
-            r#"
-                ORDER BY enqueued_at DESC, id DESC
-                LIMIT "#,
-            $limit,
-            r#"
-            )
             SELECT
                 jobs.id,
                 jobs.dedupe_key,
@@ -5173,13 +5176,12 @@ macro_rules! job_page_sql {
 /// `jobs_dashboard_status_page_idx`. This is the dashboard's default view, so it
 /// is the one polled per open tab; its row lookup is why `job_page_sql!` is a
 /// lateral.
-pub(crate) const JOB_PAGE_SQL: &str =
-    job_page_sql!("pgqueue.job_page_keys($1, $3, $2::text[], $4::timestamptz, $5::uuid, $6)", "$6");
+pub(crate) const JOB_PAGE_SQL: &str = job_page_sql!("", "", "$4", "$5", "$6");
 
 /// The same page with the listing's `?name=` filter applied, riding
 /// `jobs_dashboard_name_page_idx`.
 ///
-/// A separate statement, and a separate SQL function, because the filter cannot
+/// A separate statement because the filter cannot
 /// be optional *inside* one. `(p_name IS NULL OR j.name = p_name)` only becomes
 /// an index condition if the planner folds the parameter into a constant, and
 /// the generic plan sqlx's prepared statements settle into never does. Measured
@@ -5195,7 +5197,7 @@ pub(crate) const JOB_PAGE_SQL: &str =
 /// plan happened to cost less; `force_generic_plan` — a common cure for
 /// planning overhead — lost it.
 pub(crate) const JOB_PAGE_BY_NAME_SQL: &str =
-    job_page_sql!("pgqueue.job_page_keys_by_name($1, $3, $2::text[], $4::text, $5::timestamptz, $6::uuid, $7)", "$7");
+    job_page_sql!("AND j.name BETWEEN $4 AND $4", "j.name, ", "$5", "$6", "$7");
 
 impl Database {
     pub(crate) async fn dashboard_jobs_page(
@@ -5205,6 +5207,7 @@ impl Database {
         name: Option<&str>,
         cursor: Option<(Timestamp, Uuid)>,
         limit: i64,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<DashboardJobSummaryRow>, Error> {
         if statuses.is_empty() {
             return Err(Error::Config("dashboard jobs page requires at least one status".into()));
@@ -5233,7 +5236,7 @@ impl Database {
                 .bind(cursor_id)
                 .bind(limit),
         };
-        Ok(page.fetch_all(self.pool()).await?)
+        self.query_with_deadline(deadline, async move |conn| page.fetch_all(conn).await).await
     }
 
     pub(crate) async fn dashboard_job_names(
@@ -5242,30 +5245,38 @@ impl Database {
         kind: &str,
         prefix: &str,
         limit: i64,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<String>, Error> {
         let statuses = statuses.iter().map(|status| status.as_str().to_owned()).collect::<Vec<_>>();
-        Ok(sqlx::query_scalar::<_, String>(JOB_NAME_TYPEAHEAD_SQL)
+        let query = sqlx::query_scalar::<_, String>(JOB_NAME_TYPEAHEAD_SQL)
             .bind(self.name())
             .bind(&statuses)
             .bind(kind)
             .bind(prefix)
-            .bind(limit)
-            .fetch_all(self.pool())
-            .await?)
+            .bind(limit);
+        self.query_with_deadline(deadline, async move |conn| query.fetch_all(conn).await).await
     }
 
     /// Whether job `id` is in this queue, for an action that declined to say whether it is gone: an existence probe on
     /// the primary key, which reads none of the bodies [`Database::dashboard_job`] renders.
-    pub(crate) async fn dashboard_job_exists(&self, id: Uuid) -> Result<bool, Error> {
-        Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pgqueue.jobs WHERE id = $1 AND queue = $2)")
-            .bind(id)
-            .bind(self.name())
-            .fetch_one(self.pool())
-            .await?)
+    pub(crate) async fn dashboard_job_exists(
+        &self,
+        id: Uuid,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool, Error> {
+        let query =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pgqueue.jobs WHERE id = $1 AND queue = $2)")
+                .bind(id)
+                .bind(self.name());
+        self.query_with_deadline(deadline, async move |conn| query.fetch_one(conn).await).await
     }
 
-    pub(crate) async fn dashboard_job(&self, id: Uuid) -> Result<Option<DashboardJobRow>, Error> {
-        let row = sqlx::query_as::<_, DashboardJobRecord>(
+    pub(crate) async fn dashboard_job(
+        &self,
+        id: Uuid,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<DashboardJobRow>, Error> {
+        let query = sqlx::query_as::<_, DashboardJobRecord>(
             r#"
             -- One character past the cap, so the client can tell a body that
             -- exactly filled it from one that was cut.
@@ -5323,22 +5334,23 @@ impl Database {
         )
         .bind(id)
         .bind(self.name())
-        .bind(MAX_BODY_CHARS)
-        .fetch_optional(self.pool())
-        .await?;
+        .bind(MAX_BODY_CHARS);
+        let row = self.query_with_deadline(deadline, async move |conn| query.fetch_optional(conn).await).await?;
 
         Ok(row.map(DashboardJobRow::from))
     }
 
-    pub(crate) async fn dashboard_signals(&self) -> Result<DashboardQueueSignals, Error> {
-        Ok(sqlx::query_as::<_, DashboardQueueSignals>(DASHBOARD_SIGNALS_SQL)
-            .bind(self.name())
-            .fetch_one(self.pool())
-            .await?)
+    pub(crate) async fn dashboard_signals(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<DashboardQueueSignals, Error> {
+        let query = sqlx::query_as::<_, DashboardQueueSignals>(DASHBOARD_SIGNALS_SQL).bind(self.name());
+        self.query_with_deadline(deadline, async move |conn| query.fetch_one(conn).await).await
     }
 
-    pub(crate) async fn dashboard_probe(&self) -> Result<(), Error> {
-        let _ = sqlx::query_scalar::<_, bool>(HEALTH_PROBE_SQL).bind(self.name()).fetch_one(self.pool()).await?;
+    pub(crate) async fn dashboard_probe(&self, deadline: Option<tokio::time::Instant>) -> Result<(), Error> {
+        let query = sqlx::query_scalar::<_, bool>(HEALTH_PROBE_SQL).bind(self.name());
+        self.query_with_deadline(deadline, async move |conn| query.fetch_one(conn).await).await?;
         Ok(())
     }
 
@@ -5346,46 +5358,29 @@ impl Database {
         &self,
         cursor: Option<(Timestamp, Uuid)>,
         limit: i64,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<DashboardWorkerRow>, Error> {
         if limit <= 0 {
             return Err(Error::Config("dashboard workers page limit must be greater than zero".into()));
         }
         let (cursor_time, cursor_id) = cursor.unzip();
-        Ok(sqlx::query_as::<_, DashboardWorkerRecord>(
-            r#"
-            -- Cut exactly as a job's bodies are, and for the same reason: both
-            -- foreign SQL can bypass the library's 1 MiB document cap, and this
-            -- returns up to a hundred leases. See `MAX_BODY_CHARS`.
-            SELECT
-                id,
-                queue,
-                left(stats::text, $4 + 1) AS stats,
-                left(metadata::text, $4 + 1) AS metadata,
-                started_at,
-                heartbeat_at,
-                expires_at
-            FROM pgqueue.workers
-            WHERE queue = $1
-              AND expires_at > now()
-              AND ($2::timestamptz IS NULL OR (started_at, id) > ($2, $3))
-            ORDER BY started_at, id
-            LIMIT $5
-            "#,
-        )
-        .bind(self.name())
-        .bind(cursor_time.map(|timestamp| timestamp.to_sqlx()))
-        .bind(cursor_id)
-        .bind(MAX_BODY_CHARS)
-        .bind(limit)
-        .fetch_all(self.pool())
-        .await?
-        .into_iter()
-        .map(DashboardWorkerRow::from)
-        .collect())
+        // Cap documents from SQL writers at the same limit as job bodies. See `MAX_BODY_CHARS`.
+        let query = sqlx::query_as::<_, DashboardWorkerRecord>(crate::database::DASHBOARD_WORKERS_PAGE_SQL)
+            .bind(self.name())
+            .bind(cursor_time.map(|timestamp| timestamp.to_sqlx()))
+            .bind(cursor_id)
+            .bind(MAX_BODY_CHARS)
+            .bind(limit);
+        let rows = self.query_with_deadline(deadline, async move |conn| query.fetch_all(conn).await).await?;
+        Ok(rows.into_iter().map(DashboardWorkerRow::from).collect())
     }
 
-    pub(crate) async fn dashboard_worker(&self, id: Uuid) -> Result<Option<DashboardWorkerRow>, Error> {
-        Ok(sqlx::query_as::<_, DashboardWorkerRecord>(
+    pub(crate) async fn dashboard_worker(
+        &self,
+        id: Uuid,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<DashboardWorkerRow>, Error> {
+        let query = sqlx::query_as::<_, DashboardWorkerRecord>(
             r#"
             SELECT
                 id,
@@ -5401,9 +5396,8 @@ impl Database {
         )
         .bind(id)
         .bind(self.name())
-        .bind(MAX_BODY_CHARS)
-        .fetch_optional(self.pool())
-        .await?
-        .map(DashboardWorkerRow::from))
+        .bind(MAX_BODY_CHARS);
+        let row = self.query_with_deadline(deadline, async move |conn| query.fetch_optional(conn).await).await?;
+        Ok(row.map(DashboardWorkerRow::from))
     }
 }

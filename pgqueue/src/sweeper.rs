@@ -201,10 +201,6 @@ pub(crate) fn swept_marker() -> &'static Value {
     &SWEPT_MARKER
 }
 
-pub(crate) fn is_swept_marked(error: Option<&str>, result: Option<&Value>) -> bool {
-    error == Some(SWEPT) && result.and_then(Value::as_str) == Some(SWEPT_RESULT)
-}
-
 /// Cluster-coordinated sweeper that purges expired rows and recovers stuck jobs.
 ///
 /// Holds its advisory leadership lock on a dedicated connection until it either
@@ -359,10 +355,8 @@ impl Sweeper {
         }
         if operations.stuck_jobs {
             let stuck = self.recover_stuck_jobs(batch_size, grace_ms, &mut report).await?;
-            // A full batch is more work only if the pass changed something. The scan also returns marked rows still
-            // inside their owner's cooperative window, which both recovery batches refuse until it passes, and it
-            // returns the same rows again until then — so a full batch of them made every drain repeat the whole scan
-            // to its budget, and a grace longer than a few sweep intervals reported the sweeper as falling behind.
+            // The scan excludes rows still inside grace. A concurrent lock or renewed lease
+            // can still prevent both writes, so only repeat a full batch that made progress.
             let progressed = !(report.cancelling.is_empty() && report.swept.is_empty());
             report.unfinished.stuck_jobs = stuck == batch_size as usize && progressed;
         }
@@ -373,7 +367,7 @@ impl Sweeper {
     /// Deletes one batch of expired terminal job rows.
     async fn purge_expired_jobs(&self, batch_size: i64) -> Result<u64, Error> {
         let database = &self.database;
-        Ok(sqlx::query(
+        let query = sqlx::query(
             r#"
             WITH expired AS (
                 SELECT id FROM pgqueue.jobs
@@ -390,16 +384,14 @@ impl Sweeper {
             "#,
         )
         .bind(database.name())
-        .bind(batch_size)
-        .execute(database.pool())
-        .await?
-        .rows_affected())
+        .bind(batch_size);
+        Ok(database.worker_query(async move |conn| query.execute(conn).await).await?.rows_affected())
     }
 
     /// Deletes one batch of expired cron occurrence claims.
     async fn purge_cron_occurrences(&self, batch_size: i64) -> Result<u64, Error> {
         let database = &self.database;
-        Ok(sqlx::query(
+        let query = sqlx::query(
             r#"
             WITH expired AS (
                 SELECT queue, dedupe_key, scheduled_at
@@ -417,10 +409,8 @@ impl Sweeper {
             "#,
         )
         .bind(database.name())
-        .bind(batch_size)
-        .execute(database.pool())
-        .await?
-        .rows_affected())
+        .bind(batch_size);
+        Ok(database.worker_query(async move |conn| query.execute(conn).await).await?.rows_affected())
     }
 
     /// Deletes one batch of worker leases that have been expired for at least
@@ -449,7 +439,7 @@ impl Sweeper {
     /// worker pages — carries `expires_at > now()`.
     async fn purge_worker_leases(&self, batch_size: i64, grace_ms: i64) -> Result<u64, Error> {
         let database = &self.database;
-        Ok(sqlx::query(
+        let query = sqlx::query(
             r#"
             WITH expired AS (
                 SELECT id FROM pgqueue.workers
@@ -469,10 +459,8 @@ impl Sweeper {
         )
         .bind(database.name())
         .bind(batch_size)
-        .bind(grace_ms)
-        .execute(database.pool())
-        .await?
-        .rows_affected())
+        .bind(grace_ms);
+        Ok(database.worker_query(async move |conn| query.execute(conn).await).await?.rows_affected())
     }
 
     /// Asks stuck running jobs to abort (phase one) and recovers rows whose
@@ -512,7 +500,7 @@ impl Sweeper {
         report: &mut SweeperReport,
     ) -> Result<usize, Error> {
         let database = &self.database;
-        let stuck = sqlx::query_as::<_, DatabaseStuckJob>(
+        let query = sqlx::query_as::<_, DatabaseStuckJob>(
             r#"
             SELECT
                 j.id,
@@ -523,8 +511,8 @@ impl Sweeper {
                 j.max_attempts,
                 j.retry_delay_ms,
                 j.backoff,
-                j.error,
-                j.result,
+                -- Read the marker without transferring prior errors or decoding arbitrary result documents.
+                (j.error IS NOT DISTINCT FROM $4 AND j.result IS NOT DISTINCT FROM $5) AS swept,
                 j.worker_id,
                 -- Which phase this row belongs to: whether the attempt's owner
                 -- is past the cooperative abort window phase one opens.
@@ -590,7 +578,9 @@ impl Sweeper {
                 ON lease.id = j.worker_id AND lease.queue = j.queue
             WHERE j.queue = $1
               AND j.status IN ('running', 'aborting')
-              -- A row already carrying the sweeper's marker pair was
+              -- Only an aborting row can be waiting for phase two. Ignore stale markers on a running row
+              -- so a healthy attempt cannot fill the batch without passing the phase-one stuckness check.
+              -- An aborting row carrying the sweeper's marker pair was
               -- adjudicated stuck by the pass that marked it, and stays in the
               -- scan on the marker alone: the mark stamped `touched_at`, which
               -- is the clock `pgqueue.job_is_stuck`'s second trigger reads,
@@ -599,7 +589,11 @@ impl Sweeper {
               -- Whether such a row may actually be *taken* is the recovery
               -- batches' decision, on the owner's lease row and the mark's age.
               AND (pgqueue.job_is_stuck(j, $2, lease.expires_at)
-                   OR (j.error IS NOT DISTINCT FROM $4 AND j.result IS NOT DISTINCT FROM $5))
+                   OR (j.status = 'aborting' AND j.error IS NOT DISTINCT FROM $4 AND j.result IS NOT DISTINCT FROM $5))
+              -- Leave room for jobs the recovery writes can act on. An abort whose owner
+              -- still has its grace period is ineligible for both writes.
+              AND (j.status = 'running' OR lease.id IS NULL
+                   OR COALESCE(j.touched_at, j.started_at) + ($2::bigint * interval '1 millisecond') <= now())
               AND (
                   j.status = 'running'
                   OR lease.expires_at IS NULL
@@ -632,9 +626,8 @@ impl Sweeper {
         .bind(grace_ms)
         .bind(batch_size)
         .bind(SWEPT)
-        .bind(swept_marker())
-        .fetch_all(database.pool())
-        .await?;
+        .bind(swept_marker());
+        let stuck = database.worker_query(async move |conn| query.fetch_all(conn).await).await?;
         let examined = stuck.len();
 
         let (running, aborting): (Vec<DatabaseStuckJob>, Vec<DatabaseStuckJob>) =
@@ -649,7 +642,7 @@ impl Sweeper {
             let ids = running.iter().map(|job| job.id).collect::<Vec<_>>();
             let attempts = running.iter().map(|job| job.attempts).collect::<Vec<_>>();
             let worker_ids = running.iter().map(|job| job.worker_id).collect::<Vec<_>>();
-            marked = sqlx::query_scalar::<_, Uuid>(
+            let query = sqlx::query_scalar::<_, Uuid>(
                 r#"
                 WITH markable AS (
                     SELECT j.id
@@ -676,7 +669,7 @@ impl Sweeper {
                 -- the owner gets `sweep_grace` from this mark however quickly
                 -- the next pass follows — a drain repeats a full batch's pass
                 -- after milliseconds, not after a sweep interval.
-                SET status = 'aborting', error = $5, result = $6, touched_at = now()
+                SET status = 'aborting', error = $5, result = $6, touched_at = clock_timestamp()
                 -- By id alone: `markable` holds every row it returns,
                 -- re-checked on the row's latest version, so none can change
                 -- before this writes it.
@@ -691,11 +684,12 @@ impl Sweeper {
             .bind(&worker_ids as &[Option<Uuid>])
             .bind(SWEPT)
             .bind(swept_marker())
-            .bind(grace_ms)
-            .fetch_all(database.pool())
-            .await?
-            .into_iter()
-            .collect::<HashSet<_>>();
+            .bind(grace_ms);
+            marked = database
+                .worker_query(async move |conn| query.fetch_all(conn).await)
+                .await?
+                .into_iter()
+                .collect::<HashSet<_>>();
 
             for job in &running {
                 if marked.contains(&job.id) {
@@ -736,9 +730,7 @@ impl Sweeper {
                 // whatever the snapshot it was read from still says; one found
                 // already `aborting` had to be marked by an earlier pass to be
                 // requeued rather than aborted.
-                let swept =
-                    job.status == JobStatus::Running || is_swept_marked(job.error.as_deref(), job.result.as_ref());
-                swept && job.is_retryable()
+                (job.status == JobStatus::Running || job.swept) && job.is_retryable()
             });
 
         let retried = database.retry_swept_abandoned_batch(&retryable).await?;

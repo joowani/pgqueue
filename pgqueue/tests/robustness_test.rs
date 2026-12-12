@@ -1332,6 +1332,73 @@ async fn test_a_resolver_row_lock_timeout_rolls_back_the_whole_batch(pool: PgPoo
     }
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn test_background_resolver_refunds_unlocked_claims_while_a_sibling_is_locked(pool: PgPool) {
+    // A shorter statement timeout reports a different SQLSTATE than the resolver's lock timeout.
+    let worker_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(pool.connect_options().as_ref().clone().options([("statement_timeout", "150ms")]))
+        .await
+        .unwrap();
+    let db = TestDb::new(worker_pool).await;
+    let worker_id = uuid::Uuid::now_v7();
+    db.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(30)).await.unwrap();
+    for _ in 0..2 {
+        db.queue.enqueue_raw(crate::with_config("lost_ack", |config| config.timeout = None)).await.unwrap();
+    }
+    let held = pgqueue::__test_support::dequeue_worker(&db.queue, 2, worker_id).await.unwrap();
+    let claims = held.iter().map(|row| (row.id, row.attempts, row.started_at)).collect::<Vec<_>>();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
+        .bind(held[0].id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    pgqueue::__test_support::drop_armed_dequeue_claim_guard(&db.queue, worker_id, &claims);
+    let wait_for_refund = async |id| {
+        crate::wait_until(Duration::from_secs(5), Duration::from_millis(20), "claim was never refunded", || async {
+            let current = db.queue.fetch_job(id).await.unwrap().unwrap();
+            current.status == JobStatus::Queued && current.refunds == 1
+        })
+        .await;
+    };
+    wait_for_refund(held[1].id).await;
+    assert_eq!(db.queue.fetch_job(held[0].id).await.unwrap().unwrap().status, JobStatus::Running);
+    holder.rollback().await.unwrap();
+    wait_for_refund(held[0].id).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_background_resolver_splits_claims_that_exceed_the_transaction_timeout(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let worker = uuid::Uuid::now_v7();
+    db.queue.write_worker_info(worker, json!({}), None, Duration::from_secs(60)).await.unwrap();
+    for _ in 0..8 {
+        db.queue.enqueue_raw(crate::with_config("lost_batch", |config| config.timeout = None)).await.unwrap();
+    }
+    let held = pgqueue::__test_support::dequeue_worker(&db.queue, 8, worker).await.unwrap();
+    let claims = held.iter().map(|row| (row.id, row.attempts, row.started_at)).collect::<Vec<_>>();
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow_refund() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_sleep(0.05); RETURN NEW; END $$;
+         CREATE TRIGGER slow_refund BEFORE UPDATE ON pgqueue.jobs
+         FOR EACH ROW WHEN (NEW.refunds > OLD.refunds) EXECUTE FUNCTION slow_refund()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = pool.connect_options().as_ref().clone().options([("transaction_timeout", "320ms")]);
+    let recovery = TestDb::new(sqlx::postgres::PgPoolOptions::new().connect_with(options).await.unwrap()).await;
+    pgqueue::__test_support::drop_armed_dequeue_claim_guard(&recovery.queue, worker, &claims);
+    crate::wait_until(Duration::from_secs(8), Duration::from_millis(25), "recovery never made progress", || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs WHERE status = 'queued' AND refunds = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            == 8
+    })
+    .await;
+}
+
 /// The other half of the shared lock: claims need ordering only against a resolver, so two claims of one worker in
 /// flight together both take work, and `SKIP LOCKED` keeps them off each other's rows. An exclusive lock refused the
 /// second claim, or made it wait for the first to commit.
@@ -1496,6 +1563,14 @@ async fn test_the_queues_own_transactions_bound_how_long_they_may_sit_idle(pool:
     let db = TestDb::new(crate::pool_with_max(&pool, 1).await).await;
     let worker_id = uuid::Uuid::now_v7();
     db.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(30)).await.unwrap();
+    // Statement triggers record even the autocommit renewal that found no row.
+    // The subsequent INSERT ... ON CONFLICT fires both UPDATE and INSERT triggers.
+    let creation = crate::idle_bounds_seen(&pool).await;
+    assert_eq!(creation[0], ("UPDATE workers".to_owned(), "0".to_owned()));
+    assert!(creation[1..].iter().any(|(writer, _)| writer == "INSERT workers"));
+    assert!(creation[1..].iter().all(|(_, setting)| setting == crate::QUEUE_TRANSACTION_IDLE_BOUND));
+    db.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(crate::idle_bounds_seen(&pool).await, [("UPDATE workers".to_owned(), "0".to_owned())]);
     let keyless = db.queue.enqueue_raw(new_job("idle_bound", |_| {})).await.unwrap().job_id();
     let seen = crate::idle_bounds_seen(&pool).await;
     assert!(

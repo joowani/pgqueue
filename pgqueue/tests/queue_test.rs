@@ -437,22 +437,22 @@ async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics
         let statements = [
             (
                 "finish",
-                "uuid, text, jsonb, text, integer, uuid, text, boolean, text, jsonb, text, text",
+                "uuid, text, jsonb, text, integer, uuid, text, boolean, text, jsonb, text, text, boolean",
                 pgqueue::__test_support::finish_guarded_sql(),
                 format!(
                     "'{id}', 'complete', '{{}}', NULL, 1, '{worker_id}', '{queue}', false, 'swept', \
-                     '\"pgqueue:swept\"', 'done', 'payload'"
+                     '\"pgqueue:swept\"', 'done', 'payload', true"
                 ),
                 false,
             ),
             (
                 "requeue",
                 "uuid, bigint, text, integer, uuid, text, boolean, boolean, boolean, text, jsonb, text, boolean, \
-                 timestamptz",
+                 timestamptz, boolean",
                 pgqueue::__test_support::requeue_guarded_sql(),
                 format!(
                     "'{id}', 0, 'boom', 1, '{worker_id}', '{queue}', false, true, true, 'swept', \
-                     '\"pgqueue:swept\"', 'enqueue', false, NULL"
+                     '\"pgqueue:swept\"', 'enqueue', false, NULL, true"
                 ),
                 false,
             ),
@@ -465,9 +465,9 @@ async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics
             ),
             (
                 "abort poll",
-                "uuid[], text",
+                "uuid[], text, text, jsonb",
                 pgqueue::__test_support::abort_poll_sql(),
-                format!("ARRAY['{id}'::uuid], '{queue}'"),
+                format!("ARRAY['{id}'::uuid], '{queue}', 'swept', '\"pgqueue:swept\"'"),
                 true,
             ),
         ];
@@ -589,7 +589,7 @@ async fn analyzed_plan(pool: &PgPool, plan_cache_mode: &str, types: &str, sql: &
     // inside a transaction that is thrown away.
     sqlx::raw_sql("BEGIN").execute(&mut *connection).await.unwrap();
     let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) EXECUTE statement_under_test({args})"
+        "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) EXECUTE statement_under_test({args})"
     )))
     .fetch_all(&mut *connection)
     .await
@@ -611,10 +611,7 @@ async fn analyzed_plan(pool: &PgPool, plan_cache_mode: &str, types: &str, sql: &
 /// Every index on `jobs` is paid for by every enqueue and by every attempt
 /// state change — which already rewrites five entries — so the set is pinned
 /// here and adding one has to be a deliberate decision. `jobs_name_status_idx`
-/// was not: no statement the crate issues ever selected it. `Queue::jobs_page`
-/// documents that its `status` and `name` filters are deliberately *not*
-/// index-backed for exactly this reason, and the dashboard's own listing pages
-/// through the kind-qualified indexes below.
+/// was unused. Filtered pages now reuse the dashboard's kind-qualified indexes.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_migrations_install_only_the_job_indexes_the_crate_reads(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
@@ -3207,6 +3204,36 @@ async fn test_finish_failed_counts_and_stores_error(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn test_retry_delay_starts_after_a_row_lock_wait(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let consumer = leased_consumer(&db.queue, Uuid::now_v7()).await;
+    let id = db
+        .queue
+        .enqueue_raw(with_config("locked-retry", |config| {
+            config.max_attempts = 2;
+            config.retry_delay = Duration::from_secs(30);
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt = consumer.dequeue(1).await.unwrap().remove(0);
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE").bind(id).fetch_one(&mut *holder).await.unwrap();
+    let retrying = tokio::spawn(async move { attempt.retry("retry after lock").await });
+    wait_for_lock_waiter(&db, "%WITH requeued AS (%", "retry did not wait for the job lock").await;
+    let released_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap()
+        .to_jiff();
+    holder.rollback().await.unwrap();
+    assert!(retrying.await.unwrap().unwrap());
+    let row = db.queue.fetch_job(id).await.unwrap().unwrap();
+    assert!(row.scheduled_at >= released_at + SignedDuration::from_secs(30));
+    assert!(row.touched_at.unwrap() >= released_at);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn test_retry_requeues_with_delay(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     db.queue
@@ -3444,8 +3471,7 @@ async fn test_jobs_page_filters_and_paginates(pool: PgPool) {
     assert_eq!(page.len(), 1, "cursor past the first three");
 }
 
-/// A page's cost must track the page, not how deep the cursor sits. As
-/// `($5 IS NULL OR (enqueued_at, id) < ($5, $6))` the cursor was a `Filter`
+/// A page's cost must track the page size. An optional cursor comparison was a `Filter`
 /// under the generic plan sqlx's prepared statements settle into, so every
 /// later page read — and threw away — every row newer than its cursor.
 #[sqlx::test(migrations = "./migrations")]
@@ -3453,7 +3479,7 @@ async fn test_jobs_page_cursor_bounds_the_index_scan(pool: PgPool) {
     let _db = TestDb::new(pool.clone()).await;
     sqlx::query(
         "INSERT INTO pgqueue.jobs (queue, name, status, enqueued_at)
-         SELECT 'default', 'job_' || (g % 50), 'complete', now() - (g * interval '1 second')
+         SELECT 'default', 'common', 'complete', now() - (g * interval '1 second')
          FROM generate_series(1, 20000) AS g",
     )
     .execute(&pool)
@@ -3464,8 +3490,8 @@ async fn test_jobs_page_cursor_bounds_the_index_scan(pool: PgPool) {
     let plan = crate::dashboard_test::generic_plan_for(
         &pool,
         pgqueue::__test_support::jobs_page_sql(),
-        "text, text, text, bigint, timestamptz, uuid",
-        "'default', NULL, NULL, 50, now() - interval '1 hour', '01890a5d-ac96-774b-bcce-b302099a8057'",
+        "text, timestamptz, uuid, bigint",
+        "'default', now() - interval '1 hour', '01890a5d-ac96-774b-bcce-b302099a8057', 50",
     )
     .await;
     assert!(
@@ -3476,6 +3502,97 @@ async fn test_jobs_page_cursor_bounds_the_index_scan(pool: PgPool) {
         !plan.lines().any(|line| line.contains("Filter:") && line.contains("enqueued_at")),
         "a page must not read and discard every row newer than its cursor: {plan}"
     );
+
+    for (sql, types, args, deep, index) in [
+        (
+            pgqueue::__test_support::JOBS_BY_STATUS_SQL,
+            "text, timestamptz, uuid, bigint, text[]",
+            "'default', NULL, NULL, 1, ARRAY['failed']",
+            "'default', now() - interval '5 hours', '01890a5d-ac96-774b-bcce-b302099a8057', 1, ARRAY['complete']",
+            "jobs_dashboard_status_page_idx",
+        ),
+        (
+            pgqueue::__test_support::JOBS_BY_NAME_SQL,
+            "text, timestamptz, uuid, bigint, text[], text",
+            "'default', NULL, NULL, 1, ARRAY['complete'], 'missing'",
+            "'default', now() - interval '5 hours', '01890a5d-ac96-774b-bcce-b302099a8057', 1,
+             ARRAY['complete'], 'common'",
+            "jobs_dashboard_name_page_idx",
+        ),
+    ] {
+        let plan = analyzed_plan(&pool, "force_generic_plan", types, sql, args).await;
+        assert!(plan.contains(index) && plan.contains("jobs_pkey"), "{plan}");
+        assert!(!plan.contains("Rows Removed by Filter") && !plan.contains("Seq Scan on jobs"), "{plan}");
+        // An Index Cond alone doesn't show how many leaf pages the B-tree walked.
+        // Fetch one real row past 18,000 newer entries and count the entire plan's buffers.
+        let plan = analyzed_plan(&pool, "force_generic_plan", types, sql, deep).await;
+        let buffers = plan.lines().find(|line| line.contains("Buffers: shared")).unwrap();
+        let pages: usize = buffers
+            .split_whitespace()
+            .filter_map(|part| part.strip_prefix("hit=").or_else(|| part.strip_prefix("read=")))
+            .map(|count| count.parse::<usize>().unwrap())
+            .sum();
+        assert!(plan.contains(index) && (1..50).contains(&pages), "{plan}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_filtered_pages_merge_kinds_and_statuses_at_tied_timestamps(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    sqlx::query(
+        "INSERT INTO pgqueue.jobs (queue, name, kind, status, enqueued_at)
+         SELECT $1, name, kind, status, now()
+         FROM unnest(ARRAY['wanted','other']) AS name
+         CROSS JOIN unnest(ARRAY['job','cron']) AS kind
+         CROSS JOIN unnest(ARRAY['complete','failed','queued']) AS status",
+    )
+    .bind(db.queue.name())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let all = db.queue.jobs_page(JobFilter::default()).await.unwrap();
+    for (name, status) in [
+        (Some("wanted"), None),
+        (None, Some(JobStatus::Failed)),
+        (Some("wanted"), Some(JobStatus::Queued)),
+    ] {
+        let mut filter = JobFilter { name: name.map(str::to_owned), status, limit: Some(1), before: None };
+        for expected in all
+            .iter()
+            .filter(|job| name.is_none_or(|name| job.name == name) && status.is_none_or(|status| job.status == status))
+        {
+            let page = db.queue.jobs_page(filter.clone()).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].id, expected.id);
+            filter.before = Some(JobCursor::from(&page[0]));
+        }
+        assert!(db.queue.jobs_page(filter).await.unwrap().is_empty());
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_worker_pages_seek_directly_to_the_cursor(pool: PgPool) {
+    let _db = TestDb::new(pool.clone()).await;
+    sqlx::query(
+        "INSERT INTO pgqueue.workers (id, queue, started_at, expires_at)
+         SELECT uuidv7(), 'default', now() - g * interval '1 second', now() + interval '1 hour'
+         FROM generate_series(1, 10000) AS g",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql("ANALYZE pgqueue.workers").execute(&pool).await.unwrap();
+    for (sql, types, args) in [
+        (pgqueue::__test_support::WORKERS_PAGE_SQL, "text, timestamptz, uuid, bigint", "50"),
+        (pgqueue::__test_support::DASHBOARD_WORKERS_PAGE_SQL, "text, timestamptz, uuid, integer, bigint", "100, 50"),
+    ] {
+        let args = format!("'default', now() - interval '100 seconds', '01890a5d-ac96-774b-bcce-b302099a8057', {args}");
+        let plan = analyzed_plan(&pool, "force_generic_plan", types, sql, &args).await;
+        assert!(
+            plan.lines().any(|line| line.contains("Index Cond:") && line.contains("ROW(started_at, id) >")),
+            "{plan}"
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -3537,7 +3654,7 @@ async fn test_consumer_heartbeat_lease_starts_after_a_row_lock_wait(pool: PgPool
         .unwrap();
     let renewal = consumer.clone();
     let heartbeat = tokio::spawn(async move { renewal.heartbeat(json!({}), None, Duration::from_millis(500)).await });
-    wait_for_lock_waiter(&db, "%INSERT INTO pgqueue.workers%", "heartbeat did not wait for the worker lock").await;
+    wait_for_lock_waiter(&db, "%UPDATE pgqueue.workers%", "heartbeat did not wait for the worker lock").await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     let released_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
         .fetch_one(&pool)
@@ -3556,6 +3673,43 @@ async fn test_consumer_heartbeat_lease_starts_after_a_row_lock_wait(pool: PgPool
     let attempts = consumer.dequeue(1).await.unwrap();
     assert_eq!(attempts.len(), 1, "a successful renewal must leave intake open");
     assert!(attempts[0].finish(JobStatus::Complete, None, None).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_consumer_heartbeat_starts_its_lease_after_an_index_wait(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    for deleting in [true, false] {
+        let id = Uuid::now_v7();
+        let consumer = db.queue.consumer(id);
+        if deleting {
+            consumer.heartbeat(json!({}), None, Duration::from_secs(30)).await.unwrap();
+        }
+        let mut holder = pool.begin().await.unwrap();
+        let sql = if deleting {
+            "DELETE FROM pgqueue.workers WHERE id = $1"
+        } else {
+            "INSERT INTO pgqueue.workers (id, queue, expires_at) VALUES ($1, 'default', now())"
+        };
+        sqlx::query(sql).bind(id).execute(&mut *holder).await.unwrap();
+        let renewal = tokio::spawn(async move { consumer.heartbeat(json!({}), None, Duration::from_secs(1)).await });
+        let statement = if deleting { "%UPDATE pgqueue.workers%" } else { "%INSERT INTO pgqueue.workers%" };
+        wait_for_lock_waiter(&db, statement, "heartbeat did not wait for the competing writer").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let released = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap()
+            .to_jiff();
+        if deleting {
+            holder.commit().await.unwrap();
+        } else {
+            holder.rollback().await.unwrap();
+        }
+        renewal.await.unwrap().unwrap();
+        let row = list_workers(&db.queue).await.into_iter().find(|w| w.id == id).unwrap();
+        assert!(row.heartbeat_at >= released);
+        assert!(row.expires_at >= released + SignedDuration::from_secs(1));
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -4102,6 +4256,30 @@ async fn test_sweep_batch_skips_live_dedupe_blocker_and_recovers_unkeyed_job(poo
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn test_sweep_ignores_stale_markers_on_a_live_running_job(pool: PgPool) {
+    let db = TestDb::with(pool.clone(), |builder| builder.sweep_batch_size(1)).await;
+    let owner = Uuid::now_v7();
+    db.queue.write_worker_info(owner, json!({}), None, Duration::from_secs(30)).await.unwrap();
+    let live = db.queue.enqueue_raw(with_config("live", |config| config.timeout = None)).await.unwrap().job_id();
+    db.queue.dequeue(1, owner).await.unwrap();
+    sqlx::query(
+        "UPDATE pgqueue.jobs SET error = 'swept', result = $2, touched_at = now() - interval '1 year' WHERE id = $1",
+    )
+    .bind(live)
+    .bind(json!("pgqueue:swept"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let lost = db.queue.enqueue_raw(new_job("lost", |_| {})).await.unwrap().job_id();
+    db.queue.dequeue(1, Uuid::now_v7()).await.unwrap();
+    backdate_job_liveness(&db, lost).await;
+    let mut sweeper = db.queue.sweeper();
+    assert_eq!(sweeper.sweep().await.unwrap().swept, [lost]);
+    assert_eq!(db.queue.fetch_job(live).await.unwrap().unwrap().status, JobStatus::Running);
+    sweeper.release().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn test_user_abort_reason_cannot_forge_the_sweeper_marker(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     let id = db
@@ -4370,6 +4548,95 @@ async fn test_dropping_a_sweeper_releases_leadership(pool: PgPool) {
     follower.into_inner().release().await;
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn test_sweep_recovers_aborts_with_no_touch_timestamp(pool: PgPool) {
+    let db = TestDb::with(pool.clone(), |builder| builder.sweep_grace(Duration::from_secs(30))).await;
+    let mut sweeper = db.queue.sweeper();
+    for retry in [false, true] {
+        let worker = Uuid::now_v7();
+        db.queue.write_worker_info(worker, json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let id = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO pgqueue.jobs
+                 (queue, name, worker_id, status, attempts, max_attempts, started_at, timeout_ms, error, result)
+             VALUES ('default', 'untouched', $1, 'aborting', 1, $2, now() - interval '1 hour', 100, 'swept', $3)
+             RETURNING id",
+        )
+        .bind(worker)
+        .bind(if retry { 2 } else { 1 })
+        .bind(json!("pgqueue:swept"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if retry {
+            sqlx::query("UPDATE pgqueue.workers SET expires_at = now() WHERE id = $1")
+                .bind(worker)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let report = sweeper.sweep().await.unwrap();
+        assert_eq!(report.swept, [id]);
+        let row = db.queue.fetch_job(id).await.unwrap().unwrap();
+        assert_eq!(row.status, if retry { JobStatus::Queued } else { JobStatus::Aborted });
+    }
+    sweeper.release().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_sweep_grace_and_retry_delay_start_after_a_table_lock_wait(pool: PgPool) {
+    let db = TestDb::with(crate::pool_with_max(&pool, 1).await, |b| b.sweep_grace(Duration::from_secs(30))).await;
+    let control = TestDb::new(crate::pool_with_max(&pool, 1).await).await;
+    let mut sweeper = db.queue.sweeper();
+    let operations = pgqueue::SweepOperations { stuck_jobs: true, ..pgqueue::SweepOperations::NONE };
+    // The first pair of passes prepares both writes on the only pooled connection.
+    for warmup in [true, false] {
+        let worker = Uuid::now_v7();
+        db.queue.write_worker_lease(worker, json!({}), None, Duration::from_secs(60), true).await.unwrap();
+        let id = db
+            .queue
+            .enqueue_raw(with_config("held-sweep", |config| {
+                config.max_attempts = 3;
+                config.timeout = Some(Duration::from_millis(20));
+                config.retry_delay = Duration::from_secs(30);
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        db.queue.dequeue(1, worker).await.unwrap();
+        backdate_job_liveness(&db, id).await;
+        for mark in [true, false] {
+            if !mark {
+                sqlx::query("DELETE FROM pgqueue.workers WHERE id = $1").bind(worker).execute(&pool).await.unwrap();
+            }
+            if warmup {
+                sweeper.sweep_operations(operations).await.unwrap();
+                continue;
+            }
+            let mut holder = pool.begin().await.unwrap();
+            sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+            let pattern = if mark { "%WITH markable AS (%" } else { "%WITH requested AS (%" };
+            let sweep = tokio::spawn(async move {
+                sweeper.sweep_operations(operations).await.unwrap();
+                sweeper
+            });
+            wait_for_lock_waiter(&control, pattern, "sweep did not block on the write").await;
+            let released = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap()
+                .to_jiff();
+            holder.rollback().await.unwrap();
+            sweeper = sweep.await.unwrap();
+            let row = db.queue.fetch_job(id).await.unwrap().unwrap();
+            assert!(row.touched_at.unwrap() >= released);
+            if !mark {
+                assert!(row.scheduled_at >= released + SignedDuration::from_secs(30));
+            }
+        }
+    }
+    sweeper.release().await;
+}
+
 /// The cooperative abort window is `sweep_grace` measured from the abort mark,
 /// not the accident of when the next pass happens to run: a drain that repeats
 /// a full batch's pass within milliseconds used to recover rows the previous
@@ -4464,6 +4731,27 @@ async fn test_a_wedged_sweep_pass_releases_leadership_at_its_deadline(pool: PgPo
 fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
     ids.sort();
     ids
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_sweep_recovers_a_batch_with_an_unreadable_result(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    // Direct SQL writers can store deeper JSON than serde_json accepts. Recovery only needs the marker pair.
+    let ids = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO pgqueue.jobs (queue, name, status, started_at, attempts, max_attempts, result)
+         SELECT $1, 'stuck', 'running', now() - interval '1 day', 1, 2,
+                CASE WHEN g = 1 THEN (repeat('[', 130) || '0' || repeat(']', 130))::jsonb END
+         FROM generate_series(1, 2) AS g RETURNING id",
+    )
+    .bind(db.queue.name())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut sweeper = db.queue.sweeper();
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(sorted(report.swept), sorted(ids));
+    assert_eq!(db.queue.counts().await.unwrap().queued, 2);
+    sweeper.release().await;
 }
 
 /// Takes `ids`' row locks in a transaction of its own and leaves it open, as an operator investigating a stuck job
@@ -4824,10 +5112,8 @@ async fn test_a_stalled_workers_lapsed_lease_keeps_its_cooperative_abort_window(
     sweeper.release().await;
 }
 
-/// A pass that fills its stuck-job batch has more work only if it changed something. Marked rows still inside their
-/// owner's cooperative window come back from every scan until the window passes, while both recovery batches refuse
-/// them, so reporting a full batch of them as unfinished made every drain repeat the whole scan until its budget ran
-/// out — and, with a grace longer than a few sweep intervals, report the sweeper as falling behind.
+/// Attempts inside their cooperative window should neither trigger repeated passes nor
+/// consume the slots needed by a newer abort that can be recovered immediately.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_full_batch_of_attempts_inside_their_abort_window_is_not_more_work(pool: PgPool) {
     let db =
@@ -4862,6 +5148,18 @@ async fn test_a_full_batch_of_attempts_inside_their_abort_window_is_not_more_wor
     let waiting = sweeper.sweep_operations(marked.unfinished).await.unwrap();
     assert!(waiting.cancelling.is_empty() && waiting.swept.is_empty(), "the window was not honoured");
     assert!(!waiting.has_more_work(), "a full batch nothing could be done with was reported as more work");
+
+    // This newer abort needs no grace because it has no owner. The older marks must leave
+    // room for it in the batch, even though its abort request sorts after theirs.
+    let id = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO pgqueue.jobs (queue, name, status, started_at, touched_at, timeout_ms)
+         VALUES ('default', 'ownerless', 'aborting', now() - interval '1 hour', now(), 100)
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sweeper.sweep().await.unwrap().swept, [id]);
     sweeper.release().await;
 }
 
@@ -5110,6 +5408,42 @@ async fn test_zero_delay_retries_keep_their_queue_position(pool: PgPool) {
     let row = db.queue.fetch_job(id).await.unwrap().unwrap();
     assert_eq!(row.status, JobStatus::Queued);
     assert_eq!(row.scheduled_at, original, "zero-delay retry must not lose its place behind the backlog");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_claim_checks_lease_and_stamps_attempt_after_a_table_lock_wait(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let control = TestDb::new(crate::pool_with_max(&pool, 1).await).await;
+    db.queue.enqueue_raw(new_job("delayed-claim", |_| {})).await.unwrap();
+    let worker_id = Uuid::now_v7();
+    let consumer = db.queue.consumer(worker_id);
+    for expires in [true, false] {
+        let ttl = if expires { Duration::from_millis(500) } else { Duration::from_secs(30) };
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+        consumer.heartbeat(json!({}), None, ttl).await.unwrap();
+        let other = consumer.clone();
+        let claim = tokio::spawn(async move { other.dequeue(1).await.unwrap() });
+        wait_for_lock_waiter(&control, "%WITH claim_lock AS MATERIALIZED%", "dequeue did not block").await;
+        if expires {
+            tokio::time::sleep(ttl).await;
+        }
+        let released = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap()
+            .to_jiff();
+        holder.rollback().await.unwrap();
+        let attempts = claim.await.unwrap();
+        if expires {
+            assert!(attempts.is_empty(), "the lease expired during the table lock wait");
+            continue;
+        }
+        let row = attempts[0].job();
+        assert!(row.started_at.unwrap() >= released);
+        assert_eq!(row.started_at, row.touched_at);
+        attempts[0].finish(JobStatus::Complete, None, None).await.unwrap();
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

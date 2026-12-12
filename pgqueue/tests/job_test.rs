@@ -19,6 +19,8 @@ mod enqueue_and_wait {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
+    const JOB_OUTCOME_READ: &str = "%SELECT status, attempts, awaited,%FROM pgqueue.jobs WHERE id = $1%";
+
     #[pgqueue::job]
     async fn double(args: u32) -> anyhow::Result<u32> {
         Ok(args * 2)
@@ -58,11 +60,71 @@ mod enqueue_and_wait {
             .expect("read awaited")
     }
 
-    /// The completion notification is emitted only for a row somebody waits
-    /// on, so every wait registers its interest before it subscribes:
-    /// `enqueue_and_wait` with the insert itself, `JobHandle::wait` with one
-    /// write ahead of its subscription, and a wait that deduplicated onto an
-    /// existing row on that row.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_wait_reads_only_the_terminal_outcome_and_reports_an_unreadable_result(pool: PgPool) {
+        let db = TestDb::new(pool.clone()).await;
+        for status in ["failed", "complete"] {
+            let handle = db.queue.enqueue(double::job(4)).await.unwrap().unwrap();
+            sqlx::query(
+                "UPDATE pgqueue.jobs SET status = $2, error = 'failed', completed_at = now(),
+                     result = (repeat('[', 130) || '0' || repeat(']', 130))::jsonb WHERE id = $1",
+            )
+            .bind(handle.id())
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(3), handle.wait(None))
+                .await
+                .expect("wait retried an unreadable row indefinitely")
+                .unwrap_err();
+            if status == "failed" {
+                assert!(matches!(error, Error::Job(_)), "{error}");
+            } else {
+                assert!(matches!(error, Error::Db(sqlx::Error::ColumnDecode { .. })), "{error}");
+            }
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_wait_reads_a_retained_result_without_requesting_a_write_lock(pool: PgPool) {
+        let db = TestDb::new(pool_with_max(&pool, 1).await).await;
+        let handle = db.queue.enqueue(double::job(4)).await.unwrap().unwrap();
+        sqlx::query("UPDATE pgqueue.jobs SET status = 'complete', result = '8', completed_at = now() WHERE id = $1")
+            .bind(handle.id())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+        assert_eq!(handle.wait(Some(Duration::from_secs(1))).await.unwrap(), 8);
+        holder.rollback().await.unwrap();
+        assert!(!is_awaited(&db.queue, handle.id()).await);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_wait_rechecks_a_finish_that_races_registration(pool: PgPool) {
+        let db = TestDb::new(pool_with_max(&pool, 1).await).await;
+        let control = TestDb::new(pool_with_max(&pool, 1).await).await;
+        let handle = db.queue.enqueue(double::job(4)).await.unwrap().unwrap();
+        let id = handle.id();
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+        let wait = tokio::spawn(async move { handle.wait(Some(Duration::from_secs(10))).await });
+        crate::wait_for_lock_waiter(&control, "%UPDATE pgqueue.jobs SET awaited%", "registration never started").await;
+        // No notification was requested when the result was written.
+        sqlx::query("UPDATE pgqueue.jobs SET status = 'complete', result = '8', completed_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+        assert_eq!(wait.await.unwrap().unwrap(), 8);
+        assert!(!is_awaited(&db.queue, id).await);
+    }
+
+    /// A new enqueue_and_wait inserts the flag directly. A plain wait or a deduplicated
+    /// enqueue_and_wait registers on the existing live row.
     #[sqlx::test(migrations = "./migrations")]
     async fn test_waits_register_interest_in_the_completion_notification(pool: PgPool) {
         let db = TestDb::new(pool.clone()).await;
@@ -285,18 +347,20 @@ mod enqueue_and_wait {
         let strict = queue_with_session_lock_timeout(&pool, "100ms").await;
         strict.queue.enqueue_in(&mut holder, double::job(1).dedupe_key("held")).await.unwrap().unwrap();
 
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            strict.queue.enqueue_and_wait(double::job(2).dedupe_key("held"), Some(Duration::from_secs(30))),
-        )
-        .await
-        .expect("the session's shorter lock_timeout was lengthened to the deadline")
-        .unwrap_err();
-        assert!(
-            matches!(&error, Error::Db(sqlx::Error::Database(refusal)) if refusal.code().as_deref() == Some("55P03")),
-            "{error}"
-        );
-
+        let longer = queue_with_session_lock_timeout(&pool, "1300ms").await;
+        for db in [&strict, &longer] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                db.queue.enqueue_and_wait(double::job(2).dedupe_key("held"), Some(Duration::from_secs(30))),
+            )
+            .await
+            .expect("the session's shorter lock_timeout was lengthened to the deadline")
+            .unwrap_err();
+            assert!(
+                matches!(&error, Error::Db(sqlx::Error::Database(refusal)) if refusal.code().as_deref() == Some("55P03")),
+                "{error}"
+            );
+        }
         let lenient = queue_with_session_lock_timeout(&pool, "60s").await;
         let error = lenient
             .queue
@@ -357,6 +421,170 @@ mod enqueue_and_wait {
             || async { lock_waiters(pool).await == 0 },
         )
         .await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_timed_out_keyless_enqueue_releases_its_connection_under_a_table_lock(pool: PgPool) {
+        let db = TestDb::new(pool_with_max(&pool, 3).await).await;
+        let mut holder = pool.begin().await.unwrap();
+        // A SHARE lock admits reads, including counts(), while preventing inserts.
+        sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+        assert_timed_out_calls_give_their_connections_back(&db, &pool, async || {
+            db.queue.enqueue_and_wait(double::job(1), Some(Duration::from_millis(200))).await
+        })
+        .await;
+        holder.rollback().await.unwrap();
+        assert_eq!(db.queue.counts().await.unwrap().queued, 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_cancelling_an_awaited_publish_ends_its_lock_wait(pool: PgPool) {
+        let db = TestDb::new(pool_with_max(&pool, 1).await).await;
+        let long = Some(Duration::from_secs(3600));
+        for (keyed, timeout) in [(false, long), (true, long), (false, None), (true, None)] {
+            let mut holder = pool.begin().await.unwrap();
+            let mut job = double::job(2);
+            if keyed {
+                db.queue.enqueue_in(&mut holder, double::job(1).dedupe_key("key")).await.unwrap();
+                job = job.dedupe_key("key");
+            } else {
+                sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+            }
+            let queue = db.queue.clone();
+            let task = tokio::spawn(async move { queue.enqueue_and_wait(job, timeout).await });
+            crate::wait_until(Duration::from_secs(5), Duration::from_millis(10), "publish never waited", || async {
+                lock_waiters(&pool).await > 0
+            })
+            .await;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            crate::wait_until(
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+                "cancelled publish still waits",
+                || async { lock_waiters(&pool).await == 0 },
+            )
+            .await;
+            holder.rollback().await.unwrap();
+        }
+        assert_eq!(db.queue.counts().await.unwrap().queued, 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_awaited_publish_does_not_replay_a_delayed_nowait_refusal(pool: PgPool) {
+        let db = TestDb::new(pool.clone()).await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE busy (id int); INSERT INTO busy VALUES (1);
+            CREATE FUNCTION reject_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_sleep(1.05);
+                PERFORM id FROM busy FOR UPDATE NOWAIT;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER reject_insert BEFORE INSERT ON pgqueue.jobs FOR EACH ROW EXECUTE FUNCTION reject_insert()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("SELECT id FROM busy FOR UPDATE").execute(&mut *holder).await.unwrap();
+        let error = db.queue.enqueue_and_wait(double::job(1), Some(Duration::from_secs(4))).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Db(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03")),
+            "{error}"
+        );
+        holder.rollback().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_awaited_publish_retries_a_rolled_back_lock_timeout_once_the_key_is_free(pool: PgPool) {
+        let db = TestDb::new(pool_with_max(&pool, 1).await).await;
+        let mut holder = pool.begin().await.unwrap();
+        db.queue.enqueue_in(&mut holder, double::job(1).dedupe_key("key")).await.unwrap();
+        let queue = db.queue.clone();
+        let task = tokio::spawn(async move {
+            queue.enqueue_and_wait(double::job(2).dedupe_key("key"), Some(Duration::from_secs(15))).await
+        });
+        crate::wait_until(Duration::from_secs(5), Duration::from_millis(10), "publish never waited", || async {
+            advisory_lock_waiters(&pool).await > 0
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!task.is_finished());
+        holder.rollback().await.unwrap();
+        let (stop, worker) = spawn_worker(db.queue.clone());
+        assert_eq!(task.await.unwrap().unwrap(), 4);
+        stop.cancel();
+        worker.await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs").fetch_one(&pool).await.unwrap(),
+            1
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_timed_wait_ends_registration_and_outcome_table_lock_waits(pool: PgPool) {
+        let db = TestDb::new(pool_with_max(&pool, 3).await).await;
+        let handle = db.queue.enqueue(double::job(1)).await.unwrap().unwrap();
+        let ephemeral_handle = db.queue.enqueue(ephemeral::job(())).await.unwrap().unwrap();
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+        assert_timed_out_calls_give_their_connections_back(&db, &pool, async || {
+            handle.wait(Some(Duration::from_millis(200))).await
+        })
+        .await;
+        // The immediate-deletion path only reads the outcome. Block reads too, then check the
+        // server directly since an ordinary counts() would itself wait behind this lock.
+        sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *holder).await.unwrap();
+        let error = ephemeral_handle.wait(Some(Duration::from_millis(200))).await.unwrap_err();
+        assert!(matches!(error, Error::WaitTimeout), "{error}");
+        crate::wait_until(Duration::from_secs(5), Duration::from_millis(10), "outcome read stayed queued", || async {
+            lock_waiters(&pool).await == 0
+        })
+        .await;
+        holder.rollback().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_cancelling_a_wait_ends_its_server_lock_wait(pool: PgPool) {
+        let db = TestDb::new(pool_with_max(&pool, 1).await).await;
+        let handle = db.queue.enqueue(double::job(2)).await.unwrap().unwrap();
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+        let long = Some(Duration::from_secs(3600));
+        for timeout in [None, long] {
+            let waiting = handle.clone();
+            let task = tokio::spawn(async move { waiting.wait(timeout).await });
+            crate::wait_until(
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+                "registration never blocked",
+                || async { lock_waiters(&pool).await > 0 },
+            )
+            .await;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            crate::wait_until(
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+                "cancelled registration kept waiting",
+                || async { lock_waiters(&pool).await == 0 },
+            )
+            .await;
+        }
+        // A caller still waiting after an internal lock timeout must be able to receive the result.
+        let wait = tokio::spawn(async move { handle.wait(long).await });
+        crate::wait_until(Duration::from_secs(5), Duration::from_millis(10), "registration never blocked", || async {
+            lock_waiters(&pool).await > 0
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!wait.is_finished());
+        holder.rollback().await.unwrap();
+        let (stop, worker) = spawn_worker(db.queue.clone());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap().unwrap().unwrap(), 4);
+        stop.cancel();
+        worker.await.unwrap();
     }
 
     /// A wait registers its interest in the completion notification with a write to the job's row, and that write
@@ -436,8 +664,7 @@ mod enqueue_and_wait {
                 tokio::spawn(async move { handle.wait(None).await })
             })
             .collect::<Vec<_>>();
-        // A wait subscribes only once it has tried to register, so the listener is up only once one of them got past
-        // that write. Looked for on the fixture's pool, which the waits cannot take.
+        // Check on the fixture's pool so the waiters cannot occupy the observer's connections.
         wait_for_done_listeners(&pool, 1).await;
         tokio::time::timeout(Duration::from_secs(5), db.queue.counts())
             .await
@@ -464,12 +691,17 @@ mod enqueue_and_wait {
         let db = TestDb::new(pool.clone()).await;
         let handle = db.queue.enqueue(double::job(21)).await.unwrap().unwrap();
         let holder = hold_row_lock(&pool, handle.id()).await;
+        let Some(mut stats) = crate::Stats::new(&db.database).await else {
+            crate::Stats::skipped("test_a_wait_registers_once_its_row_lock_is_released");
+            return;
+        };
+        let reads = stats.since_now(JOB_OUTCOME_READ).await;
         let wait = {
             let handle = handle.clone();
             tokio::spawn(async move { handle.wait(Some(Duration::from_secs(30))).await })
         };
-        // The wait subscribes only once it has tried to register, so from here on only a retry can mark the row.
         wait_for_done_listener(&db).await;
+        stats.wait_for_calls(&reads, 2, "the waiter never rechecked the locked row").await;
         assert!(!is_awaited(&db.queue, handle.id()).await, "the row was marked through its lock");
 
         holder.rollback().await.unwrap();
@@ -669,7 +901,7 @@ mod enqueue_and_wait {
         let Some(mut stats) = crate::Stats::new(&db.database).await else {
             return crate::Stats::skipped("test_a_lost_completion_of_a_purged_row_still_reports_an_expired_result");
         };
-        let fetches = stats.since_now("%FROM pgqueue.jobs WHERE id = $1 AND queue = $2%").await;
+        let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let short_lived = double::job(21).retention(JobRetention::For(Duration::from_millis(1)));
         let handle = db.queue.enqueue(short_lived).await.unwrap().unwrap();
@@ -711,7 +943,7 @@ mod enqueue_and_wait {
         let Some(mut stats) = crate::Stats::new(&db.database).await else {
             return crate::Stats::skipped("test_a_lost_failure_of_a_purged_row_is_not_reported_as_a_completion");
         };
-        let fetches = stats.since_now("%FROM pgqueue.jobs WHERE id = $1 AND queue = $2%").await;
+        let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let short_failures = double::job(21).failed_retention(JobRetention::For(Duration::from_millis(1)));
         let handle = db.queue.enqueue(short_failures).await.unwrap().unwrap();
@@ -750,7 +982,7 @@ mod enqueue_and_wait {
         let Some(mut stats) = crate::Stats::new(&db.database).await else {
             return crate::Stats::skipped("test_wait_on_a_purged_queued_job_reports_it_missing");
         };
-        let fetches = stats.since_now("%FROM pgqueue.jobs WHERE id = $1 AND queue = $2%").await;
+        let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let handle = db.queue.enqueue(double::job(21)).await.unwrap().unwrap();
         let waiter = {
@@ -834,7 +1066,7 @@ mod enqueue_and_wait {
                 "test_wait_preserves_a_failed_event_across_a_read_timeout_and_retention_sweep",
             );
         };
-        let fetches = stats.since_now("%FROM pgqueue.jobs WHERE id = $1 AND queue = $2%").await;
+        let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let handle = db
             .queue
@@ -964,7 +1196,7 @@ mod enqueue_and_wait {
         let Some(mut stats) = crate::Stats::new(&db.database).await else {
             return crate::Stats::skipped("test_malformed_done_notifications_are_tolerated");
         };
-        let fetches = stats.since_now("%FROM pgqueue.jobs WHERE id = $1 AND queue = $2%").await;
+        let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         // Blast garbage onto the done channel while a waiter is subscribed. The listener must log and continue, and
         // still deliver the real completion queued behind it.
