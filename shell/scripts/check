@@ -6,7 +6,87 @@ cd "${BASH_SOURCE[0]%/*}/../.."
 
 # Each check is a function, so prek can run it as its own hook, scoped to the files it reads. Name checks to run only
 # those, as in `shell/scripts/check fmt clippy`; with no arguments, every check runs, cheapest first.
-checks=(migrations width fmt audit clippy)
+checks=(parity migrations width fmt audit clippy)
+
+# CI installs the exact versions pinned in .tool-versions and validates them strictly. Locally, allow patch drift
+# (major for nodejs, major.minor for all other tools) so Homebrew and cargo installs stay unpinned across machines,
+# while still catching missing tools, incompatible versions, and untracked files CI would not see.
+parity() {
+    local line tool pinned extra installed pinned_major pinned_minor expected seen=' ' untracked status=0
+    local required_tools=(cargo-audit cargo-llvm-cov nodejs prek shellcheck)
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+        IFS=$' \t' read -r tool pinned extra <<< "${line}" || true
+        if [[ -z "${tool}" || -z "${pinned}" || -n "${extra}" || ! "${tool}" =~ ^[a-z0-9-]+$ || ! "${pinned}" =~ ^[0-9][0-9A-Za-z._-]*$ ]]; then
+            printf '%s\n' ".tool-versions has a malformed line: ${line}" >&2
+            status=1
+            continue
+        fi
+        if [[ " ${required_tools[*]} " != *" ${tool} "* ]]; then
+            printf '%s\n' ".tool-versions pins unexpected tool: ${tool}" >&2
+            status=1
+            continue
+        fi
+        if [[ "${seen}" == *" ${tool} "* ]]; then
+            printf '%s\n' ".tool-versions pins ${tool} more than once." >&2
+            status=1
+            continue
+        fi
+        seen+="${tool} "
+        case "${tool}" in
+            cargo-audit) installed="$(cargo audit --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            cargo-llvm-cov) installed="$(cargo llvm-cov --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            cargo-nextest) installed="$(cargo nextest --version 2> /dev/null | awk 'NR == 1 { print $2 }' || true)" ;;
+            nodejs) installed="$(node --version 2> /dev/null || true)" && installed="${installed#v}" ;;
+            opentofu) installed="$(tofu --version 2> /dev/null | awk 'NR == 1 { sub(/^v/, "", $2); print $2 }' || true)" ;;
+            prek) installed="$(prek --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            shellcheck) installed="$(shellcheck --version 2> /dev/null | awk '$1 == "version:" { print $2 }' || true)" ;;
+            wasm-pack) installed="$(wasm-pack --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            *)
+                printf '%s\n' ".tool-versions pins ${tool}, which this check does not know how to read." >&2
+                status=1
+                continue
+                ;;
+        esac
+        if [[ -z "${installed}" ]]; then
+            printf '%s\n' "${tool} is missing here, but CI runs ${pinned}, which .tool-versions pins." >&2
+            status=1
+        elif [[ "${CI:-}" == true ]]; then
+            if [[ "${installed}" != "${pinned}" ]]; then
+                printf '%s\n' "${tool} is ${installed} here, but .tool-versions pins ${pinned}." >&2
+                status=1
+            fi
+        else
+            IFS=. read -r pinned_major pinned_minor _ <<< "${pinned}"
+            expected="${pinned_major}.${pinned_minor}"
+            [[ "${tool}" == nodejs || -z "${pinned_minor}" ]] && expected="${pinned_major}"
+            case "${installed}" in
+                "${expected}" | "${expected}."*) ;;
+                *)
+                    printf '%s\n' \
+                        "${tool} is ${installed} here, but .tool-versions pins ${pinned} (expected ${expected}.x)." \
+                        "Install ${expected}.x, or update .tool-versions so CI moves to it too." >&2
+                    status=1
+                    ;;
+            esac
+        fi
+    done < .tool-versions
+    for tool in "${required_tools[@]}"; do
+        if [[ "${seen}" != *" ${tool} "* ]]; then
+            printf '%s\n' ".tool-versions is missing required tool: ${tool}" >&2
+            status=1
+        fi
+    done
+    untracked="$(git ls-files --others --exclude-standard)"
+    if [[ -n "${untracked}" ]]; then
+        printf '%s\n' "${untracked}" \
+            'The checks here read these files, but CI does not: git neither tracks nor ignores them.' \
+            'Stage them (or mark new files with git add -N), or ignore them in .gitignore.' >&2
+        status=1
+    fi
+    return "${status}"
+}
 
 # Enforce NNNN_migration.sql numbering so two branches cannot claim the same version.
 migrations() {
@@ -74,7 +154,9 @@ fmt() {
 }
 
 audit() {
-    cargo audit --deny yanked
+    # Clear Git hook environment variables so cargo-audit updating ~/.cargo/advisory-db never touches this repo's index.
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY \
+        -u GIT_ALTERNATE_OBJECT_DIRECTORIES cargo audit --deny yanked
 }
 
 clippy() {
@@ -101,6 +183,7 @@ if (( $# == 0 )); then
     set -- "${checks[@]}"
 fi
 for check in "$@"; do
+    [[ "${check}" == --parity ]] && check=parity
     if [[ " ${checks[*]} " != *" $check "* ]]; then
         echo "unknown check $check; expected one of: ${checks[*]}" >&2
         exit 2

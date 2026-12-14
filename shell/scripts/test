@@ -6,6 +6,7 @@ set -euo pipefail
 # well under a second, so prek runs them in their own hook on every commit that touches the dashboard.
 
 # Source rather than run, to reuse its `DATABASE_URL` and its `cd` to the repository root.
+# shellcheck source=shell/scripts/migrate
 source "${BASH_SOURCE[0]%/*}/migrate"
 
 # Reset the query-count table, which fills with dead test databases and then evicts rows the tests measure against.

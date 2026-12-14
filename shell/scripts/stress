@@ -5,6 +5,7 @@ set -euo pipefail
 # prek runs this suite on push and in CI, never on commit, which has to stay fast.
 
 # Source rather than run, to reuse its `DATABASE_URL` and its `cd` to the repository root.
+# shellcheck source=shell/scripts/migrate
 source "${BASH_SOURCE[0]%/*}/migrate"
 
 # The `#[ignore]`d tier: sustained-load tests that assert the library's invariants under real contention and run for

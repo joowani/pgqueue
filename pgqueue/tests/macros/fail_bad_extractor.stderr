@@ -1,0 +1,21 @@
+error[E0277]: `NotAnExtractor` is not a job context extractor
+ --> tests/macros/fail_bad_extractor.rs:7:38
+  |
+7 | async fn bad_extractor(_: (), value: NotAnExtractor) {
+  |                                      ^^^^^^^^^^^^^^ not an extractor
+  |
+help: the trait `FromJobContext` is not implemented for `NotAnExtractor`
+ --> tests/macros/fail_bad_extractor.rs:4:1
+  |
+4 | struct NotAnExtractor;
+  | ^^^^^^^^^^^^^^^^^^^^^
+  = note: every parameter of a #[pgqueue::cron] function is an extractor, such as `JobContext` or `JobState<T>`: crons take no payload
+  = note: every parameter of a #[pgqueue::job] function after the first, its payload, is an extractor
+help: the following other types implement trait `FromJobContext`
+ --> src/job.rs
+  |
+  | impl FromJobContext for JobContext {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `JobContext`
+...
+  | impl<T: Clone + Send + Sync + 'static> FromJobContext for JobState<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `JobState<T>`

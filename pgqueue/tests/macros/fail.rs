@@ -64,30 +64,6 @@ async fn impossible() {}
 #[pgqueue::cron(30)]
 async fn not_a_string() {}
 
-#[derive(Clone)]
-struct NotAnExtractor;
-
-#[pgqueue::job]
-async fn bad_extractor(_: (), value: NotAnExtractor) {
-    let _ = value;
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Payload;
-
-#[pgqueue::cron("* * * * *")]
-async fn cron_payload(value: Payload) {
-    let _ = value;
-}
-
-#[pgqueue::job]
-async fn returns_a_bare_value(_: ()) -> u32 {
-    1
-}
-
-#[pgqueue::job(timeout_ms = 3_153_600_000_001)]
-async fn out_of_range_timeout(_: ()) {}
-
 #[pgqueue::job(timeout_ms = 30u64)]
 async fn suffixed_timeout(_: ()) {}
 
@@ -121,15 +97,6 @@ async fn negative_attempts_first(_: ()) {}
 
 #[pgqueue::cron("* * * * *", revision = -1)]
 async fn negative_revision() {}
-
-// A payload missing its `serde` derives has to say so on the payload type, the
-// way the two `IntoJobResult` obligations land on the return type. The
-// `DeserializeOwned` bound used to be spanned at the attribute instead, so one
-// missing derive reported three errors pointing at two different places.
-struct NotSerde;
-
-#[pgqueue::job]
-async fn payload_without_derives(_: NotSerde) {}
 
 // An attribute macro runs before `cfg` is evaluated, so the expansion binds this
 // parameter in every configuration while the handler it wraps only keeps it in
@@ -219,20 +186,6 @@ async fn nested_borrowed_output() -> anyhow::Result<Option<&str>> {
     Ok(None)
 }
 
-async fn tick() {}
-
-// Holding a non-`Send` value across an `.await` is the common handler mistake,
-// and the erased future is the only place the expansion cannot avoid producing
-// a diagnostic. Spanned on the handler body, "future created by async block is
-// not `Send`" underlines the block that holds the `Rc` rather than
-// `#[pgqueue::job]`, which named none of the user's tokens.
-#[pgqueue::job]
-async fn not_send_across_await(_: ()) {
-    let local = ::std::rc::Rc::new(1u32);
-    tick().await;
-    drop(local);
-}
-
 // A bare string reads as a positional name, by analogy with the cron schedule; left to `syn` it was refused as
 // "expected identifier", which names neither the key nor the form. On a job, a schedule means a cron was meant.
 #[pgqueue::job("send_email")]
@@ -278,9 +231,5 @@ async fn elided_cow_lifetime(_: std::borrow::Cow<str>) {}
 // An extractor written first is the payload to the expansion, which failed as `serde` errors on `JobContext`.
 #[pgqueue::job]
 async fn extractor_as_payload(ctx: pgqueue::JobContext) {}
-
-// A cron takes no payload: every parameter is an extractor, and the unsatisfied bound says so.
-#[pgqueue::cron("* * * * *")]
-async fn cron_with_a_payload(_: ()) {}
 
 fn main() {}

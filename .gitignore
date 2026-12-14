@@ -1,5 +1,9 @@
 # OS
+.AppleDouble
 .DS_Store
+.LSOverride
+.Spotlight-V100
+.Trashes
 ._*
 Desktop.ini
 Thumbs.db
@@ -17,12 +21,14 @@ desktop.ini
 **/.claude/*.lock
 **/.claude/settings.local.json
 **/.claude/worktrees/
+.aider*
 .playwright-mcp/
 .worktrees/
-PLAN.md
+/PLAN.md
+/plan.html
+/plans/
+PREVIEW.html
 TODO.md
-plan.html
-plans/
 # Shared, despite any global ignore of .claude/settings.*.
 !.claude/settings.json
 
@@ -31,11 +37,13 @@ plans/
 *.sw[mnop]
 .cursor/
 .idea/
+.vim/
 .vs/
 .vscode/
 .zed/
 
 # Build
+*.pdb
 build/
 debug/
 dist/
@@ -54,11 +62,15 @@ tmp/
 *.jks
 *.key
 *.keystore
+*.mobileprovision
 *.p12
+*.p8
 *.pem
 *.pfx
 *service-account*.json
+.dev.vars
 .netrc
+.sentryclirc
 application_default_credentials.json
 gha-creds-*.json
 id_ecdsa
@@ -77,6 +89,11 @@ id_rsa
 *.log
 *.log.[0-9]*
 *.log.gz
+lerna-debug.log*
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
 
 # Databases
 *.db
@@ -99,21 +116,11 @@ test-results/
 
 # Node.js
 *.tsbuildinfo
+.astro/
+.pnp
+.pnp.js
 .pnpm-store/
+.react-router/
 .tanstack/
+.vite/
 node_modules/
-
-# OpenTofu
-*.tfplan
-*.tfstate
-*.tfstate.*
-*.tfvars
-*.tfvars.json
-*_override.tf
-*_override.tf.json
-.terraform/
-.terraformrc
-override.tf
-override.tf.json
-terraform.rc
-tfplan

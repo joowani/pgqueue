@@ -20,10 +20,38 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read Tool Versions
+        id: tools
+        run: |
+          awk -v required='cargo-audit cargo-llvm-cov nodejs prek shellcheck' '
+            BEGIN {
+              nreq = split(required, req, /[[:space:]]+/)
+              for (i = 1; i <= nreq; i++) req_map[req[i]] = 1
+            }
+            { sub(/\r$/, "") }
+            /^[[:space:]]*(#|$)/ { next }
+            NF != 2 || $1 !~ /^[a-z0-9-]+$/ || $2 !~ /^[0-9][0-9A-Za-z._-]*$/ {
+              print "Malformed .tool-versions line " NR ": " $0 > "/dev/stderr"; bad = 1; exit 1
+            }
+            !($1 in req_map) { print "Unexpected tool in .tool-versions: " $1 > "/dev/stderr"; bad = 1; exit 1 }
+            seen[$1]++ { print "Duplicate tool in .tool-versions: " $1 > "/dev/stderr"; bad = 1; exit 1 }
+            { out[n++] = $1 "=" $2 }
+            END {
+              if (bad) exit 1
+              for (i = 1; i <= nreq; i++) {
+                if (!(req[i] in seen)) {
+                  print "Missing required tool in .tool-versions: " req[i] > "/dev/stderr"; bad = 1
+                }
+              }
+              if (bad) exit 1
+              for (i = 0; i < n; i++) print out[i]
+            }
+          ' .tool-versions >> "${GITHUB_OUTPUT}"
+
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 26
+          node-version: ${{ steps.tools.outputs.nodejs }}
 
       - name: Install Rust toolchain
         run: |
@@ -40,12 +68,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dev tools
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-audit@0.22.2,cargo-llvm-cov@0.9.1,prek@0.5.7
+          tool: cargo-audit@${{ steps.tools.outputs.cargo-audit }},cargo-llvm-cov@${{ steps.tools.outputs.cargo-llvm-cov }},shellcheck@${{ steps.tools.outputs.shellcheck }}
+          fallback: none
 
       # The pre-push stage runs every hook, the test suites included, as the prek push hook does locally. `--all-files`
       # hands every tracked file to every hook, so each one runs whatever files it is scoped to. Keep every check in
       # prek.toml, and these tool versions equal to the local ones, so local and CI validation cannot drift apart.
       - name: Run repository checks
-        run: prek run --all-files --stage pre-push
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
+        with:
+          prek-version: ${{ steps.tools.outputs.prek }}
+          extra-args: --all-files --no-hide-status --stage pre-push

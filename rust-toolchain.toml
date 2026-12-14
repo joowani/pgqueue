@@ -1,9 +1,13 @@
 # https://rust-lang.github.io/rustup/overrides.html#the-toolchain-file
 [toolchain]
-# Nightly is required for unstable flags such as `cargo llvm-cov --doctests` and `cargo clean gc -Zgc`. Pinned to a
-# date rather than floating, because `shell/scripts/check` denies all warnings: on a floating channel a new lint in that
-# day's nightly fails the build for whoever happens to `rustup update` first. Keep this file the same in every project
-# and bump the date in all of them at once.
-channel = "nightly-2026-08-13"
+# Nightly is required for unstable cargo flags: `-Zfeature-unification`, which builds each dependency once with the
+# whole workspace's features, so building one crate and testing them all share compiled code; `-Zrustdoc-depinfo`,
+# which lets `cargo doc` see that the docs are fresh; and `cargo clean gc -Zgc`. Pinned to a date rather than
+# floating, because the checks deny all warnings: on a floating channel a new lint in that day's nightly fails the
+# build for whoever happens to `rustup update` first. Keep this file the same in every project and bump the date in
+# all of them at once.
+channel = "nightly-2026-12-13"
 profile = "minimal"
-components = ["clippy", "llvm-tools-preview", "rustfmt"]
+# rustup adds only these components when it installs a newly pinned toolchain, so rust-analyzer is listed to keep
+# the language server that editors and agents run working after every date bump.
+components = ["clippy", "llvm-tools-preview", "rust-analyzer", "rustfmt"]

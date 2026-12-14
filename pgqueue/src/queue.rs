@@ -429,29 +429,6 @@ impl Drop for QueueNotifyListener {
     }
 }
 
-#[cfg(test)]
-mod listener_tests {
-    use super::*;
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_dropping_waiters_preserves_other_registrations_for_the_same_job(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
-        let listener = queue.notify_listener();
-        let id = Uuid::now_v7();
-        let mut keep = listener.subscribe_done(id);
-        let others = (0..1024).map(|_| listener.subscribe_done(id)).collect::<Vec<_>>();
-        drop(others);
-        {
-            let waiters = listener.done.lock().unwrap();
-            assert_eq!(waiters[&id].len(), 1);
-            waiters[&id][&keep.key].try_send(QueueDoneEvent { id, status: JobStatus::Complete }).unwrap();
-        }
-        assert_eq!(keep.try_recv().unwrap().id, id);
-        drop(keep);
-        assert!(listener.done.lock().unwrap().is_empty());
-    }
-}
-
 /// A handle to one named queue in the fixed `pgqueue` Postgres schema.
 ///
 /// Cheap to clone (internally an `Arc`); clones share the connection pool and
@@ -1186,5 +1163,28 @@ fn raw_enqueue_result(result: DatabaseEnqueueResult) -> Result<EnqueueResult<Uui
 impl std::fmt::Debug for Queue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Queue").field("name", &self.database.name()).finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_dropping_waiters_preserves_other_registrations_for_the_same_job(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
+        let listener = queue.notify_listener();
+        let id = Uuid::now_v7();
+        let mut keep = listener.subscribe_done(id);
+        let others = (0..1024).map(|_| listener.subscribe_done(id)).collect::<Vec<_>>();
+        drop(others);
+        {
+            let waiters = listener.done.lock().unwrap();
+            assert_eq!(waiters[&id].len(), 1);
+            waiters[&id][&keep.key].try_send(QueueDoneEvent { id, status: JobStatus::Complete }).unwrap();
+        }
+        assert_eq!(keep.try_recv().unwrap().id, id);
+        drop(keep);
+        assert!(listener.done.lock().unwrap().is_empty());
     }
 }

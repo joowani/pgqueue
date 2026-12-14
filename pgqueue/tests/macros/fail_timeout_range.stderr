@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: timeout_ms exceeds pgqueue's maximum supported duration
+ --> tests/macros/fail_timeout_range.rs:3:29
+  |
+3 | #[pgqueue::job(timeout_ms = 3_153_600_000_001)]
+  |                             ^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

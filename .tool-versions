@@ -1,0 +1,8 @@
+# The versions of the tools the checks run that Cargo does not pin, as rust-toolchain.toml pins Rust. CI installs
+# these exact versions; locally `shell/scripts/check parity` requires matching major (nodejs) or major.minor (all other
+# tools). Bump a version here when you want CI to upgrade.
+cargo-audit 0.23.0
+cargo-llvm-cov 0.9.4
+nodejs 26.15.0
+prek 0.6.1
+shellcheck 0.12.0

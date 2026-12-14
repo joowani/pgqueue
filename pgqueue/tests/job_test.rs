@@ -1910,11 +1910,18 @@ mod macros {
         t.pass("tests/macros/pass_non_ascii_names.rs");
         t.pass("tests/macros/pass_static_extractor.rs");
         t.compile_fail("tests/macros/fail.rs");
+        t.compile_fail("tests/macros/fail_bad_extractor.rs");
+        t.compile_fail("tests/macros/fail_cron_payload.rs");
+        t.compile_fail("tests/macros/fail_cron_unit_payload.rs");
         t.compile_fail("tests/macros/fail_deprecated.rs");
         t.compile_fail("tests/macros/fail_emoji_name.rs");
         t.compile_fail("tests/macros/fail_forbid.rs");
         t.compile_fail("tests/macros/fail_inner_lint_attrs.rs");
+        t.compile_fail("tests/macros/fail_not_send.rs");
+        t.compile_fail("tests/macros/fail_payload_serde.rs");
         t.compile_fail("tests/macros/fail_registration.rs");
+        t.compile_fail("tests/macros/fail_return_type.rs");
+        t.compile_fail("tests/macros/fail_timeout_range.rs");
     }
 }
 
