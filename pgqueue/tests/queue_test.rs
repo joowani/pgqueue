@@ -1168,6 +1168,7 @@ async fn test_connect_rejects_a_modified_migration(pool: PgPool) {
 const RELEASED_MIGRATION_CHECKSUMS: &[(i64, &str)] = &[
     (1, "d840aad4810988405befc24f2c8c97bf3f43383f5d01127cdc52a01cb734981846ecf4f57ccc059a230c18d248b789c8"),
     (2, "97aadac65a80357fc21210f24759c34b16fc88b938d3cda3e46b4d85e8c54de2cf9c19b2ed8763a1b56ae051ea8346c9"),
+    (3, "2e3c0d59e33a6377a7d5939a85819c0058cc0af0b6427e0f42c42bb3f6c898055e94be3acf4508e42abd2d9e1c837d18"),
 ];
 
 #[test]

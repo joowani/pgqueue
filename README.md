@@ -23,7 +23,7 @@ Add PGQueue to an application with:
 ```toml
 [dependencies]
 anyhow = "1"
-pgqueue = "0.3"
+pgqueue = "0.4"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -219,7 +219,7 @@ async fn main() -> anyhow::Result<()> {
 Enable the `dashboard` feature to use the built-in web dashboard:
 
 ```toml
-pgqueue = { version = "0.3", features = ["dashboard"] }
+pgqueue = { version = "0.4", features = ["dashboard"] }
 ```
 
 The dashboard shows your queues, workers, and jobs. Run it as a standalone server behind a reverse proxy:
@@ -268,9 +268,13 @@ more restricted role, apply migrations as the owner of the `pgqueue` schema with
 same release, since the command applies every migration it carries:
 
 ```sh
-cargo install pgqueue --version =0.3.7 --locked
+cargo install pgqueue --version =0.4.0 --locked
 DATABASE_URL=postgres://schema_owner@localhost/app pgqueue-migrate
 ```
+
+0.4 adds migration 3 with single-round-trip `SECURITY INVOKER` PL/pgSQL routines (`enqueue_keyed`, `enqueue_keyless`,
+`lock_and_read_dedupe_holders`, `finish_batch`, and `job_outcome`) for keyed enqueues, batched worker finalization, and
+waiter outcome reads.
 
 0.3 narrows what PostgreSQL's built-in `pg_monitor` role can read: still queue depth, worker leases and cron schedules,
 but no longer job payloads, results, errors, metadata or dedupe keys. It also repairs, on connect, a database that 0.1
