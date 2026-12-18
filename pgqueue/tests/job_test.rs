@@ -754,6 +754,13 @@ mod enqueue_and_wait {
         });
 
         wait_for_done_listener(&db).await;
+        crate::wait_until(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            "enqueue_and_wait never attached to the existing job",
+            || async { is_awaited(&db.queue, existing.id()).await },
+        )
+        .await;
         assert!(existing.abort("cancelled by test").await.unwrap());
 
         let err = waiter.await.unwrap().unwrap_err();
@@ -826,6 +833,10 @@ mod enqueue_and_wait {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("belongs to job"), "{error}");
+        assert!(
+            pgqueue::__test_support::set_listener_probe(&db.queue, Duration::from_secs(1), Duration::from_secs(1)),
+            "a rejected enqueue_and_wait must not start the notification listener",
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]

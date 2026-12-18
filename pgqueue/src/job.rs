@@ -3062,9 +3062,15 @@ impl Queue {
         let deadline = timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
         let enqueue_and_wait = async {
             // Subscribe before the insert when the listener is already connected so a fast completion can resolve
-            // directly from the notification without an extra initial `job_outcome` poll.
+            // directly from the notification without an extra initial `job_outcome` poll. Do not start a cold
+            // listener here: it is not connected yet anyway, and starting it before the insert would open a LISTEN
+            // connection even when the enqueue fails or deduplicates into an error.
             let pre_id = Uuid::now_v7();
-            let pre_sub = self.notify_listener().is_connected().then(|| self.notify_listener().subscribe_done(pre_id));
+            let pre_sub = self
+                .database()
+                .started_notify_listener()
+                .filter(|listener| listener.is_connected())
+                .map(|listener| listener.subscribe_done(pre_id));
             let enqueued =
                 self.database().enqueue_raw_delayed_with_id(new_job, delay, true, deadline, Some(pre_id)).await?;
             let (handle, pre_subscribed): (JobHandle<J>, Option<crate::queue::QueueDoneSubscription>) = match enqueued {

@@ -2466,6 +2466,10 @@ impl Database {
         self.notify_listener.get_or_init(|| QueueNotifyListener::start(self))
     }
 
+    pub(crate) fn started_notify_listener(&self) -> Option<&QueueNotifyListener> {
+        self.notify_listener.get()
+    }
+
     pub(crate) fn listener_probe(&self) -> ListenerProbe {
         self.listener_probe.get().copied().unwrap_or_default()
     }
