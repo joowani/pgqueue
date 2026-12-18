@@ -7936,12 +7936,16 @@ async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_jobs_ar
     wait_for_worker_intake_closed(&control, worker_id).await;
     dequeue_gate.rollback().await.unwrap();
 
-    // All six blocked rows must leave enough time to refund the unlocked row.
+    // All six blocked rows must leave enough time to refund the unlocked row. Check `attempts > 0` alongside `Queued`
+    // so polling right after releasing `dequeue_gate` cannot match the pre-dequeue row before the claim commits.
     wait_until(
         Duration::from_secs(4),
         Duration::from_millis(50),
         "unlocked buffered job behind a locked front row was not requeued before hard shutdown",
-        || async { back.fetch_job().await.unwrap().status == JobStatus::Queued },
+        || async {
+            let job = back.fetch_job().await.unwrap();
+            job.status == JobStatus::Queued && job.attempts > 0
+        },
     )
     .await;
     assert_eq!(back.fetch_job().await.unwrap().max_attempts, 2, "requeued buffered job must receive an attempt refund");
