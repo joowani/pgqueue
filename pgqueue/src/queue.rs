@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -120,10 +120,69 @@ impl QueueCounters {
 }
 
 /// A job-finished notification from this queue's completion channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 pub(crate) struct QueueDoneEvent {
     pub(crate) id: Uuid,
     pub(crate) status: JobStatus,
+}
+
+fn parse_done_event(payload: &str) -> Result<QueueDoneEvent, serde_json::Error> {
+    if let Some(rest) = payload.strip_prefix(r#"{"id":""#)
+        && let Some((id_str, rest)) = rest.split_once(r#"","status":""#)
+        && let Some(status_str) = rest.strip_suffix(r#""}"#)
+        && let Ok(id) = Uuid::try_parse(id_str)
+        && let Ok(status) = status_str.parse::<JobStatus>()
+    {
+        return Ok(QueueDoneEvent { id, status });
+    }
+    serde_json::from_str(payload)
+}
+
+/// Waiters registered for a single job id: inline for the common single-waiter
+/// case to avoid a nested map allocation, upgrading to a map when multiple
+/// callers wait on the same deduplicated job so removal stays O(1).
+enum DoneWaiters {
+    One(u64, mpsc::Sender<QueueDoneEvent>),
+    Many(HashMap<u64, mpsc::Sender<QueueDoneEvent>>),
+}
+
+impl DoneWaiters {
+    fn insert(&mut self, key: u64, sender: mpsc::Sender<QueueDoneEvent>) {
+        match self {
+            Self::Many(map) => {
+                map.insert(key, sender);
+            }
+            Self::One(existing_key, existing_sender) => {
+                let mut map = HashMap::with_capacity(2);
+                map.insert(*existing_key, existing_sender.clone());
+                map.insert(key, sender);
+                *self = Self::Many(map);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: u64) -> bool {
+        match self {
+            Self::One(existing_key, _) => *existing_key == key,
+            Self::Many(map) => {
+                map.remove(&key);
+                map.is_empty()
+            }
+        }
+    }
+
+    fn notify(&self, event: QueueDoneEvent) {
+        match self {
+            Self::One(_, sender) => {
+                let _ = sender.try_send(event);
+            }
+            Self::Many(map) => {
+                for sender in map.values() {
+                    let _ = sender.try_send(event);
+                }
+            }
+        }
+    }
 }
 
 /// Completion waiters, keyed by the job id each one is waiting for.
@@ -141,13 +200,14 @@ pub(crate) struct QueueDoneEvent {
 /// Keyed delivery makes a completion cost one map lookup and wakes only the
 /// waiters that asked for that id. Index by registration as well, so dropping N waiters on the same
 /// deduplicated job costs O(N) in total under the shared mutex.
-type QueueDoneWaiters = std::sync::Mutex<HashMap<Uuid, HashMap<u64, mpsc::Sender<QueueDoneEvent>>>>;
+type QueueDoneWaiters = std::sync::Mutex<HashMap<Uuid, DoneWaiters>>;
 
 /// One PostgreSQL listener fanned out to every subscriber on this queue handle.
 pub(crate) struct QueueNotifyListener {
     wakeup: broadcast::Sender<()>,
     done: Arc<QueueDoneWaiters>,
     next_done_key: AtomicU64,
+    connected: Arc<AtomicBool>,
     health: watch::Sender<Option<String>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -185,11 +245,10 @@ impl QueueDoneSubscription {
 impl Drop for QueueDoneSubscription {
     fn drop(&mut self) {
         let mut waiters = self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(registrations) = waiters.get_mut(&self.id) {
-            registrations.remove(&self.key);
-            if registrations.is_empty() {
-                waiters.remove(&self.id);
-            }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = waiters.entry(self.id)
+            && entry.get_mut().remove(self.key)
+        {
+            entry.remove();
         }
     }
 }
@@ -282,17 +341,22 @@ impl QueueNotifyListener {
 
         let (wakeup, _) = broadcast::channel(16);
         let done: Arc<QueueDoneWaiters> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let connected = Arc::new(AtomicBool::new(false));
         let (health, _) = watch::channel(None);
         let queue_name = database.name().to_string();
         let wakeup_tx = wakeup.clone();
         let done_tx = Arc::clone(&done);
+        let connected_flag = Arc::clone(&connected);
         let health_tx = health.clone();
         let task = tokio::spawn(async move {
             // `None` sends the loop straight to its reconnect arm, so the
             // first subscription and every later one share one code path.
             let mut listener = match connect_notify_listener(&pool, &notify_channel, &done_channel, probe.timeout).await
             {
-                Ok(listener) => Some(listener),
+                Ok(listener) => {
+                    connected_flag.store(true, Ordering::Release);
+                    Some(listener)
+                }
                 Err(error) => {
                     health_tx.send_replace(Some(error.to_string()));
                     tracing::warn!(
@@ -313,6 +377,7 @@ impl QueueNotifyListener {
                         Ok(reconnected) => {
                             reconnect_delay = LISTENER_RECONNECT_INITIAL_DELAY;
                             listener = Some(reconnected);
+                            connected_flag.store(true, Ordering::Release);
                             health_tx.send_replace(None);
                             let _ = wakeup_tx.send(());
                         }
@@ -339,6 +404,7 @@ impl QueueNotifyListener {
                         Ok(Err(error)) => error.to_string(),
                         Err(_) => "notification listener stopped answering".to_string(),
                     };
+                    connected_flag.store(false, Ordering::Release);
                     health_tx.send_replace(Some(error.clone()));
                     listener.take();
                     // UNLISTEN cleanup may keep the silent socket. The pool has one spare slot for replacement;
@@ -355,21 +421,18 @@ impl QueueNotifyListener {
                         // Only a change wakes the health subscribers, not every notification.
                         health_tx.send_if_modified(|health| health.take().is_some());
                         if notification.channel() == done_channel {
-                            match serde_json::from_str::<QueueDoneEvent>(notification.payload()) {
+                            match parse_done_event(notification.payload()) {
                                 Ok(event) => {
                                     // Only the waiters on this id, and never
                                     // blocking on a slow one: the capacity-1
                                     // channel already holds a completion for
                                     // that waiter, and a second event for one
-                                    // job says nothing new.
-                                    let registrations = done_tx
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                        .get(&event.id)
-                                        .map(|registrations| registrations.values().cloned().collect::<Vec<_>>())
-                                        .unwrap_or_default();
-                                    for sender in registrations {
-                                        let _ = sender.try_send(event.clone());
+                                    // job says nothing new. `try_send` is
+                                    // non-blocking and never re-enters this map.
+                                    if let Some(registrations) =
+                                        done_tx.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&event.id)
+                                    {
+                                        registrations.notify(event);
                                     }
                                 }
                                 Err(error) => tracing::warn!(
@@ -386,6 +449,7 @@ impl QueueNotifyListener {
                         }
                     }
                     Ok(None) => {
+                        connected_flag.store(false, Ordering::Release);
                         health_tx.send_replace(Some("notification listener disconnected".to_string()));
                         listener.take();
                         tracing::warn!(
@@ -394,6 +458,7 @@ impl QueueNotifyListener {
                         );
                     }
                     Err(error) => {
+                        connected_flag.store(false, Ordering::Release);
                         health_tx.send_replace(Some(error.to_string()));
                         listener.take();
                         tracing::warn!(queue = %queue_name, %error, "notification listener error");
@@ -402,7 +467,11 @@ impl QueueNotifyListener {
             }
         });
 
-        Self { wakeup, done, next_done_key: AtomicU64::new(0), health, task }
+        Self { wakeup, done, next_done_key: AtomicU64::new(0), connected, health, task }
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
     }
 
     pub(crate) fn subscribe_wakeup(&self) -> broadcast::Receiver<()> {
@@ -414,7 +483,16 @@ impl QueueNotifyListener {
     pub(crate) fn subscribe_done(&self, id: Uuid) -> QueueDoneSubscription {
         let (sender, receiver) = mpsc::channel(1);
         let key = self.next_done_key.fetch_add(1, Ordering::Relaxed);
-        self.done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id).or_default().insert(key, sender);
+        let mut waiters = self.done.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match waiters.entry(id) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(DoneWaiters::One(key, sender));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().insert(key, sender);
+            }
+        }
+        drop(waiters);
         QueueDoneSubscription { waiters: Arc::clone(&self.done), id, key, receiver }
     }
 
@@ -586,7 +664,7 @@ impl Attempt {
         let finished = self
             .queue
             .database
-            .finish(&self.row, status, result, error, crate::database::FinalizeMode::Consumer)
+            .finish(&self.row, status, result.as_ref(), error, crate::database::FinalizeMode::Consumer)
             .await?;
         // A refused abort settles it too: finishing as aborted accepts every row this attempt still owns, so the
         // refusal means the row has moved on, and the drop recovery could only find the same.
@@ -772,9 +850,11 @@ impl QueueBuilder {
     /// fetcher with work re-polls on its own. So this suits bulk producers,
     /// and [`Queue::enqueue_batch`] — one notification per batch — usually
     /// suits them better still. The throttle is per handle: it counts this
-    /// process's enqueues, not the queue's, and it spends its slot when an
-    /// enqueue is attempted, so a deduplicated or failed one still consumes
-    /// the window. A throttled handle also decides on its own clock whether a
+    /// process's enqueues, not the queue's, reserves the window's one slot
+    /// while an enqueue is in flight so concurrent callers agree on a single
+    /// notifying commit, and releases the slot when a deduplicated or failed
+    /// enqueue finishes without inserting. A throttled handle also decides on
+    /// its own clock whether a
     /// scheduled row is due, so a row due within a clock skew of now may wake
     /// nobody; without a throttle that decision is the server's. Zero
     /// disables it.
@@ -1180,8 +1260,16 @@ mod listener_tests {
         drop(others);
         {
             let waiters = listener.done.lock().unwrap();
-            assert_eq!(waiters[&id].len(), 1);
-            waiters[&id][&keep.key].try_send(QueueDoneEvent { id, status: JobStatus::Complete }).unwrap();
+            match &waiters[&id] {
+                DoneWaiters::Many(map) => {
+                    assert_eq!(map.len(), 1);
+                    map[&keep.key].try_send(QueueDoneEvent { id, status: JobStatus::Complete }).unwrap();
+                }
+                DoneWaiters::One(key, sender) => {
+                    assert_eq!(*key, keep.key);
+                    sender.try_send(QueueDoneEvent { id, status: JobStatus::Complete }).unwrap();
+                }
+            }
         }
         assert_eq!(keep.try_recv().unwrap().id, id);
         drop(keep);

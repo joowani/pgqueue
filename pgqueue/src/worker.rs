@@ -2,6 +2,7 @@
 //! and timeout enforcement, polls for aborts, fires cron jobs, sweeps the
 //! queue, heartbeats worker info, and shuts down gracefully.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use serde_json::Value;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -22,7 +23,7 @@ use crate::dashboard::{
 };
 use crate::database::{
     CRON_PASS_DEADLINE_EXCEEDED, CronPass, Database, DatabaseAbortClaim, DatabaseCronAuthority,
-    DatabaseCronScheduleResult, FinalizeMode, LeaseConnection, LeaseIntake, WriteDeadline,
+    DatabaseCronScheduleResult, DatabaseFinishBatchItem, FinalizeMode, LeaseConnection, LeaseIntake, WriteDeadline,
 };
 use crate::job::{
     CronDefinition, CronOptions, JobBuilder, JobContext, JobCronEntry, JobDefinition, JobError, JobErrorKind, JobRow,
@@ -1105,6 +1106,7 @@ impl WorkerBuilder {
             self.dashboard.map(|dashboard| dashboard.into_server_config(Some(health.subscribe()))).transpose()?;
 
         let database = self.queue.database_handle();
+        let finalizer = WorkerFinalizer::new(self.concurrency.min(4));
         Ok(Worker {
             inner: Arc::new(WorkerInner {
                 queue: self.queue,
@@ -1128,10 +1130,12 @@ impl WorkerBuilder {
                 shutdown_grace_deadline: OnceLock::new(),
                 counters: QueueCounters::default(),
                 inflight: Mutex::new(HashMap::new()),
+                in_flight: AtomicUsize::new(0),
                 burst_budget: self.max_burst_jobs.map(AtomicUsize::new),
                 intake_open: AtomicBool::new(true),
                 unhandled_warned_at: Mutex::new(HashMap::new()),
                 finalize_failing: Mutex::new(0),
+                finalizer,
                 health,
             }),
         })
@@ -1182,6 +1186,8 @@ struct WorkerInner {
     /// id alone let the newcomer overwrite its predecessor's entry, and the
     /// displaced attempt was never asked about again.
     inflight: Mutex<HashMap<(Uuid, i32), WorkerInflightJob>>,
+    /// Lock-free count mirroring `inflight.len()` so finalization can tell whether sibling attempts are live.
+    in_flight: AtomicUsize,
     /// Remaining burst-mode job budget (only meaningful with max_burst_jobs).
     burst_budget: Option<AtomicUsize>,
     /// Whether this worker still takes new work. Every lease write reads it, so
@@ -1196,13 +1202,323 @@ struct WorkerInner {
     unhandled_warned_at: Mutex<HashMap<String, std::time::Instant>>,
     /// Attempts whose finalization is failing right now; see [`FinalizeFailure`].
     finalize_failing: Mutex<usize>,
+    /// Coalesces concurrent first-try completions into `pgqueue.finish_batch` calls without adding artificial delay.
+    finalizer: WorkerFinalizer,
     health: WorkerHealthReporter,
+}
+
+const MAX_FINISH_BATCH_SIZE: usize = 64;
+const MAX_FINISH_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// How long an in-flight batch flusher may run before waiting jobs spawn an additional flusher (up
+/// to `max_flushers`). Healthy batches finish in milliseconds, keeping steady-state traffic
+/// coalesced onto one flusher while preventing a stalled connection from blocking other finishes.
+const FINISH_BATCH_STALL_ESCALATION: Duration = Duration::from_millis(100);
+
+struct WorkerFinalizer {
+    state: Mutex<FinalizerState>,
+    max_flushers: usize,
+}
+
+struct FinalizerState {
+    pending: VecDeque<PendingFinish>,
+    active_flushers: usize,
+    last_batch_started: Option<tokio::time::Instant>,
+    closing: bool,
+    next_flusher_id: u64,
+    flushers: HashMap<u64, JoinHandle<()>>,
+}
+
+struct PendingFinish {
+    id: Uuid,
+    attempts: i32,
+    status: JobStatus,
+    result_json: Option<Cow<'static, str>>,
+    error: Option<String>,
+    bytes: usize,
+    reply: oneshot::Sender<BatchFinishOutcome>,
+}
+
+enum BatchFinishOutcome {
+    Finished,
+    Fallback,
+    PoolClosed,
+    DeadlineExceeded,
+    Transient(String),
+}
+
+impl WorkerFinalizer {
+    fn new(max_flushers: usize) -> Self {
+        Self {
+            state: Mutex::new(FinalizerState {
+                pending: VecDeque::new(),
+                active_flushers: 0,
+                last_batch_started: None,
+                closing: false,
+                next_flusher_id: 0,
+                flushers: HashMap::new(),
+            }),
+            max_flushers: max_flushers.max(1),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, FinalizerState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn try_spawn_flusher(&self, inner: &Arc<WorkerInner>, state: &mut FinalizerState) {
+        if state.closing {
+            return;
+        }
+        let stalled = state.last_batch_started.is_some_and(|at| at.elapsed() >= FINISH_BATCH_STALL_ESCALATION);
+        if state.active_flushers != 0 && (state.active_flushers >= self.max_flushers || !stalled) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            state.pending.clear();
+            return;
+        };
+        let id = state.next_flusher_id;
+        state.next_flusher_id = state.next_flusher_id.wrapping_add(1);
+        state.active_flushers += 1;
+        state.last_batch_started = Some(tokio::time::Instant::now());
+        let handle = runtime.spawn(run_finish_batch_flusher(Arc::clone(inner), id));
+        state.flushers.insert(id, handle);
+    }
+
+    /// Marks the finalizer closed, clears queued items, and aborts any active batch flushers,
+    /// returning their handles so [`WorkerFinalizer::shutdown`] can await completion while drop
+    /// paths can fire-and-forget.
+    fn abort_all(&self) -> Vec<JoinHandle<()>> {
+        let handles = {
+            let mut state = self.lock_state();
+            state.closing = true;
+            state.pending.clear();
+            state.flushers.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        handles
+    }
+
+    /// Stops any detached batch flusher still in flight after processors finish draining so no
+    /// task or pooled connection outlives `Worker::run`.
+    async fn shutdown(&self) {
+        for handle in self.abort_all() {
+            let _ = handle.await;
+        }
+    }
+}
+
+struct FlusherGuard {
+    inner: Arc<WorkerInner>,
+    id: u64,
+}
+
+impl Drop for FlusherGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.finalizer.lock_state();
+        state.flushers.remove(&self.id);
+        state.active_flushers = state.active_flushers.saturating_sub(1);
+        if state.active_flushers == 0 {
+            state.last_batch_started = None;
+        }
+        if !state.pending.is_empty() {
+            self.inner.finalizer.try_spawn_flusher(&self.inner, &mut state);
+        }
+    }
+}
+
+fn serialize_finish_result(result: Option<&Value>) -> Result<Option<Cow<'static, str>>, Error> {
+    Ok(match result {
+        None => None,
+        Some(Value::Null) => Some(Cow::Borrowed("null")),
+        Some(Value::Object(map)) if map.is_empty() => Some(Cow::Borrowed("{}")),
+        Some(value) => Some(Cow::Owned(serde_json::to_string(value)?)),
+    })
+}
+
+fn drain_pending_finishes(state: &mut FinalizerState, max_items: usize) -> Vec<PendingFinish> {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    while batch.len() < max_items {
+        let Some(item) = state.pending.pop_front() else {
+            break;
+        };
+        if item.reply.is_closed() {
+            continue;
+        }
+        if !batch.is_empty() && bytes.saturating_add(item.bytes) > MAX_FINISH_BATCH_BYTES {
+            state.pending.push_front(item);
+            break;
+        }
+        bytes = bytes.saturating_add(item.bytes);
+        batch.push(item);
+    }
+    batch
+}
+
+async fn run_finish_batch_flusher(inner: Arc<WorkerInner>, id: u64) {
+    let _guard = FlusherGuard { inner: Arc::clone(&inner), id };
+    loop {
+        // When sibling attempts are in flight on a concurrent worker, yield while completing peers
+        // are actively queuing so a wave coalesces into one `pgqueue.finish_batch` call.
+        if inner.concurrency > 1 {
+            let in_flight = inner.in_flight.load(Ordering::Relaxed);
+            if in_flight > 1 {
+                let target = in_flight.min(MAX_FINISH_BATCH_SIZE);
+                let mut prev = inner.finalizer.lock_state().pending.len();
+                if prev > 0 && prev < target {
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                        let now = inner.finalizer.lock_state().pending.len();
+                        if now == prev || now >= target {
+                            break;
+                        }
+                        prev = now;
+                    }
+                }
+            }
+        }
+        let batch = {
+            let mut state = inner.finalizer.lock_state();
+            let batch = drain_pending_finishes(&mut state, MAX_FINISH_BATCH_SIZE);
+            if !batch.is_empty() {
+                state.last_batch_started = Some(tokio::time::Instant::now());
+            }
+            batch
+        };
+        if batch.is_empty() {
+            return;
+        }
+        let items = batch
+            .iter()
+            .map(|item| DatabaseFinishBatchItem {
+                id: item.id,
+                attempts: item.attempts,
+                status: item.status,
+                result_json: item.result_json.as_deref(),
+                error: item.error.as_deref(),
+            })
+            .collect::<Vec<_>>();
+        match tokio::time::timeout(inner.finalize_deadline, inner.database.finish_batch(inner.id, &items)).await {
+            Ok(Ok(finished)) => {
+                if finished.len() == batch.len() {
+                    for item in batch {
+                        let _ = item.reply.send(BatchFinishOutcome::Finished);
+                    }
+                } else {
+                    let settled = finished.into_iter().collect::<HashSet<_>>();
+                    for item in batch {
+                        let outcome = if settled.contains(&(item.id, item.attempts)) {
+                            BatchFinishOutcome::Finished
+                        } else {
+                            BatchFinishOutcome::Fallback
+                        };
+                        let _ = item.reply.send(outcome);
+                    }
+                }
+            }
+            // Any database error rolls back the entire batch statement. Falling back to single-row
+            // guarded finalization lets healthy siblings commit while the offending row surfaces
+            // its exact typed SQLSTATE error.
+            Ok(Err(Error::Db(sqlx::Error::Database(_)))) => {
+                for item in batch {
+                    let _ = item.reply.send(BatchFinishOutcome::Fallback);
+                }
+            }
+            Ok(Err(Error::Db(sqlx::Error::PoolClosed))) => {
+                for item in batch {
+                    let _ = item.reply.send(BatchFinishOutcome::PoolClosed);
+                }
+            }
+            Ok(Err(error)) => {
+                let message = error.to_string();
+                for item in batch {
+                    let _ = item.reply.send(BatchFinishOutcome::Transient(message.clone()));
+                }
+            }
+            Err(_) => {
+                for item in batch {
+                    let _ = item.reply.send(BatchFinishOutcome::DeadlineExceeded);
+                }
+            }
+        }
+    }
+}
+
+async fn finish_worker_validated(
+    inner: &Arc<WorkerInner>,
+    job: &JobRow,
+    status: JobStatus,
+    result: Option<&Value>,
+    error: Option<&str>,
+    bound: FinalizeMode,
+) -> Result<bool, Error> {
+    if !matches!(bound, FinalizeMode::First) {
+        return inner.database.finish_validated(job, status, result, error, bound).await;
+    }
+    // Serialize outside the finalizer mutex so large payloads never block concurrent finishers.
+    let result_json = serialize_finish_result(result)?;
+    let bytes = result_json.as_deref().map_or(0, str::len).saturating_add(error.map_or(0, str::len));
+    let (tx, mut rx) = oneshot::channel();
+    let closing = {
+        let mut state = inner.finalizer.lock_state();
+        if state.closing {
+            true
+        } else {
+            state.pending.push_back(PendingFinish {
+                id: job.id,
+                attempts: job.attempts,
+                status,
+                result_json,
+                error: error.map(str::to_owned),
+                bytes,
+                reply: tx,
+            });
+            inner.finalizer.try_spawn_flusher(inner, &mut state);
+            false
+        }
+    };
+    if closing {
+        return inner.database.finish_validated(job, status, result, error, FinalizeMode::First).await;
+    }
+    let outcome = loop {
+        if inner.finalizer.max_flushers <= 1 {
+            break rx.await;
+        }
+        match tokio::time::timeout(FINISH_BATCH_STALL_ESCALATION, &mut rx).await {
+            Ok(outcome) => break outcome,
+            Err(_) => {
+                let at_cap = {
+                    let mut state = inner.finalizer.lock_state();
+                    if !state.pending.is_empty() {
+                        inner.finalizer.try_spawn_flusher(inner, &mut state);
+                    }
+                    state.closing || state.active_flushers >= inner.finalizer.max_flushers
+                };
+                if at_cap {
+                    break rx.await;
+                }
+            }
+        }
+    };
+    match outcome {
+        Ok(BatchFinishOutcome::Finished) => Ok(true),
+        Ok(BatchFinishOutcome::Fallback) | Err(_) => {
+            inner.database.finish_validated(job, status, result, error, FinalizeMode::First).await
+        }
+        Ok(BatchFinishOutcome::PoolClosed) => Err(Error::Db(sqlx::Error::PoolClosed)),
+        Ok(BatchFinishOutcome::DeadlineExceeded) => Err(Error::WorkerTask(DB_OPERATION_DEADLINE_EXCEEDED)),
+        Ok(BatchFinishOutcome::Transient(message)) => Err(Error::Db(sqlx::Error::Io(std::io::Error::other(message)))),
+    }
 }
 
 struct WorkerHealthStopGuard(Arc<WorkerInner>);
 
 impl Drop for WorkerHealthStopGuard {
     fn drop(&mut self) {
+        self.0.finalizer.abort_all();
         self.0.health.stopped();
     }
 }
@@ -1566,6 +1882,7 @@ impl WorkerShutdown {
         ));
 
         self.drain_processors(inner, grace_deadline, run_error).await;
+        inner.finalizer.shutdown().await;
         self.stop_timers(inner, run_error).await;
 
         // No processor or timer can mutate a job after this point. The
@@ -1940,6 +2257,7 @@ fn lock_inflight(
 /// Removes the in-flight entry even if processing unwinds.
 struct WorkerInflightJobGuard<'a> {
     inflight: &'a Mutex<HashMap<(Uuid, i32), WorkerInflightJob>>,
+    in_flight: &'a AtomicUsize,
     /// The `(id, attempts)` key this attempt registered under. A dequeue only
     /// ever hands out `attempts + 1`, so the key names this attempt alone and
     /// removing it can never take a later attempt's entry with it.
@@ -1951,6 +2269,7 @@ impl Drop for WorkerInflightJobGuard<'_> {
     fn drop(&mut self) {
         self.finished.cancel();
         lock_inflight(self.inflight).remove(&self.key);
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1992,7 +2311,14 @@ mod worker_inflight_tests {
         assert_eq!(lock_inflight(&inflight).keys().copied().collect::<Vec<_>>(), [key]);
         assert!(lock_inflight(&inflight).get(&key).cloned().is_some());
         // The finished attempt's guard must still deregister it.
-        drop(WorkerInflightJobGuard { inflight: &inflight, key, finished: CancellationToken::new() });
+        let in_flight = AtomicUsize::new(1);
+        drop(WorkerInflightJobGuard {
+            inflight: &inflight,
+            in_flight: &in_flight,
+            key,
+            finished: CancellationToken::new(),
+        });
+        assert_eq!(in_flight.load(Ordering::Relaxed), 0);
         assert!(lock_inflight(&inflight).is_empty(), "a finished attempt must be deregistered even after poisoning");
     }
 }
@@ -2050,7 +2376,8 @@ enum WorkerProcessResult {
 /// contention.
 struct WorkerIntake {
     buffer: Mutex<VecDeque<JobRow>>,
-    /// Wakes idle processors when the buffer is refilled; see [`WorkerIntake::end_fetch`] for which.
+    /// Wakes idle processors when rows are buffered or a burst fetch ends; see
+    /// [`WorkerIntake::publish_claimed`] and [`WorkerIntake::finish_fetch`].
     refilled: tokio::sync::Notify,
     /// Wakes the fetcher when a processor goes idle (new demand).
     demand: tokio::sync::Notify,
@@ -2068,9 +2395,11 @@ struct WorkerIntake {
     /// A handler may publish more work or retry, invalidating an earlier empty fetch.
     completion_generation: AtomicU64,
     /// Whether a dequeue sized by the current demand is in flight, from the
-    /// snapshot that sized it until its rows are in the buffer. Both ends are
-    /// under the buffer lock, as is a processor's decision to drain, which
-    /// waits this out.
+    /// snapshot that sized it until its drain classification is recorded in
+    /// [`WorkerIntake::finish_fetch`]. Claimed rows may be buffered earlier via
+    /// [`WorkerIntake::publish_claimed`], while this flag stays set until the
+    /// post-commit probe completes. Both ends are under the buffer lock, as is
+    /// a processor's decision to drain, which waits this out.
     ///
     /// A drain proof covers the demand it was taken for, not a dequeue started
     /// after it. A burst processor whose idle timeout ran out while a newer
@@ -2156,6 +2485,27 @@ impl WorkerIntake {
         None
     }
 
+    /// Fast path for a processor taking an already-buffered job without registering demand or creating timers.
+    fn try_claim_buffered(&self) -> Option<JobRow> {
+        let (job, notify_demand) = {
+            let mut buffer = self.lock_buffer();
+            if self.stopping.load(Ordering::Acquire) {
+                return None;
+            }
+            let job = buffer.pop_front()?;
+            let idle = self.idle.load(Ordering::Acquire);
+            if self.burst && idle > 0 {
+                let generation = self.demand_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                self.completion_generation.store(generation, Ordering::Release);
+            }
+            (job, idle > buffer.len())
+        };
+        if notify_demand {
+            self.demand.notify_one();
+        }
+        Some(job)
+    }
+
     fn register_demand(&self) -> u64 {
         let _buffer = self.lock_buffer();
         let generation = self.demand_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2163,11 +2513,16 @@ impl WorkerIntake {
         generation
     }
 
+    fn peek_unmet_demand(&self) -> usize {
+        let buffer = self.lock_buffer();
+        self.idle.load(Ordering::Acquire).saturating_sub(buffer.len())
+    }
+
     /// The fetcher's demand snapshot: unmet demand (idle processors minus
     /// already-buffered rows) and the demand generation it was taken at,
     /// coherent under the buffer lock. Nonzero demand starts a fetch, which
-    /// the fetcher ends with [`WorkerIntake::end_fetch`] whatever the dequeue
-    /// it sized does.
+    /// the fetcher ends with [`WorkerIntake::finish_fetch`] whatever the
+    /// dequeue it sized does.
     fn begin_fetch(&self) -> (usize, u64) {
         let buffer = self.lock_buffer();
         let generation = self.demand_generation.load(Ordering::Acquire);
@@ -2187,39 +2542,35 @@ impl WorkerIntake {
         (want, generation)
     }
 
-    /// Ends the fetch [`WorkerIntake::begin_fetch`] started: buffers what its
-    /// dequeue claimed — nothing, for one that came back empty or failed — and
-    /// clears the in-flight flag in the same critical section, so no processor
-    /// can find the flag clear and the rows not yet there. Wakes idle
-    /// processors to take the rows, and returns how many rows were buffered.
+    /// Buffers rows claimed by the fetch [`WorkerIntake::begin_fetch`] started,
+    /// wakes idle processors to take them, and returns how many rows were
+    /// buffered. Runs before any post-commit availability probe so processors
+    /// can begin executing immediately while [`WorkerIntake::fetching`] remains
+    /// set until [`WorkerIntake::finish_fetch`].
     ///
-    /// A continuous worker wakes one idle processor per row, and none for a
-    /// fetch that buffered nothing. Every idle processor registers with
-    /// `refilled` before it looks at the buffer, so each `notify_one` reaches a
-    /// processor that has yet to see these rows, or leaves a permit for the
-    /// next one to register; a processor that takes a row some other way hands
-    /// its unconsumed notification on as it drops it; and `next_job` re-checks
-    /// the buffer every `poll_interval` regardless. Waking every idle processor
-    /// on every dequeue instead cost each of them a wakeup, a turn at the
-    /// buffer's lock and fresh timers, whatever the dequeue buffered — twice
-    /// over for an underfilled one, whose drain proof woke them all again,
-    /// although only a burst ever reads a proof — so CPU per job grew with
-    /// concurrency: 200 no-op jobs a second took 3.4 cores at a concurrency of
-    /// 1,000, against 0.09 at 10.
+    /// A continuous worker wakes one idle processor per row, and none for an
+    /// empty batch. Every idle processor registers with `refilled` before it
+    /// looks at the buffer, so each `notify_one` reaches a processor that has
+    /// yet to see these rows, or leaves a permit for the next one to register;
+    /// a processor that takes a row some other way hands its unconsumed
+    /// notification on as it drops it; and `next_job` re-checks the buffer
+    /// every `poll_interval` regardless. Waking every idle processor on every
+    /// dequeue instead cost each of them a wakeup, a turn at the buffer's lock
+    /// and fresh timers, whatever the dequeue buffered — twice over for an
+    /// underfilled one, whose drain proof woke them all again, although only a
+    /// burst ever reads a proof — so CPU per job grew with concurrency: 200
+    /// no-op jobs a second took 3.4 cores at a concurrency of 1,000, against
+    /// 0.09 at 10.
     ///
-    /// A burst worker still wakes every idle processor: one whose idle timeout
-    /// has run out may be waiting on nothing but this fetch ending (see
-    /// [`WorkerIntake::fetching`]), with no row of its own to be woken for.
-    fn end_fetch(&self, jobs: Vec<JobRow>, drained: Option<u64>) -> usize {
+    /// A burst worker wakes every idle processor so none waits on stale state.
+    fn publish_claimed(&self, jobs: Vec<JobRow>) -> usize {
         let fetched = jobs.len();
+        if fetched == 0 {
+            return 0;
+        }
         {
             let mut buffer = self.lock_buffer();
             buffer.extend(jobs);
-            // Publish the classification with the rows before waking any processor.
-            if self.burst {
-                self.drained_generation.store(drained.unwrap_or(0), Ordering::Release);
-            }
-            self.fetching.store(false, Ordering::Release);
         }
         if self.burst {
             self.refilled.notify_waiters();
@@ -2228,6 +2579,31 @@ impl WorkerIntake {
                 self.refilled.notify_one();
             }
         }
+        fetched
+    }
+
+    /// Ends the fetch [`WorkerIntake::begin_fetch`] started: records any drain
+    /// proof and clears [`WorkerIntake::fetching`] in the same critical
+    /// section, then wakes idle burst processors whose idle timeout may be
+    /// waiting on nothing but this fetch ending.
+    fn finish_fetch(&self, drained: Option<u64>) {
+        {
+            let _buffer = self.lock_buffer();
+            // Publish the classification before waking any burst processor waiting to drain.
+            if self.burst {
+                self.drained_generation.store(drained.unwrap_or(0), Ordering::Release);
+            }
+            self.fetching.store(false, Ordering::Release);
+        }
+        if self.burst {
+            self.refilled.notify_waiters();
+        }
+    }
+
+    #[cfg(test)]
+    fn end_fetch(&self, jobs: Vec<JobRow>, drained: Option<u64>) -> usize {
+        let fetched = self.publish_claimed(jobs);
+        self.finish_fetch(drained);
         fetched
     }
 
@@ -2594,31 +2970,53 @@ async fn fetch_loop(
                 drain_on_shutdown(&inner, &intake).await;
                 return None;
             }
+            // When a batched finish wakes multiple processors at once, yield while sibling processors are
+            // actively registering demand so the next claim takes a full batch rather than fragmenting.
+            if inner.concurrency > 1 {
+                let mut prev = intake.peek_unmet_demand();
+                if prev > 0 && prev < inner.concurrency {
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                        let now = intake.peek_unmet_demand();
+                        if now == prev || now >= inner.concurrency {
+                            break;
+                        }
+                        prev = now;
+                    }
+                }
+            }
             let (want, demand_generation) = intake.begin_fetch();
             if want == 0 {
                 break;
             }
-            let mut dequeue = with_db_deadline(inner.database.dequeue_worker(want as i64, inner.id)).await;
-            // Ended before anything below can await or return, whatever the dequeue did: the claimed rows enter
-            // shared state at once, which keeps task cancellation lossless, and a processor waiting on this fetch
-            // to decide whether it may drain is released.
+            let mut fetched = 0usize;
+            let dequeue = with_db_deadline(inner.database.dequeue_worker_with_handoff(
+                want as i64,
+                inner.id,
+                |jobs, quarantined| {
+                    fetched = intake.publish_claimed(jobs);
+                    // Failed under this worker's id, so they count in its stats as the queue's.
+                    for _ in 0..quarantined {
+                        inner.counters.record_failed();
+                    }
+                },
+            ))
+            .await;
+            // Ended before anything below can await or return, whatever the dequeue did: committed rows have already
+            // entered shared state via `handoff`, and a processor waiting on this fetch to decide whether it may drain
+            // is released now.
             let drained = dequeue.as_ref().is_ok_and(|batch| {
                 batch.intake_open
-                    && batch.jobs.len() < want
+                    && fetched < want
                     && (!batch.work_available
-                        || (batch.jobs.is_empty()
+                        || (fetched == 0
                             && batch.quarantined == 0
                             && budget_spent(unclaimable_budget, unclaimable_since)))
             });
-            let jobs = dequeue.as_mut().map(|batch| std::mem::take(&mut batch.jobs)).unwrap_or_default();
-            let fetched = intake.end_fetch(jobs, drained.then_some(demand_generation));
-            if let Ok(batch) = &dequeue {
+            intake.finish_fetch(drained.then_some(demand_generation));
+            if dequeue.is_ok() {
                 inner.health.recovered(WorkerComponent::Dequeue);
                 failing_since = None;
-                // Failed under this worker's id, so they count in its stats as the queue's.
-                for _ in 0..batch.quarantined {
-                    inner.counters.record_failed();
-                }
             }
             match dequeue {
                 Ok(result) if fetched == 0 && result.intake_open && !result.work_available => {
@@ -2735,8 +3133,8 @@ async fn fetch_loop(
                     unclaimable_since = None;
                     intake_closed_since = None;
                     // A dequeue in flight when shutdown began can still return
-                    // after intake was frozen. `end_fetch` has buffered its rows
-                    // already, so the shutdown drain requeues them.
+                    // after intake was frozen. `publish_claimed` has buffered
+                    // its rows already, so the shutdown drain requeues them.
                     if stop.is_cancelled() {
                         drain_on_shutdown(&inner, &intake).await;
                         return None;
@@ -3024,6 +3422,16 @@ impl Drop for DrainWaiter<'_> {
 
 /// Waits for a job from the intake buffer (the fetcher does all DB work).
 async fn next_job(inner: &Arc<WorkerInner>, intake: &WorkerIntake, stop: &CancellationToken) -> WorkerFetch {
+    if stop.is_cancelled() {
+        if let Some(budget) = &inner.burst_budget {
+            budget.fetch_add(1, Ordering::AcqRel);
+        }
+        return WorkerFetch::Stop;
+    }
+    if let Some(job) = intake.try_claim_buffered() {
+        return WorkerFetch::Job(Box::new(job));
+    }
+
     let deadline =
         inner.burst.then(|| inner.dequeue_timeout).flatten().and_then(|t| tokio::time::Instant::now().checked_add(t));
 
@@ -3039,10 +3447,15 @@ async fn next_job(inner: &Arc<WorkerInner>, intake: &WorkerIntake, stop: &Cancel
     // polling), and a burst's idle timeout.
     let stopped = stop.cancelled();
     let recheck = tokio::time::sleep(inner.poll_interval);
-    let idle_timeout = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now));
+    let idle_timeout = async {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::pin!(refill, stopped, recheck, idle_timeout);
     let result = loop {
-        // Register with Notify before inspecting the buffer. `end_fetch`
+        // Register with Notify before inspecting the buffer. `publish_claimed`
         // wakes only processors already registered — beyond the one permit a
         // continuous worker's `notify_one` keeps when none is — so registering
         // inside the select, after `claim`, would leave a lost-wakeup window.
@@ -3095,7 +3508,8 @@ async fn process(
             abort_reason: abort_reason.clone(),
         },
     );
-    let _guard = WorkerInflightJobGuard { inflight: &inner.inflight, key, finished };
+    inner.in_flight.fetch_add(1, Ordering::Relaxed);
+    let _guard = WorkerInflightJobGuard { inflight: &inner.inflight, in_flight: &inner.in_flight, key, finished };
 
     // The context owns the dequeue snapshot outright — the row is moved in,
     // never cloned — and the handler decodes its payload from that snapshot by
@@ -3279,7 +3693,7 @@ fn classify_attempt_join(
             Err(message) => {
                 WorkerAttemptResult::Errored(JobError::new(JobErrorKind::Decode, format!("result encode: {message}")))
             }
-            Ok(()) => WorkerAttemptResult::Success(value),
+            Ok(_) => WorkerAttemptResult::Success(value),
         },
         Ok(Err(job_error)) => handler_errored(job_error),
         Err(join_error) if join_error.is_panic() => {
@@ -3444,11 +3858,12 @@ impl FinalizeFailure<'_> {
     }
 
     fn settle(&mut self) {
-        let mut failing = self.inner.finalize_failing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.counted {
-            *failing -= 1;
-            self.counted = false;
+        if !self.counted {
+            return;
         }
+        let mut failing = self.inner.finalize_failing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *failing -= 1;
+        self.counted = false;
         if *failing == 0 {
             self.inner.health.recovered(WorkerComponent::Finalize);
         }
@@ -3476,10 +3891,10 @@ async fn try_finalize(
     match end {
         WorkerAttemptResult::Success(value) => {
             let outcome = finish_with_swept_fallback(
-                database,
+                inner,
                 job,
                 JobStatus::Complete,
-                Some(value.clone()),
+                Some(value),
                 None,
                 WorkerProcessResult::Complete,
                 bound,
@@ -3493,7 +3908,7 @@ async fn try_finalize(
                 let error = JobError::new(JobErrorKind::Decode, format!("result encode: {error}"));
                 let stored_error = error.to_string();
                 return finish_with_swept_fallback(
-                    database,
+                    inner,
                     job,
                     JobStatus::Failed,
                     None,
@@ -3543,7 +3958,7 @@ async fn try_finalize(
             } else {
                 let stored_error = error.to_string();
                 finish_with_swept_fallback(
-                    database,
+                    inner,
                     job,
                     JobStatus::Failed,
                     None,
@@ -3579,7 +3994,7 @@ async fn try_finalize(
                 // The operator can take over a sweep request between the abort poll and this write.
                 // Preserve the current reason under the row lock, including a still-current sweep marker.
                 let stored = (!matches!(abort_reason, WorkerAbortReason::Swept)).then_some(reason);
-                match database.finish(job, JobStatus::Aborted, None, stored, bound).await {
+                match finish_worker_validated(inner, job, JobStatus::Aborted, None, stored, bound).await {
                     Ok(true) => Ok(WorkerProcessResult::Aborted(error)),
                     Ok(false) => Ok(WorkerProcessResult::Unconfirmed),
                     Err(db_error) => Err(db_error),
@@ -3617,19 +4032,19 @@ async fn try_finalize(
 }
 
 async fn finish_with_swept_fallback(
-    database: &Database,
+    inner: &Arc<WorkerInner>,
     job: &JobRow,
     status: JobStatus,
-    result: Option<Value>,
+    result: Option<&Value>,
     error: Option<&str>,
     process_result: WorkerProcessResult,
     bound: FinalizeMode,
 ) -> Result<WorkerProcessResult, Error> {
     // `Database::finish` already lets a handler complete through a sweeper's
     // grace window while never overwriting a user-requested abort.
-    match database.finish(job, status, result, error, bound).await {
+    match finish_worker_validated(inner, job, status, result, error, bound).await {
         Ok(true) => Ok(process_result),
-        Ok(false) => finish_aborted_fallback(database, job, bound).await,
+        Ok(false) => finish_aborted_fallback(&inner.database, job, bound).await,
         Err(db_error) => Err(db_error),
     }
 }
@@ -3654,7 +4069,7 @@ async fn finish_aborted_fallback(
     bound: FinalizeMode,
 ) -> Result<WorkerProcessResult, Error> {
     let aborted = JobError::new(JobErrorKind::Aborted, "abort requested during attempt");
-    match database.finish(job, JobStatus::Aborted, None, None, bound).await {
+    match database.finish_validated(job, JobStatus::Aborted, None, None, bound).await {
         Ok(true) => Ok(WorkerProcessResult::Aborted(aborted)),
         Ok(false) => {
             tracing::debug!("job already finalized elsewhere (likely swept)");
@@ -3741,12 +4156,36 @@ async fn abort_loop(inner: Arc<WorkerInner>, token: CancellationToken) {
         match poll {
             Ok(poll) => {
                 inner.health.recovered(WorkerComponent::Abort);
-                for aborting in poll.aborting {
-                    let entry = lock_inflight(&inner.inflight).get(&(aborting.id, aborting.attempts)).cloned();
-                    // No worker check here: `aborting_of` reports a row whose
-                    // `worker_id` is not this worker's as superseded, so
-                    // everything that reaches `aborting` is already ours.
-                    if let Some(entry) = entry {
+                if !poll.aborting.is_empty() || !poll.missing.is_empty() || !poll.superseded.is_empty() {
+                    let (aborting, missing, superseded) = {
+                        let inflight = lock_inflight(&inner.inflight);
+                        let aborting = poll
+                            .aborting
+                            .into_iter()
+                            .filter_map(|item| {
+                                inflight.get(&(item.id, item.attempts)).cloned().map(|entry| (item, entry))
+                            })
+                            .collect::<Vec<_>>();
+                        let missing = poll
+                            .missing
+                            .into_iter()
+                            .filter_map(|claim| {
+                                inflight.get(&(claim.id, claim.attempts)).cloned().map(|entry| (claim, entry))
+                            })
+                            .collect::<Vec<_>>();
+                        let superseded = poll
+                            .superseded
+                            .into_iter()
+                            .filter_map(|claim| {
+                                inflight.get(&(claim.id, claim.attempts)).cloned().map(|entry| (claim, entry))
+                            })
+                            .collect::<Vec<_>>();
+                        (aborting, missing, superseded)
+                    };
+                    for (aborting, entry) in aborting {
+                        // No worker check here: `aborting_of` reports a row whose
+                        // `worker_id` is not this worker's as superseded, so
+                        // everything that reaches `aborting` is already ours.
                         let reason = if aborting.swept {
                             WorkerAbortReason::Swept
                         } else {
@@ -3754,24 +4193,18 @@ async fn abort_loop(inner: Arc<WorkerInner>, token: CancellationToken) {
                         };
                         entry.request_abort(reason, inner.abort_grace);
                     }
-                }
-                for claim in poll.missing {
-                    let entry = lock_inflight(&inner.inflight).get(&(claim.id, claim.attempts)).cloned();
-                    if let Some(entry) = entry {
+                    for (claim, entry) in missing {
                         entry.request_abort(WorkerAbortReason::Missing, inner.abort_grace);
                         tracing::warn!(
                             job.id = %claim.id,
                             "in-flight job row was deleted; cancelling its handler"
                         );
                     }
-                }
-                for claim in poll.superseded {
-                    // The lookup is by `(id, attempts)`, so a row this worker
-                    // re-claimed in the meantime is a different entry: the
-                    // attempt that lost the row is cancelled and its live
-                    // successor is left alone.
-                    let entry = lock_inflight(&inner.inflight).get(&(claim.id, claim.attempts)).cloned();
-                    if let Some(entry) = entry {
+                    for (claim, entry) in superseded {
+                        // The lookup is by `(id, attempts)`, so a row this worker
+                        // re-claimed in the meantime is a different entry: the
+                        // attempt that lost the row is cancelled and its live
+                        // successor is left alone.
                         entry.request_abort(WorkerAbortReason::Superseded, inner.abort_grace);
                         // `claim`, as the `job.run` span names the raw counter:
                         // `attempt` there excludes refunded claims, and the poll

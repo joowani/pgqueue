@@ -1579,7 +1579,11 @@ async fn test_the_queues_own_transactions_bound_how_long_they_may_sit_idle(pool:
     );
 
     db.queue.enqueue_raw(new_job("idle_bound", |job| job.dedupe_key = Some("idle:single".into()))).await.unwrap();
-    assert_idle_bounded(&pool, "a keyed enqueue").await;
+    let seen = crate::idle_bounds_seen(&pool).await;
+    assert!(
+        seen.iter().all(|(_, setting)| setting == "0"),
+        "a single-statement keyed enqueue is no transaction of the queue's own: {seen:?}"
+    );
     db.queue.enqueue_batch([idle_bound_batched::job(1).dedupe_key("idle:batch")]).await.unwrap();
     assert_idle_bounded(&pool, "a keyed batch").await;
 
@@ -1650,10 +1654,7 @@ async fn test_the_queues_idle_bound_only_tightens_the_sessions_own(pool: PgPool)
         let db =
             TestDb::new(sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap())
                 .await;
-        db.queue
-            .enqueue_raw(new_job("idle_bound", |job| job.dedupe_key = Some(format!("idle:{session}"))))
-            .await
-            .unwrap();
+        db.queue.enqueue_batch([idle_bound_batched::job(1).dedupe_key(format!("idle:{session}"))]).await.unwrap();
         assert_eq!(
             crate::idle_bounds_seen(&pool).await,
             [("INSERT jobs".to_owned(), within.to_owned())],

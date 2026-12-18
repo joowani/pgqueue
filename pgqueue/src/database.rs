@@ -1,5 +1,6 @@
 //! PostgreSQL persistence shared by queues, workers, and the dashboard.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -307,10 +308,16 @@ static BEGIN_WAITER_TRANSACTION_SQL: std::sync::LazyLock<String> =
 fn begin_with_lock_timeout(limit: Duration) -> String {
     let ms = limit.as_millis();
     format!(
-        "{BEGIN_BOUNDED_TRANSACTION_SQL}; \
-         SELECT set_config('lock_timeout', '{ms}ms', true) \
-         FROM (SELECT current_setting('lock_timeout')::interval AS configured) AS setting \
-         WHERE configured = interval '0' OR configured > interval '{ms}ms'"
+        "BEGIN; \
+         SELECT \
+             CASE WHEN idle = interval '0' OR idle > interval '30s' \
+                  THEN set_config('idle_in_transaction_session_timeout', '30s', true) END, \
+             CASE WHEN lock = interval '0' OR lock > interval '{ms}ms' \
+                  THEN set_config('lock_timeout', '{ms}ms', true) END \
+         FROM ( \
+             SELECT current_setting('idle_in_transaction_session_timeout')::interval AS idle, \
+                    current_setting('lock_timeout')::interval AS lock \
+         ) AS setting"
     )
 }
 
@@ -894,64 +901,48 @@ pub(crate) fn dedupe_enqueue_lock_key(database: &str) -> i32 {
 
 /// How many dedupe-key locks one transaction may hold, given the server's settings: half the lock table PostgreSQL
 /// sizes for `max_connections` sessions taking `max_locks_per_transaction` locks each, and never less than one full
-/// batch's worth. See [`TAKE_DEDUPE_LOCKS_SQL`].
+/// batch's worth. Enforced by `pgqueue.enqueue_keyed` and `pgqueue.lock_and_read_dedupe_holders`.
 pub(crate) fn dedupe_lock_budget(max_locks_per_transaction: i64, max_connections: i64) -> i64 {
     (max_locks_per_transaction.saturating_mul(max_connections) / 2).max(crate::MAX_ENQUEUE_BATCH_JOBS as i64)
 }
 
-/// Takes the dedupe locks of one keyed publish — the keys `$3` of queue `$2`, in namespace `$1` — if the transaction
-/// then holds no more than `$4` of them, and answers how many it would hold and whether it took them.
-///
-/// A transaction holds each of its locks in PostgreSQL's lock table until it ends, and that table is one per server,
-/// sized for a few dozen locks per connection and shared by every database on it: about 14,900 entries on a stock
-/// server. Uncounted, a caller's transaction that published keyed jobs batch after batch took a thousand more entries
-/// per batch. Held open near the table's size, it left every other session on the server failing to take any lock
-/// with `out of shared memory`, new connections included, and the batch that went past it failed with that same opaque
-/// error. So a transaction's keyed publishes are refused past a budget instead (see [`dedupe_lock_budget`]), before
-/// they lock anything: checked, counted and locked in one statement, and refused without an error, so the transaction
-/// can still commit what it has.
-///
-/// The count lives in the transaction-local setting `pgqueue.dedupe_locks`, so every transaction starts from none, and
-/// a `ROLLBACK TO SAVEPOINT` takes back exactly the share it releases locks for. It counts each publish's distinct
-/// keys, which counts a key the transaction already holds again; only where that would refuse a publish is it replaced
-/// by the exact count from `pg_locks`, which is dearer to read and needed only near the budget. So the refusal is
-/// exact, and a transaction that publishes the same keys over and over is never refused for it.
-///
-/// The locks are taken one row at a time in lock-id order, which is what keeps two batches from taking the same two
-/// locks in opposite orders: the subquery's `ORDER BY` keeps it from being flattened into the projection, so the lock
-/// call runs once per row in lock-id order — sorted for it, or already in that order from the `DISTINCT` — and only
-/// after the gate, evaluated once before the scan, admitted the publish.
-const TAKE_DEDUPE_LOCKS_SQL: &str = r#"
-    WITH request AS MATERIALIZED (
-        SELECT DISTINCT hashtext(length($2)::text || ':' || $2 || key) AS lock_id
-        FROM unnest($3::text[]) AS keys(key)
-    ), tally AS MATERIALIZED (
-        SELECT CASE
-                   WHEN counted + wanted <= $4 THEN counted + wanted
-                   -- Two-key advisory locks list their first key as `classid`, their second as `objid`, both unsigned.
-                   ELSE (SELECT count(*) FROM (
-                             SELECT objid FROM pg_locks
-                             WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND objsubid = 2
-                               AND classid = ($1::bigint & 4294967295)::oid
-                             UNION
-                             SELECT (lock_id::bigint & 4294967295)::oid FROM request
-                         ) AS held)
-               END AS held
-        FROM (
-            SELECT coalesce(nullif(current_setting('pgqueue.dedupe_locks', true), ''), '0')::bigint AS counted,
-                   (SELECT count(*) FROM request) AS wanted
-        ) AS so_far
-    ), admission AS MATERIALIZED (
-        SELECT held, CASE WHEN held <= $4 THEN set_config('pgqueue.dedupe_locks', held::text, true) END AS counted
-        FROM tally
-    ), locked AS MATERIALIZED (
-        SELECT pg_advisory_xact_lock($1, ordered.lock_id)
-        FROM (SELECT lock_id FROM request ORDER BY lock_id) AS ordered
-        WHERE (SELECT counted IS NOT NULL FROM admission)
-    )
-    SELECT held, counted IS NOT NULL AS admitted, (SELECT count(*) FROM locked) AS locked
-    FROM admission
-"#;
+fn dedupe_lock_budget_exceeded(held: i64, budget: i64) -> Error {
+    Error::Config(format!(
+        "publishing these dedupe keys would leave this transaction holding {held} dedupe-key locks, past its \
+         budget of {budget}: PostgreSQL keeps each one in its server-wide lock table until the transaction ends. \
+         Commit keyed publishes in chunks, or raise max_locks_per_transaction"
+    ))
+}
+
+#[derive(sqlx::FromRow)]
+struct EnqueueKeyedRow {
+    held: i64,
+    admitted: bool,
+    inserted_id: Option<Uuid>,
+    existing_id: Option<Uuid>,
+    existing_name: Option<String>,
+    existing_result_ttl_ms: Option<i64>,
+    existing_failed_ttl_ms: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct LockedDedupeHolderRow {
+    held: i64,
+    admitted: bool,
+    dedupe_key: Option<String>,
+    id: Option<Uuid>,
+    name: Option<String>,
+    result_ttl_ms: Option<i64>,
+    failed_ttl_ms: Option<i64>,
+}
+
+pub(crate) struct DatabaseFinishBatchItem<'a> {
+    pub(crate) id: Uuid,
+    pub(crate) attempts: i32,
+    pub(crate) status: JobStatus,
+    pub(crate) result_json: Option<&'a str>,
+    pub(crate) error: Option<&'a str>,
+}
 
 /// The advisory namespace that orders unacknowledged-claim resolution behind the claim transaction it is resolving. The
 /// claim takes `(this, hashtext(worker_id))` shared and transaction-scoped inside the claiming statement; the resolver
@@ -1087,15 +1078,6 @@ impl DatabaseDedupeHolder {
             failed: JobRetention::from_result_ttl_ms(self.failed_ttl_ms),
         }
     }
-}
-
-/// A live dedupe holder together with the key it holds, for the batch enqueue,
-/// which reads every holder of a batch's keys in one statement.
-#[derive(sqlx::FromRow)]
-struct DatabaseKeyedDedupeHolder {
-    dedupe_key: String,
-    #[sqlx(flatten)]
-    holder: DatabaseDedupeHolder,
 }
 
 pub(crate) enum DatabaseCronAuthority {
@@ -1299,11 +1281,6 @@ pub(crate) struct DatabaseDequeueBatch {
 struct DatabaseDequeueProbe {
     intake_open: bool,
     work_available: bool,
-}
-
-/// The collision answer for a dedupe key an existing live job holds.
-fn deduplicated(row: DatabaseDedupeHolder) -> DatabaseEnqueueResult {
-    DatabaseEnqueueResult::Deduplicated { id: row.id, retentions: row.retentions(), name: row.name }
 }
 
 #[derive(sqlx::FromRow)]
@@ -1606,12 +1583,12 @@ fn keyless_insert_skipped() -> Error {
 
 /// Everything an enqueue refuses before it takes a connection, so the two entry
 /// points cannot drift and a keyed publish pays for the walks exactly once.
-pub(crate) fn validate_enqueue(job: &JobRequest, delay: Option<Duration>) -> Result<(), Error> {
-    job.validate()?;
+pub(crate) fn validate_enqueue(job: &JobRequest, delay: Option<Duration>) -> Result<usize, Error> {
+    let bytes = job.validate()?;
     if let Some(delay) = delay {
         validate_duration("job delay", delay)?;
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// Everything a lease write refuses before it takes a connection.
@@ -1645,12 +1622,6 @@ fn worker_info_written(worker_id: Uuid, written: Option<Uuid>) -> Result<(), Err
 }
 
 const WAITER_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
-
-// The deadline can cross one second during BEGIN. Compare the same rounded milliseconds
-// PostgreSQL receives, so a bundled 1000ms bound still counts when 999.5ms remain.
-fn uses_full_waiter_slice(remaining: Duration) -> bool {
-    duration_to_ms(remaining) >= duration_to_ms(WAITER_LOCK_TIMEOUT)
-}
 
 /// A caller can drop a long wait just as easily as an untimed one. Use the same short server
 /// lock timeout for both until the caller's own remaining time is shorter. Only a refusal at
@@ -1924,14 +1895,6 @@ async fn bounded_write_in<T>(
 mod lock_wait_bound_tests {
     use super::*;
     use crate::Queue;
-
-    #[test]
-    fn test_awaited_enqueue_compares_the_bundled_lock_timeout_at_server_precision() {
-        assert!(uses_full_waiter_slice(WAITER_LOCK_TIMEOUT + Duration::from_millis(1)));
-        assert!(uses_full_waiter_slice(WAITER_LOCK_TIMEOUT));
-        assert!(uses_full_waiter_slice(WAITER_LOCK_TIMEOUT - Duration::from_micros(500)));
-        assert!(!uses_full_waiter_slice(WAITER_LOCK_TIMEOUT - Duration::from_millis(1)));
-    }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn test_claim_recovery_only_defers_the_locked_attempt_it_still_owns(pool: PgPool) {
@@ -2274,6 +2237,29 @@ mod lock_wait_bound_tests {
     }
 }
 
+/// Guards a claimed notify-throttle slot so deduplicated, failed, or cancelled enqueues
+/// release it via CAS unless a later enqueue already advanced the window.
+struct WakeupGuard<'a> {
+    database: &'a Database,
+    notify: bool,
+    taken: Option<(u64, u64)>,
+}
+
+impl WakeupGuard<'_> {
+    fn commit(&mut self) {
+        self.taken = None;
+    }
+}
+
+impl Drop for WakeupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((previous, taken)) = self.taken {
+            let _ =
+                self.database.last_notify_ms.compare_exchange(taken, previous, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Database {
     pub(crate) async fn connect(options: DatabaseConnectOptions) -> Result<Self, Error> {
         validate_queue_name(&options.name)?;
@@ -2401,24 +2387,22 @@ impl Database {
     /// throttle the client's reading gates the slot instead, so a plainly
     /// delayed row spends no window; a row due within a clock skew of now may
     /// then wake nobody, which a throttled handle has already accepted as
-    /// poll-interval latency.
-    fn authorize_wakeup(&self, due_by_client_clock: bool) -> bool {
+    /// poll-interval latency. Call [`WakeupGuard::commit`] once a row actually
+    /// lands so deduplicated or failed calls release the slot.
+    fn authorize_wakeup(&self, due_by_client_clock: bool) -> WakeupGuard<'_> {
         match self.notify_throttle {
-            None => true,
-            Some(window) => due_by_client_clock && self.take_throttle_slot(window),
+            None => WakeupGuard { database: self, notify: true, taken: None },
+            Some(window) => {
+                let taken = if due_by_client_clock { self.take_throttle_slot(window) } else { None };
+                WakeupGuard { database: self, notify: taken.is_some(), taken }
+            }
         }
     }
 
     /// Takes the throttle window's one slot when it is free, so concurrent
-    /// enqueues agree on a single winner per window.
-    ///
-    /// The slot is taken before the statement runs, so an enqueue that then
-    /// fails, or deduplicates, has spent it: the next enqueue inside the
-    /// window is carried by the workers' poll interval instead. That is the
-    /// documented cost of the throttle, and cheaper than the alternative of
-    /// releasing a slot after the fact, which would need every path out of the
-    /// statement to remember to.
-    fn take_throttle_slot(&self, window: Duration) -> bool {
+    /// enqueues agree on a single winner per window. Returns `(previous, taken)`
+    /// so [`WakeupGuard`] can restore `previous` if no row is inserted.
+    fn take_throttle_slot(&self, window: Duration) -> Option<(u64, u64)> {
         // `validate_duration` bounded the window, so the conversion is exact
         // and non-negative.
         let window_ms = duration_to_ms(window).unsigned_abs();
@@ -2426,10 +2410,10 @@ impl Database {
         let mut last = self.last_notify_ms.load(Ordering::Relaxed);
         loop {
             if last != NEVER_NOTIFIED && now_ms.saturating_sub(last) < window_ms {
-                return false;
+                return None;
             }
             match self.last_notify_ms.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return true,
+                Ok(_) => return Some((last, now_ms)),
                 Err(current) => last = current,
             }
         }
@@ -2556,6 +2540,17 @@ impl Database {
         awaited: bool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<DatabaseEnqueueResult, Error> {
+        self.enqueue_raw_delayed_with_id(job, delay, awaited, deadline, None).await
+    }
+
+    pub(crate) async fn enqueue_raw_delayed_with_id(
+        &self,
+        job: JobRequest,
+        delay: Option<Duration>,
+        awaited: bool,
+        deadline: Option<tokio::time::Instant>,
+        id: Option<Uuid>,
+    ) -> Result<DatabaseEnqueueResult, Error> {
         // Before a connection is taken, on both branches. Behind `pool.begin()`
         // the dedupe path answered identical invalid input with whatever the
         // pool said — `Error::Db(PoolTimedOut)` under load — while the keyless
@@ -2563,29 +2558,32 @@ impl Database {
         // retryable purely because it carried a dedupe key.
         validate_enqueue(&job, delay)?;
         let bound_waits = awaited || deadline.is_some();
-        if job.dedupe_key.is_none() && !bound_waits {
+        if !bound_waits {
             // Autocommit, not an explicit transaction: one statement needs no
             // `BEGIN`/`COMMIT` to make `Enqueued(id)` the durability claim it reads
             // as. The wire fact that `RETURNING` puts the `DataRow` on the socket
             // before the implicit transaction commits at `Sync` is real, but it is
-            // not observable through this API: `fetch_optional` drains the response
-            // stream to `ReadyForQuery` before it returns — it has to, because a
-            // deferred constraint can turn a row already yielded into an error — and
-            // the server sends `ReadyForQuery` only after the commit. So a returned
-            // id is a committed row.
-            //
-            // What no transaction can remove is the other direction: a future
-            // dropped after the statement is flushed may commit an insert its caller
-            // never saw. This crate drops such futures by design (`with_db_deadline`,
-            // the sweeper's pass deadline, the abort and heartbeat loops,
-            // `JobHandle::wait`'s timeout, the shutdown path), and `BEGIN`/`COMMIT`
-            // only narrows that window to the commit round trip rather than closing
-            // it. At-least-once delivery already requires handlers to tolerate the
-            // duplicate, so the two extra round trips bought nothing on the hottest
-            // path in the crate. Both the advisory lock and the lock timeout for
-            // enqueue_and_wait require a transaction.
-            let id = self.insert_job(&job, delay, awaited, &self.pool).await?;
-            return id.map(DatabaseEnqueueResult::Inserted).ok_or_else(keyless_insert_skipped);
+            // not observable through this API: `fetch_one`/`fetch_optional` drains
+            // the response stream to `ReadyForQuery` before returning — it has to,
+            // because a deferred constraint can turn a row already yielded into an
+            // error — and the server sends `ReadyForQuery` only after the commit.
+            // So a returned id is a committed row.
+            return match job.dedupe_key.as_deref() {
+                Some(dedupe_key) => {
+                    let mut wakeup = self.authorize_wakeup(is_due_now(&job, delay));
+                    let result = self
+                        .call_enqueue_keyed(&job, dedupe_key, delay, awaited, id, wakeup.notify, None, &self.pool)
+                        .await?;
+                    if matches!(result, DatabaseEnqueueResult::Inserted(_)) {
+                        wakeup.commit();
+                    }
+                    Ok(result)
+                }
+                None => {
+                    let inserted = self.insert_job(&job, delay, awaited, id, &self.pool).await?;
+                    inserted.map(DatabaseEnqueueResult::Inserted).ok_or_else(keyless_insert_skipped)
+                }
+            };
         }
 
         // A caller can cancel enqueue_and_wait long before its deadline, even while a keyless
@@ -2596,38 +2594,49 @@ impl Database {
                 return Err(Error::WaitTimeout);
             }
             let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-            let fixed = bound_waits
-                && session_budget > WAITER_LOCK_TIMEOUT
-                && deadline
-                    .is_none_or(|at| uses_full_waiter_slice(at.saturating_duration_since(tokio::time::Instant::now())));
-            let mut transaction = if fixed {
-                connection.begin_transaction_with(&BEGIN_WAITER_TRANSACTION_SQL).await?
-            } else {
-                connection.begin_transaction().await?
-            };
             let now = tokio::time::Instant::now();
             let remaining = deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
             if remaining.is_zero() {
-                let _ = transaction.rollback().await;
+                connection.disarm();
                 return Err(Error::WaitTimeout);
             }
             let limit = remaining.min(session_budget).min(WAITER_LOCK_TIMEOUT);
-            let bundled = fixed && uses_full_waiter_slice(limit);
-            let bounded = if bundled {
-                true
-            } else if bound_waits {
-                let previous = limit_transaction_lock_wait(transaction.as_transaction_mut(), limit).await?;
-                session_budget = session_budget.min(previous.unwrap_or_default());
-                previous.is_some()
-            } else {
-                transaction.disarm();
-                false
+            let limit_ms = duration_to_ms(limit).clamp(1, i64::from(i32::MAX)) as i32;
+            let sent_limit = Duration::from_millis(limit_ms as u64);
+            let mut wakeup = self.authorize_wakeup(is_due_now(&job, delay));
+            let result = match job.dedupe_key.as_deref() {
+                Some(dedupe_key) => {
+                    self.call_enqueue_keyed(
+                        &job,
+                        dedupe_key,
+                        delay,
+                        awaited,
+                        id,
+                        wakeup.notify,
+                        Some(limit_ms),
+                        connection.connection(),
+                    )
+                    .await
+                }
+                None => {
+                    self.call_enqueue_keyless(
+                        &job,
+                        delay,
+                        awaited,
+                        id,
+                        wakeup.notify,
+                        Some(limit_ms),
+                        connection.connection(),
+                    )
+                    .await
+                }
             };
-            let result = self.enqueue_validated_in(transaction.as_transaction_mut(), &job, delay, awaited).await;
             let error = match result {
                 Ok(result) => {
-                    // Never replay a COMMIT whose outcome is uncertain.
-                    transaction.commit().await?;
+                    if matches!(result, DatabaseEnqueueResult::Inserted(_)) {
+                        wakeup.commit();
+                    }
+                    connection.disarm();
                     return Ok(result);
                 }
                 Err(error) => error,
@@ -2635,41 +2644,144 @@ impl Database {
             if !matches!(&error, Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) {
                 return Err(error);
             }
-            let rolled_back = transaction.rollback().await.is_ok();
             // A trigger's NOWAIT can also report 55P03, even after a long delay. PostgreSQL
             // raises lock timeouts from ProcessInterrupts. Fail closed if a proxy omits the
             // source routine rather than guessing from elapsed time or a translated message.
             let Error::Db(sqlx::Error::Database(refusal)) = &error else {
+                connection.disarm();
                 return Err(error);
             };
             let timed_out = refusal
                 .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
                 .is_some_and(|pg| pg.code() == LOCK_NOT_AVAILABLE && pg.routine() == Some("ProcessInterrupts"));
-            if !rolled_back || !bounded || !timed_out {
+            if !timed_out {
+                connection.disarm();
                 return Err(error);
             }
-            if bundled {
-                // The bound was set with BEGIN. Only a refused lock needs the original session
-                // setting, restored by ROLLBACK on this same connection.
-                connection.close_on_drop = true;
-                let ms = sqlx::query_scalar::<_, i64>(
-                    "SELECT (extract(epoch FROM current_setting('lock_timeout')::interval) * 1000)::bigint",
-                )
-                .fetch_one(connection.connection())
-                .await?;
-                connection.disarm();
-                if ms > 0 {
-                    session_budget = session_budget.min(Duration::from_millis(ms as u64));
-                }
+            // The local `lock_timeout` reverted automatically when the statement failed, so
+            // reading it back on this same connection reports the session's own setting.
+            let ms = sqlx::query_scalar::<_, i64>(
+                "SELECT (extract(epoch FROM current_setting('lock_timeout')::interval) * 1000)::bigint",
+            )
+            .fetch_one(connection.connection())
+            .await?;
+            connection.disarm();
+            if ms > 0 {
+                session_budget = session_budget.min(Duration::from_millis(ms as u64));
             }
-            if limit >= session_budget {
+            if sent_limit >= session_budget {
                 return Err(error);
             }
             if limit == remaining {
                 return Err(Error::WaitTimeout);
             }
-            session_budget -= limit;
+            if session_budget != Duration::MAX {
+                session_budget = session_budget.saturating_sub(sent_limit);
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_enqueue_keyed<'e>(
+        &self,
+        job: &JobRequest,
+        dedupe_key: &str,
+        delay: Option<Duration>,
+        awaited: bool,
+        id: Option<Uuid>,
+        notify: bool,
+        lock_timeout_ms: Option<i32>,
+        executor: impl sqlx::PgExecutor<'e>,
+    ) -> Result<DatabaseEnqueueResult, Error> {
+        let budget = self.dedupe_lock_budget();
+        let row = sqlx::query_as::<_, EnqueueKeyedRow>(
+            "SELECT held, admitted, inserted_id, existing_id, existing_name, \
+                    existing_result_ttl_ms, existing_failed_ttl_ms \
+             FROM pgqueue.enqueue_keyed($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+                                        $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+        )
+        .bind(self.dedupe_enqueue_lock_key)
+        .bind(&self.name)
+        .bind(dedupe_key)
+        .bind(budget)
+        .bind(id)
+        .bind(&job.name)
+        .bind(&job.payload)
+        .bind(job.config.priority)
+        .bind(job.config.max_attempts as i32)
+        .bind(job.config.timeout.map(duration_to_ms))
+        .bind(duration_to_ms(job.config.retry_delay))
+        .bind(sqlx::types::Json(job.config.backoff))
+        .bind(job.config.retention.as_result_ttl_ms())
+        .bind(job.config.failed_retention.as_result_ttl_ms())
+        .bind(job.scheduled_at.map(|timestamp| timestamp.to_sqlx()))
+        .bind(delay.map(duration_to_ms))
+        .bind(&job.meta)
+        .bind(awaited)
+        .bind(notify)
+        .bind(&self.notify_channel)
+        .bind(lock_timeout_ms)
+        .fetch_one(executor)
+        .await?;
+        if !row.admitted {
+            return Err(dedupe_lock_budget_exceeded(row.held, budget));
+        }
+        if let Some(inserted_id) = row.inserted_id {
+            return Ok(DatabaseEnqueueResult::Inserted(inserted_id));
+        }
+        if let (Some(existing_id), Some(existing_name)) = (row.existing_id, row.existing_name) {
+            return Ok(DatabaseEnqueueResult::Deduplicated {
+                id: existing_id,
+                name: existing_name,
+                retentions: JobRetentions {
+                    result: JobRetention::from_result_ttl_ms(row.existing_result_ttl_ms),
+                    failed: JobRetention::from_result_ttl_ms(row.existing_failed_ttl_ms),
+                },
+            });
+        }
+        Err(Error::DedupeRace(format!(
+            "dedupe key {dedupe_key:?} was taken by a writer that did not take the \
+             enqueue lock, and released again before it could be reported; retry the \
+             enqueue"
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_enqueue_keyless<'e>(
+        &self,
+        job: &JobRequest,
+        delay: Option<Duration>,
+        awaited: bool,
+        id: Option<Uuid>,
+        notify: bool,
+        lock_timeout_ms: Option<i32>,
+        executor: impl sqlx::PgExecutor<'e>,
+    ) -> Result<DatabaseEnqueueResult, Error> {
+        let inserted = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT pgqueue.enqueue_keyless($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+                                            $13, $14, $15, $16, $17, $18)",
+        )
+        .bind(&self.name)
+        .bind(id)
+        .bind(&job.name)
+        .bind(&job.payload)
+        .bind(job.config.priority)
+        .bind(job.config.max_attempts as i32)
+        .bind(job.config.timeout.map(duration_to_ms))
+        .bind(duration_to_ms(job.config.retry_delay))
+        .bind(sqlx::types::Json(job.config.backoff))
+        .bind(job.config.retention.as_result_ttl_ms())
+        .bind(job.config.failed_retention.as_result_ttl_ms())
+        .bind(job.scheduled_at.map(|timestamp| timestamp.to_sqlx()))
+        .bind(delay.map(duration_to_ms))
+        .bind(&job.meta)
+        .bind(awaited)
+        .bind(notify)
+        .bind(&self.notify_channel)
+        .bind(lock_timeout_ms)
+        .fetch_one(executor)
+        .await?;
+        inserted.map(DatabaseEnqueueResult::Inserted).ok_or_else(keyless_insert_skipped)
     }
 
     pub(crate) async fn enqueue_raw_delayed_in_result(
@@ -2680,58 +2792,32 @@ impl Database {
         awaited: bool,
     ) -> Result<DatabaseEnqueueResult, Error> {
         validate_enqueue(&job, delay)?;
-        self.enqueue_validated_in(transaction, &job, delay, awaited).await
+        self.enqueue_validated_in_with_id(transaction, &job, delay, awaited, None).await
     }
 
     /// [`Database::enqueue_raw_delayed_in_result`] for a request the caller has
     /// already validated.
-    async fn enqueue_validated_in(
+    async fn enqueue_validated_in_with_id(
         &self,
         transaction: &mut sqlx::PgTransaction<'_>,
         job: &JobRequest,
         delay: Option<Duration>,
         awaited: bool,
+        id: Option<Uuid>,
     ) -> Result<DatabaseEnqueueResult, Error> {
         if let Some(dedupe_key) = job.dedupe_key.as_deref() {
-            self.take_dedupe_locks(transaction, &[dedupe_key]).await?;
-
-            // The advisory transaction lock serializes enqueue decisions. A
-            // plain read deliberately avoids pinning the existing row against
-            // worker finalization for the caller transaction's lifetime.
-            if let Some(row) = self.live_dedupe_holder(dedupe_key, transaction).await? {
-                return Ok(deduplicated(row));
+            let mut wakeup = self.authorize_wakeup(is_due_now(job, delay));
+            let result = self
+                .call_enqueue_keyed(job, dedupe_key, delay, awaited, id, wakeup.notify, None, &mut **transaction)
+                .await?;
+            if matches!(result, DatabaseEnqueueResult::Inserted(_)) {
+                wakeup.commit();
             }
+            return Ok(result);
         }
 
-        let id = self.insert_job(job, delay, awaited, &mut **transaction).await?;
-        match (id, job.dedupe_key.as_deref()) {
-            (Some(id), _) => Ok(DatabaseEnqueueResult::Inserted(id)),
-            // The insert's only conflict target is the partial dedupe-key index,
-            // and the guarded read above found no such row — but they are two
-            // statements, and the advisory lock they run under binds only
-            // writers that take it. Anything writing `pgqueue.jobs` directly
-            // (application SQL, a backfill, an ops script) can commit a
-            // conflicting row in between and leave `DO NOTHING` nothing to
-            // return. That is an ordinary dedupe collision as far as the caller
-            // is concerned, so re-read the holder and report it as one, exactly
-            // as `schedule_cron` does.
-            (None, Some(dedupe_key)) => {
-                match self.live_dedupe_holder(dedupe_key, transaction).await? {
-                    Some(row) => Ok(deduplicated(row)),
-                    // The row that blocked the insert left the live statuses
-                    // again before it could be named. Nothing here can name a
-                    // job to deduplicate against, so the caller retries —
-                    // which is why this is `DedupeRace`, not `Config`: the
-                    // request itself is valid.
-                    None => Err(Error::DedupeRace(format!(
-                        "dedupe key {dedupe_key:?} was taken by a writer that did not take the \
-                         enqueue lock, and released again before it could be reported; retry the \
-                         enqueue"
-                    ))),
-                }
-            }
-            (None, None) => Err(keyless_insert_skipped()),
-        }
+        let inserted = self.insert_job(job, delay, awaited, id, &mut **transaction).await?;
+        inserted.map(DatabaseEnqueueResult::Inserted).ok_or_else(keyless_insert_skipped)
     }
 
     /// [`Database::enqueue_raw_delayed_result`] for a batch, in one statement.
@@ -2790,35 +2876,13 @@ impl Database {
         self.enqueue_batch_validated_in(transaction, batch).await
     }
 
-    /// Takes the dedupe locks of `keys` for `transaction`, which holds them until it ends, unless they would carry it
-    /// past its budget of them; refused, it takes none and the transaction is untouched. See
-    /// [`TAKE_DEDUPE_LOCKS_SQL`].
-    async fn take_dedupe_locks(&self, transaction: &mut sqlx::PgTransaction<'_>, keys: &[&str]) -> Result<(), Error> {
-        let budget = self.dedupe_lock_budget();
-        let (held, admitted, _locked) = sqlx::query_as::<_, (i64, bool, i64)>(TAKE_DEDUPE_LOCKS_SQL)
-            .bind(self.dedupe_enqueue_lock_key)
-            .bind(&self.name)
-            .bind(keys)
-            .bind(budget)
-            .fetch_one(&mut **transaction)
-            .await?;
-        if admitted {
-            return Ok(());
-        }
-        Err(Error::Config(format!(
-            "publishing these dedupe keys would leave this transaction holding {held} dedupe-key locks, past its \
-             budget of {budget}: PostgreSQL keeps each one in its server-wide lock table until the transaction ends. \
-             Commit keyed publishes in chunks, or raise max_locks_per_transaction"
-        )))
-    }
-
     /// The batch insert under its dedupe locks. Every distinct key is locked
-    /// first, and the live holders are read under those locks: a job whose
-    /// key is held — by a live row, or by an earlier job of this batch — is
-    /// reported as deduplicated against that holder and left out of the
-    /// insert. A holder of a different job name refuses the whole batch before
-    /// anything is written, where the single enqueue could only refuse it
-    /// after the fact.
+    /// first, and the live holders are read under those locks in one statement
+    /// (`pgqueue.lock_and_read_dedupe_holders`): a job whose key is held — by a
+    /// live row, or by an earlier job of this batch — is reported as
+    /// deduplicated against that holder and left out of the insert. A holder of
+    /// a different job name refuses the whole batch before anything is written,
+    /// where the single enqueue could only refuse it after the fact.
     ///
     /// The locks are the ones a single keyed enqueue takes, so a batch and a
     /// single enqueue of the same key serialize their decisions rather than
@@ -2838,9 +2902,36 @@ impl Database {
         // of this batch to claim it.
         let mut holders: HashMap<String, BatchKeyHolder> = HashMap::new();
         if !keys.is_empty() {
-            self.take_dedupe_locks(transaction, &keys).await?;
-            for keyed in self.live_dedupe_holders(&keys, transaction).await? {
-                holders.insert(keyed.dedupe_key, BatchKeyHolder::from(keyed.holder));
+            let budget = self.dedupe_lock_budget();
+            let rows = sqlx::query_as::<_, LockedDedupeHolderRow>(
+                "SELECT held, admitted, dedupe_key, id, name, result_ttl_ms, failed_ttl_ms \
+                 FROM pgqueue.lock_and_read_dedupe_holders($1, $2, $3, $4)",
+            )
+            .bind(self.dedupe_enqueue_lock_key)
+            .bind(&self.name)
+            .bind(&keys)
+            .bind(budget)
+            .fetch_all(&mut **transaction)
+            .await?;
+            if let Some(first) = rows.first()
+                && !first.admitted
+            {
+                return Err(dedupe_lock_budget_exceeded(first.held, budget));
+            }
+            for row in rows {
+                if let (Some(dedupe_key), Some(id), Some(name)) = (row.dedupe_key, row.id, row.name) {
+                    holders.insert(
+                        dedupe_key,
+                        BatchKeyHolder {
+                            id,
+                            name,
+                            retentions: JobRetentions {
+                                result: JobRetention::from_result_ttl_ms(row.result_ttl_ms),
+                                failed: JobRetention::from_result_ttl_ms(row.failed_ttl_ms),
+                            },
+                        },
+                    );
+                }
             }
         }
 
@@ -2972,27 +3063,6 @@ impl Database {
         .bind(&self.name)
         .bind(dedupe_key)
         .fetch_optional(executor)
-        .await?)
-    }
-
-    /// [`Database::live_dedupe_holder`] for every key of a batch in one read.
-    /// The same live-status set, for the reason that method's row type gives.
-    async fn live_dedupe_holders(
-        &self,
-        dedupe_keys: &[&str],
-        executor: &mut PgConnection,
-    ) -> Result<Vec<DatabaseKeyedDedupeHolder>, Error> {
-        Ok(sqlx::query_as::<_, DatabaseKeyedDedupeHolder>(
-            r#"
-            SELECT dedupe_key, id, name, result_ttl_ms, failed_ttl_ms, scheduled_at, kind
-            FROM pgqueue.jobs
-            WHERE queue = $1 AND dedupe_key = ANY($2)
-              AND status IN ('queued', 'running', 'aborting')
-            "#,
-        )
-        .bind(&self.name)
-        .bind(dedupe_keys)
-        .fetch_all(executor)
         .await?)
     }
 
@@ -3383,7 +3453,6 @@ impl Database {
                 DatabaseCronScheduleResult::SkippedHeld { occurrence, existing: holder }
             } else {
                 let job = entry.job_for(occurrence);
-                let backoff = serde_json::to_value(job.config.backoff)?;
                 let inserted = sqlx::query_scalar::<_, Uuid>(
                     r#"
                     WITH inserted AS (
@@ -3411,7 +3480,7 @@ impl Database {
                 .bind(job.config.max_attempts as i32)
                 .bind(job.config.timeout.map(duration_to_ms))
                 .bind(duration_to_ms(job.config.retry_delay))
-                .bind(&backoff)
+                .bind(sqlx::types::Json(job.config.backoff))
                 .bind(job.config.retention.as_result_ttl_ms())
                 .bind(occurrence.to_sqlx())
                 .bind(&job.meta)
@@ -3568,19 +3637,19 @@ impl Database {
         job: &JobRequest,
         delay: Option<Duration>,
         awaited: bool,
+        id: Option<Uuid>,
         executor: impl sqlx::PgExecutor<'e>,
     ) -> Result<Option<Uuid>, Error> {
-        let backoff = serde_json::to_value(job.config.backoff)?;
-        let notify = self.authorize_wakeup(is_due_now(job, delay));
+        let mut wakeup = self.authorize_wakeup(is_due_now(job, delay));
         let row = sqlx::query_scalar::<_, Uuid>(
             r#"
             WITH inserted AS (
                 INSERT INTO pgqueue.jobs (
-                    queue, name, payload, dedupe_key, priority, max_attempts,
+                    id, queue, name, payload, dedupe_key, priority, max_attempts,
                     timeout_ms, retry_delay_ms, backoff, result_ttl_ms, failed_ttl_ms,
                     scheduled_at, enqueued_at, meta, kind, cron_expr, awaited
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $15,
+                VALUES (COALESCE($18, uuidv7()), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $15,
                         COALESCE(
                             $11,
                             statement_timestamp() + ($13::bigint * interval '1 millisecond'),
@@ -3605,7 +3674,7 @@ impl Database {
         .bind(job.config.max_attempts as i32)
         .bind(job.config.timeout.map(duration_to_ms))
         .bind(duration_to_ms(job.config.retry_delay))
-        .bind(&backoff)
+        .bind(sqlx::types::Json(job.config.backoff))
         .bind(job.config.retention.as_result_ttl_ms())
         .bind(job.scheduled_at.map(|timestamp| timestamp.to_sqlx()))
         .bind(&job.meta)
@@ -3613,9 +3682,13 @@ impl Database {
         .bind(&self.notify_channel)
         .bind(job.config.failed_retention.as_result_ttl_ms())
         .bind(awaited)
-        .bind(notify)
+        .bind(wakeup.notify)
+        .bind(id)
         .fetch_optional(executor)
         .await?;
+        if row.is_some() {
+            wakeup.commit();
+        }
         Ok(row)
     }
 
@@ -3638,15 +3711,47 @@ impl Database {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let mut backoffs = Vec::with_capacity(rows.len());
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut names = Vec::with_capacity(rows.len());
         let mut payloads = Vec::with_capacity(rows.len());
-        let mut metas = Vec::with_capacity(rows.len());
-        for (_, job, _) in rows {
-            backoffs.push(serde_json::to_value(job.config.backoff)?);
-            payloads.push(serde_json::to_string(&job.payload)?);
-            metas.push(serde_json::to_string(&job.meta)?);
+        let mut dedupe_keys = Vec::with_capacity(rows.len());
+        let mut priorities = Vec::with_capacity(rows.len());
+        let mut max_attempts = Vec::with_capacity(rows.len());
+        let mut timeouts = Vec::with_capacity(rows.len());
+        let mut retry_delays = Vec::with_capacity(rows.len());
+        let mut backoffs = Vec::with_capacity(rows.len());
+        let mut result_ttls = Vec::with_capacity(rows.len());
+        let mut failed_ttls = Vec::with_capacity(rows.len());
+        let mut scheduled_ats = Vec::with_capacity(rows.len());
+        let mut delays = Vec::with_capacity(rows.len());
+        let mut metas: Vec<Cow<'static, str>> = Vec::with_capacity(rows.len());
+        for (id, job, delay) in rows {
+            ids.push(*id);
+            names.push(job.name.as_str());
+            payloads.push(match &job.payload {
+                Value::Null => Cow::Borrowed("null"),
+                Value::Object(map) if map.is_empty() => Cow::Borrowed("{}"),
+                payload => Cow::Owned(serde_json::to_string(payload)?),
+            });
+            dedupe_keys.push(job.dedupe_key.as_deref());
+            priorities.push(job.config.priority);
+            max_attempts.push(job.config.max_attempts as i32);
+            timeouts.push(job.config.timeout.map(duration_to_ms));
+            retry_delays.push(duration_to_ms(job.config.retry_delay));
+            backoffs.push(sqlx::types::Json(job.config.backoff));
+            result_ttls.push(job.config.retention.as_result_ttl_ms());
+            failed_ttls.push(job.config.failed_retention.as_result_ttl_ms());
+            scheduled_ats.push(job.scheduled_at.map(|at| at.to_sqlx()));
+            delays.push(delay.map(duration_to_ms));
+            metas.push(match &job.meta {
+                Value::Object(map) if map.is_empty() => Cow::Borrowed("{}"),
+                Value::Null => Cow::Borrowed("null"),
+                meta => Cow::Owned(serde_json::to_string(meta)?),
+            });
         }
-        let notify = self.authorize_wakeup(rows.iter().any(|(_, job, delay)| is_due_now(job, *delay)));
+        let payload_refs = payloads.iter().map(Cow::as_ref).collect::<Vec<_>>();
+        let meta_refs = metas.iter().map(Cow::as_ref).collect::<Vec<_>>();
+        let mut wakeup = self.authorize_wakeup(rows.iter().any(|(_, job, delay)| is_due_now(job, *delay)));
         let inserted = sqlx::query_scalar::<_, Uuid>(
             r#"
             WITH input AS (
@@ -3688,23 +3793,26 @@ impl Database {
         )
         .bind(&self.name)
         .bind(&self.notify_channel)
-        .bind(rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, job, _)| job.name.clone()).collect::<Vec<_>>())
-        .bind(payloads)
-        .bind(rows.iter().map(|(_, job, _)| job.dedupe_key.clone()).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, job, _)| job.config.priority).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, job, _)| job.config.max_attempts as i32).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, job, _)| job.config.timeout.map(duration_to_ms)).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, job, _)| duration_to_ms(job.config.retry_delay)).collect::<Vec<_>>())
-        .bind(backoffs)
-        .bind(rows.iter().map(|(_, job, _)| job.config.retention.as_result_ttl_ms()).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, job, _)| job.config.failed_retention.as_result_ttl_ms()).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, job, _)| job.scheduled_at.map(|at| at.to_sqlx())).collect::<Vec<_>>())
-        .bind(rows.iter().map(|(_, _, delay)| delay.map(duration_to_ms)).collect::<Vec<_>>())
-        .bind(metas)
-        .bind(notify)
+        .bind(&ids)
+        .bind(&names)
+        .bind(&payload_refs)
+        .bind(&dedupe_keys)
+        .bind(&priorities)
+        .bind(&max_attempts)
+        .bind(&timeouts)
+        .bind(&retry_delays)
+        .bind(&backoffs)
+        .bind(&result_ttls)
+        .bind(&failed_ttls)
+        .bind(&scheduled_ats)
+        .bind(&delays)
+        .bind(&meta_refs)
+        .bind(wakeup.notify)
         .fetch_all(executor)
         .await?;
+        if !inserted.is_empty() {
+            wakeup.commit();
+        }
         Ok(inserted)
     }
 }
@@ -3937,10 +4045,11 @@ macro_rules! oldest_ready_at_sql {
                         FROM pgqueue.jobs j
                         WHERE j.queue = $1 AND j.status = 'queued' AND j.scheduled_at <= now()
                           AND (j.scheduled_at, j.id) > (walk.scheduled_at, walk.id)
+                          AND j.scheduled_at < walk.ready_at
                         ORDER BY j.scheduled_at, j.id
                         LIMIT 1
                     ) n
-                    WHERE n.scheduled_at < walk.ready_at
+                    WHERE walk.ready_at > walk.scheduled_at
                 )
                 SELECT min(ready_at) FROM walk
             )"#
@@ -4335,10 +4444,13 @@ impl Database {
             .bind(SWEPT)
             .bind(swept_marker());
         let rows = self.worker_query(async move |conn| query.fetch_all(conn).await).await?;
-        let present = rows.into_iter().map(|row| (row.id, row)).collect::<std::collections::HashMap<_, _>>();
+        if rows.is_empty() {
+            return Ok(DatabaseAbortPoll { aborting: Vec::new(), missing: claims.to_vec(), superseded: Vec::new() });
+        }
         let mut aborting = Vec::new();
         let mut missing = Vec::new();
         let mut superseded = Vec::new();
+        let present = rows.into_iter().map(|row| (row.id, row)).collect::<std::collections::HashMap<_, _>>();
         for claim in claims {
             match present.get(&claim.id) {
                 None => missing.push(*claim),
@@ -4370,11 +4482,6 @@ impl Database {
             sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT now()").fetch_one(connection.connection()).await?;
         connection.disarm();
         Ok(now.to_jiff())
-    }
-
-    async fn notify(&self, tx: &mut sqlx::PgTransaction<'_>, channel: &str, payload: &str) -> Result<(), Error> {
-        sqlx::query("SELECT pg_notify($1, $2)").bind(channel).bind(payload).execute(&mut **tx).await?;
-        Ok(())
     }
 }
 
@@ -4430,6 +4537,32 @@ impl Database {
         for_waiter: bool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<DatabaseJobOutcome>, Error> {
+        // A fixed-slice refusal is a failed poll. Let wait_inner apply its usual backoff.
+        let deadline = waiter_lock_deadline(deadline);
+        if deadline.is_none() {
+            let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+            let outcome = sqlx::query_as::<_, DatabaseJobOutcome>(
+                "SELECT status, attempts, awaited, result, error FROM pgqueue.job_outcome($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(&self.name)
+            .bind(for_waiter)
+            .bind(WAITER_LOCK_TIMEOUT.as_millis() as i32)
+            .fetch_optional(connection.connection())
+            .await;
+            return match outcome {
+                Ok(outcome) => {
+                    connection.disarm();
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    if matches!(&error, sqlx::Error::Database(_)) {
+                        connection.disarm();
+                    }
+                    Err(error.into())
+                }
+            };
+        }
         let query = sqlx::query_as::<_, DatabaseJobOutcome>(
             r#"
             SELECT status, attempts, awaited,
@@ -4441,8 +4574,6 @@ impl Database {
         .bind(id)
         .bind(&self.name)
         .bind(for_waiter);
-        // A fixed-slice refusal is a failed poll. Let wait_inner apply its usual backoff.
-        let deadline = waiter_lock_deadline(deadline);
         self.query_with_deadline(deadline, async move |conn| query.fetch_optional(conn).await).await
     }
 
@@ -4482,14 +4613,13 @@ impl Database {
         // other writer of the column answers `Error::Config`.
         validate_finalization(None, Some(reason))?;
         let reason = truncate_stored_error(reason);
-        let payload = format!(r#"{{"id":"{id}","status":"aborted"}}"#);
         let abort = sqlx::query_as::<_, AbortResult>(
             r#"
             WITH candidate AS (
                 SELECT id FROM pgqueue.jobs
                 WHERE id = $1 AND queue = $3
                   AND (status IN ('queued', 'running')
-                       OR (status = 'aborting' AND error = $6 AND result = $7))
+                       OR (status = 'aborting' AND error = $5 AND result = $6))
                 FOR UPDATE
             ), updated AS (
                 UPDATE pgqueue.jobs j
@@ -4511,10 +4641,11 @@ impl Database {
                         THEN clock_timestamp() + (failed_ttl_ms * interval '1 millisecond') ELSE expires_at END
                 FROM candidate c
                 WHERE j.id = c.id
-                RETURNING status, awaited
+                RETURNING j.id, status, awaited
             )
             SELECT status,
-                   (CASE WHEN status = 'aborted' AND awaited THEN pg_notify($4, $5) END) IS NULL
+                   (CASE WHEN status = 'aborted' AND awaited
+                         THEN pg_notify($4, '{"id":"' || id || '","status":"aborted"}') END) IS NULL
                        AS notify_skipped
             FROM updated
             "#,
@@ -4523,7 +4654,6 @@ impl Database {
         .bind(reason.as_ref())
         .bind(&self.name)
         .bind(&self.done_channel)
-        .bind(payload)
         .bind(SWEPT)
         .bind(swept_marker());
         let row = match deadline {
@@ -4618,29 +4748,33 @@ impl Database {
             ), wall_clock AS MATERIALIZED (
                 SELECT clock_timestamp() AS current
                 FROM source LEFT JOIN locked ON true
+            ), inserted AS (
+                INSERT INTO pgqueue.jobs (
+                    queue, name, payload, dedupe_key, priority, attempts, refunds,
+                    max_attempts, timeout_ms, retry_delay_ms, backoff,
+                    result_ttl_ms, failed_ttl_ms, scheduled_at, enqueued_at, meta, error, kind, cron_expr
+                )
+                -- The refunds come along with the counter they discount, so the
+                -- fresh occurrence's backoff and `JobContext::attempt` continue
+                -- from the attempts the source actually spent.
+                SELECT queue, name, payload, dedupe_key, priority, attempts, refunds,
+                       attempts + 1, timeout_ms, retry_delay_ms, backoff,
+                       result_ttl_ms, failed_ttl_ms, wall_clock.current, wall_clock.current, meta, $2, kind,
+                       cron_expr
+                FROM source JOIN wall_clock ON true
+                ON CONFLICT (queue, dedupe_key) WHERE dedupe_key IS NOT NULL
+                    AND status IN ('queued', 'running', 'aborting') DO NOTHING
+                RETURNING id
             )
-            INSERT INTO pgqueue.jobs (
-                queue, name, payload, dedupe_key, priority, attempts, refunds,
-                max_attempts, timeout_ms, retry_delay_ms, backoff,
-                result_ttl_ms, failed_ttl_ms, scheduled_at, enqueued_at, meta, error, kind, cron_expr
-            )
-            -- The refunds come along with the counter they discount, so the
-            -- fresh occurrence's backoff and `JobContext::attempt` continue
-            -- from the attempts the source actually spent.
-            SELECT queue, name, payload, dedupe_key, priority, attempts, refunds,
-                   attempts + 1, timeout_ms, retry_delay_ms, backoff,
-                   result_ttl_ms, failed_ttl_ms, wall_clock.current, wall_clock.current, meta, $2, kind,
-                   cron_expr
-            FROM source JOIN wall_clock ON true
-            ON CONFLICT (queue, dedupe_key) WHERE dedupe_key IS NOT NULL
-                AND status IN ('queued', 'running', 'aborting') DO NOTHING
-            RETURNING id
+            SELECT id, pg_notify($5, 'enqueue') IS NULL AS notified
+            FROM inserted
             "#,
         )
         .bind(id)
         .bind(reason.as_ref())
         .bind(&self.name)
         .bind(self.dedupe_enqueue_lock_key)
+        .bind(&self.notify_channel)
         .fetch_optional(&mut *tx)
         .await;
         let new_id = match new_id {
@@ -4653,7 +4787,6 @@ impl Database {
             }
         };
         if new_id.is_some() {
-            self.notify(tx.as_transaction_mut(), &self.notify_channel, "enqueue").await?;
             tx.commit().await?;
             self.counters.record_retry();
         } else {
@@ -4669,7 +4802,7 @@ impl Database {
     /// sweeper would treat the claim as abandoned and hand the job to someone
     /// else while it is still running.
     pub(crate) async fn dequeue_consumer(&self, limit: i64, worker_id: Uuid) -> Result<Vec<JobRow>, Error> {
-        Ok(self.dequeue_inner(limit, worker_id, true, false).await?.jobs)
+        Ok(self.dequeue_inner(limit, worker_id, true, false, None::<fn(Vec<JobRow>, usize)>).await?.jobs)
     }
 
     /// Claims jobs without requiring a lease. Only [`crate::__test_support`]
@@ -4677,11 +4810,23 @@ impl Database {
     /// path.
     #[cfg(feature = "_test")]
     pub(crate) async fn dequeue_unleased(&self, limit: i64, worker_id: Uuid) -> Result<Vec<JobRow>, Error> {
-        Ok(self.dequeue_inner(limit, worker_id, false, false).await?.jobs)
+        Ok(self.dequeue_inner(limit, worker_id, false, false, None::<fn(Vec<JobRow>, usize)>).await?.jobs)
     }
 
+    #[cfg(feature = "_test")]
     pub(crate) async fn dequeue_worker(&self, limit: i64, worker_id: Uuid) -> Result<DatabaseDequeueBatch, Error> {
-        self.dequeue_inner(limit, worker_id, true, true).await
+        self.dequeue_inner(limit, worker_id, true, true, None::<fn(Vec<JobRow>, usize)>).await
+    }
+
+    /// Claims jobs for a worker and hands committed rows to `handoff` before running any post-commit availability
+    /// probe, so processors start executing immediately without waiting for the probe round trip.
+    pub(crate) async fn dequeue_worker_with_handoff(
+        &self,
+        limit: i64,
+        worker_id: Uuid,
+        handoff: impl FnOnce(Vec<JobRow>, usize),
+    ) -> Result<DatabaseDequeueBatch, Error> {
+        self.dequeue_inner(limit, worker_id, true, true, Some(handoff)).await
     }
 
     /// Fails the claimed rows [`decode_claimed_rows`] set aside, in the claim's transaction, so they leave the queue
@@ -4707,7 +4852,7 @@ impl Database {
             .bind(unreadable.iter().map(|claim| claim.reason.as_str()).collect::<Vec<_>>())
             .bind(worker_id)
             .bind(&self.name)
-            .bind(done_channel(&self.name))
+            .bind(&self.done_channel)
             .execute(&mut **transaction)
             .await?;
         Ok(())
@@ -4719,6 +4864,7 @@ impl Database {
         worker_id: Uuid,
         require_open_intake: bool,
         probe_on_underfill: bool,
+        handoff: Option<impl FnOnce(Vec<JobRow>, usize)>,
     ) -> Result<DatabaseDequeueBatch, Error> {
         if limit <= 0 {
             return Err(Error::Config("dequeue limit must be greater than zero".into()));
@@ -4763,6 +4909,35 @@ impl Database {
                 return Err(error.into());
             }
         };
+        // When nothing was claimed, no row locks are held, so the availability probe can run in the same transaction
+        // before commit and save two round trips on every empty poll.
+        if probe_on_underfill && jobs.is_empty() && unreadable.is_empty() {
+            let probe = sqlx::query_as::<_, DatabaseDequeueProbe>(DEQUEUE_PROBE_SQL)
+                .bind(&self.name)
+                .bind(worker_id)
+                .bind(self.priorities.0)
+                .bind(self.priorities.1)
+                .fetch_one(&mut *transaction)
+                .await;
+            let probe = match probe {
+                Ok(probe) => probe,
+                Err(error) => {
+                    if let Err(rollback) = transaction.rollback().await {
+                        tracing::debug!(queue = %self.name, error = %rollback, "dequeue rollback failed");
+                    }
+                    return Err(error.into());
+                }
+            };
+            transaction.commit().await?;
+            drop(connection);
+            return Ok(DatabaseDequeueBatch {
+                jobs,
+                intake_open: probe.intake_open,
+                work_available: probe.work_available,
+                quarantined: 0,
+            });
+        }
+
         // From the moment the COMMIT is sent until these rows are returned, the
         // claim can be *ours without us knowing it*: the server may commit
         // before its acknowledgement is lost, and the decoded rows here are the
@@ -4774,10 +4949,11 @@ impl Database {
         // happens: a commit that *returns* an error, and equally a future
         // dropped mid-commit or mid-probe — the worker's own operation deadline
         // cancels a wedged dequeue exactly there, and a custom consumer may
-        // drop its dequeue future at any await. Only the return of the batch,
-        // after which no await remains, disarms it.
-        let guard = UnacknowledgedClaimGuard {
-            context: self.recovery_context(),
+        // drop its dequeue future at any await. Only the return or handoff of
+        // the batch, after which no await remains before callers own the jobs,
+        // disarms it.
+        let mut guard = UnacknowledgedClaimGuard {
+            database: self,
             worker_id,
             claims: jobs
                 .iter()
@@ -4792,6 +4968,13 @@ impl Database {
         for _ in &unreadable {
             self.counters.record_failed();
         }
+        let claimed_jobs = jobs.len();
+        let quarantined = unreadable.len();
+        jobs.sort_by_key(|job| (job.priority, job.scheduled_at, job.id));
+        if let Some(handoff) = handoff {
+            handoff(std::mem::take(&mut jobs), quarantined);
+            guard.disarm();
+        }
 
         // The underfilled-batch probe is its own statement, run after the
         // decoded claim commits. It needs no consistency with the batch, and
@@ -4804,28 +4987,13 @@ impl Database {
         // pay a second round trip per dequeue for values it never reads — and,
         // on an empty batch, turn a failure of this purely diagnostic query
         // into a hard error.
-        let batch_underfilled = i64::try_from(jobs.len()).is_ok_and(|fetched| fetched < limit);
+        let batch_underfilled = i64::try_from(claimed_jobs).is_ok_and(|fetched| fetched < limit);
         let probe = if probe_on_underfill && batch_underfilled {
-            let probe = sqlx::query_as::<_, DatabaseDequeueProbe>(
-                r#"
-                SELECT
-                    EXISTS (
-                        SELECT 1 FROM pgqueue.workers
-                        WHERE id = $2 AND queue = $1
-                          AND accepting AND expires_at > now()
-                    ) AS intake_open,
-                    EXISTS (
-                        SELECT 1 FROM pgqueue.jobs job
-                        WHERE job.queue = $1 AND job.status = 'queued'
-                          AND job.scheduled_at <= now()
-                          AND job.priority BETWEEN $3 AND $4
-                    ) AS work_available
-                "#,
-            )
-            .bind(&self.name)
-            .bind(worker_id)
-            .bind(self.priorities.0)
-            .bind(self.priorities.1);
+            let probe = sqlx::query_as::<_, DatabaseDequeueProbe>(DEQUEUE_PROBE_SQL)
+                .bind(&self.name)
+                .bind(worker_id)
+                .bind(self.priorities.0)
+                .bind(self.priorities.1);
             // Keep the same slot through the probe. Returning it between transactions lets
             // a stalled pool release ping block both the probe and recovery of these claims.
             let probe = connection
@@ -4833,13 +5001,12 @@ impl Database {
                 .await;
             // Quarantined rows count as claimed: their failure committed with the claim, so a probe that fails now
             // must not turn that progress into an error, which would also leave them out of the worker's stats.
-            resolve_post_commit_probe(&self.name, worker_id, jobs.len() + unreadable.len(), probe)?
+            resolve_post_commit_probe(&self.name, worker_id, claimed_jobs + quarantined, probe)?
         } else {
             DatabaseDequeueProbe { intake_open: true, work_available: false }
         };
 
         drop(connection);
-        jobs.sort_by_key(|job| (job.priority, job.scheduled_at, job.id));
         // No await remains between here and the caller receiving the batch, so
         // the committed claim can no longer be lost to a dropped future.
         guard.disarm();
@@ -4847,7 +5014,7 @@ impl Database {
             jobs,
             intake_open: probe.intake_open,
             work_available: probe.work_available,
-            quarantined: unreadable.len(),
+            quarantined,
         })
     }
 
@@ -4859,14 +5026,100 @@ impl Database {
         &self,
         job: &JobRow,
         status: JobStatus,
-        result: Option<Value>,
+        result: Option<&Value>,
         error: Option<&str>,
         deadline: FinalizeMode,
     ) -> Result<bool, Error> {
         self.ensure_owns(job)?;
-        validate_finalization(result.as_ref(), error)?;
+        validate_finalization(result, error)?;
         let error = error.map(truncate_stored_error);
-        self.finish_with_guards(AttemptGuard::from(job), status, &result, error.as_deref(), deadline).await
+        self.finish_with_guards(AttemptGuard::from(job), status, result, error.as_deref(), deadline).await
+    }
+
+    /// [`Database::finish`] for a worker result that was already validated by `validate_json_document`.
+    pub(crate) async fn finish_validated(
+        &self,
+        job: &JobRow,
+        status: JobStatus,
+        result: Option<&Value>,
+        error: Option<&str>,
+        deadline: FinalizeMode,
+    ) -> Result<bool, Error> {
+        self.ensure_owns(job)?;
+        validate_finalization(None, error)?;
+        let error = error.map(truncate_stored_error);
+        self.finish_with_guards(AttemptGuard::from(job), status, result, error.as_deref(), deadline).await
+    }
+
+    /// Finishes a batch of validated worker attempts in one statement under `SKIP LOCKED`, returning the
+    /// `(id, attempts)` pairs that transitioned. Any locked or superseded row is omitted so its caller can fall back
+    /// to single-row guarded finalization.
+    pub(crate) async fn finish_batch(
+        &self,
+        worker_id: Uuid,
+        items: &[DatabaseFinishBatchItem<'_>],
+    ) -> Result<Vec<(Uuid, i32)>, Error> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(items.len());
+        let mut statuses = Vec::with_capacity(items.len());
+        let mut results = Vec::with_capacity(items.len());
+        let mut errors: Vec<Option<Cow<'_, str>>> = Vec::with_capacity(items.len());
+        let mut attempts = Vec::with_capacity(items.len());
+        for item in items {
+            if !item.status.is_terminal() {
+                return Err(Error::Config("finish requires a terminal job status".into()));
+            }
+            validate_finalization(None, item.error)?;
+            ids.push(item.id);
+            statuses.push(item.status.as_str());
+            results.push(item.result_json);
+            errors.push(item.error.map(truncate_stored_error));
+            attempts.push(item.attempts);
+        }
+        let error_refs = errors.iter().map(|error| error.as_deref()).collect::<Vec<_>>();
+        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let rows = sqlx::query_as::<_, (Uuid, i32, String)>(
+            "SELECT id, attempts, status \
+             FROM pgqueue.finish_batch($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&ids)
+        .bind(&statuses)
+        .bind(&results)
+        .bind(&error_refs)
+        .bind(&attempts)
+        .bind(worker_id)
+        .bind(&self.name)
+        .bind(SWEPT)
+        .bind(swept_marker())
+        .bind(&self.done_channel)
+        .bind(WORKER_LOCK_TIMEOUT.as_millis() as i32)
+        .fetch_all(connection.connection())
+        .await;
+        let rows = match rows {
+            Ok(rows) => {
+                connection.disarm();
+                rows
+            }
+            Err(error) => {
+                if matches!(&error, sqlx::Error::Database(_)) {
+                    connection.disarm();
+                }
+                return Err(error.into());
+            }
+        };
+        let mut finished = Vec::with_capacity(rows.len());
+        for (id, attempt, status) in rows {
+            match status.as_str() {
+                "complete" => self.counters.record_complete(),
+                "failed" => self.counters.record_failed(),
+                _ => self.counters.record_abort(),
+            }
+            tracing::debug!(job.id = %id, status = %status, queue = %self.name, "finished");
+            finished.push((id, attempt));
+        }
+        Ok(finished)
     }
 
     /// Requeues a batch of abandoned, sweeper-marked attempts in one statement.
@@ -5003,7 +5256,7 @@ impl Database {
                 FROM pgqueue.jobs j
                 JOIN requested r ON r.id = j.id
                 WHERE j.queue = $4
-                  AND j.status IN ('running', 'aborting')
+                  AND j.status = 'aborting'
                   AND j.attempts = r.attempts
                   AND j.worker_id IS NOT DISTINCT FROM r.worker_id
                   -- A subquery rather than a join, like the sibling batch
@@ -5063,7 +5316,7 @@ impl Database {
         &self,
         attempt: AttemptGuard,
         status: JobStatus,
-        result: &Option<Value>,
+        result: Option<&Value>,
         error: Option<&str>,
         deadline: FinalizeMode,
     ) -> Result<bool, Error> {
@@ -5077,7 +5330,6 @@ impl Database {
         // predicate lets the worker finish a swept attempt with one update.
         let owner_reports_abort = status == JobStatus::Aborted;
         let status = status.as_str();
-        let payload = format!(r#"{{"id":"{}","status":"{status}"}}"#, attempt.id);
 
         let query = sqlx::query_as::<_, FinishResult>(FINISH_GUARDED_SQL)
             .bind(attempt.id)
@@ -5091,7 +5343,6 @@ impl Database {
             .bind(SWEPT)
             .bind(swept_marker())
             .bind(&self.done_channel)
-            .bind(payload)
             .bind(matches!(deadline, FinalizeMode::First));
         let row = self.fetch_one_write(query, deadline).await?;
         if !row.finished {
@@ -5354,7 +5605,17 @@ pub(crate) const DEQUEUE_CLAIM_SQL: &str = r#"
         -- takes nothing and reports an empty batch, which every caller already retries — and a resolver's queued
         -- request refusing the claims that would otherwise keep arriving is what lets it in at all; see
         -- `take_claim_resolution_lock`.
-        SELECT pg_try_advisory_xact_lock_shared($7, hashtext($5::text)) AS locked
+        -- Check the worker's intake lease before taking the advisory lock or locking candidate rows, so a closed or
+        -- expired worker neither contends on the advisory lock nor takes transient `FOR UPDATE` locks that make
+        -- healthy workers' `SKIP LOCKED` scans skip queued jobs.
+        SELECT CASE
+            WHEN NOT $6 OR EXISTS (
+                SELECT 1 FROM pgqueue.workers worker
+                WHERE worker.id = $5 AND worker.queue = $1
+                  AND worker.accepting AND worker.expires_at > clock_timestamp()
+            ) THEN pg_try_advisory_xact_lock_shared($7, hashtext($5::text))
+            ELSE false
+        END AS locked
     ),
     candidates AS (
         SELECT job.id FROM pgqueue.jobs job
@@ -5366,36 +5627,40 @@ pub(crate) const DEQUEUE_CLAIM_SQL: &str = r#"
         ORDER BY job.priority, job.scheduled_at, job.id
         LIMIT $4
         FOR UPDATE OF job SKIP LOCKED
-    ), updated AS (
-        UPDATE pgqueue.jobs job
-        SET status = 'running', attempts = job.attempts + 1,
-            -- A table lock can stall this statement after BEGIN. Start the attempt clock only
-            -- when updating the locked candidates, with one timestamp for the whole claim.
-            (started_at, touched_at) = (SELECT stamp, stamp FROM (SELECT clock_timestamp() AS stamp) AS claimed),
-            worker_id = $5
-        -- By id alone; see the statement's documentation for why nothing else is repeated here.
-        WHERE job.id = ANY (ARRAY(SELECT id FROM candidates))
-          AND (NOT $6 OR EXISTS (
-              SELECT 1 FROM pgqueue.workers worker
-              WHERE worker.id = $5 AND worker.queue = $1
-                AND worker.accepting AND worker.expires_at > clock_timestamp()
-          ))
-        RETURNING job.id, job.dedupe_key, job.queue, job.name,
-                  job.payload, job.status, job.priority,
-                  job.attempts, job.refunds, job.max_attempts, job.timeout_ms,
-                  job.retry_delay_ms, job.backoff,
-                  job.result_ttl_ms, job.failed_ttl_ms, job.scheduled_at, job.enqueued_at,
-                  job.started_at, job.touched_at, job.completed_at,
-                  job.expires_at, job.result, job.error, job.meta,
-                  job.worker_id, job.kind, job.cron_expr, job.retried_at
     )
-    SELECT id, dedupe_key, queue, name, payload,
-           status, priority, attempts, refunds,
-           max_attempts, timeout_ms, retry_delay_ms,
-           backoff, result_ttl_ms, failed_ttl_ms, scheduled_at,
-           enqueued_at, started_at, touched_at, completed_at, expires_at,
-           result, error, meta, worker_id, kind, cron_expr, retried_at
-    FROM updated
+    UPDATE pgqueue.jobs job
+    SET status = 'running', attempts = job.attempts + 1,
+        -- A table lock can stall this statement after BEGIN. Start the attempt clock only
+        -- when updating the locked candidates, with one timestamp for the whole claim.
+        (started_at, touched_at) = (SELECT stamp, stamp FROM (SELECT clock_timestamp() AS stamp) AS claimed),
+        worker_id = $5
+    -- By id alone; see the statement's documentation for why nothing else is repeated here.
+    WHERE job.id = ANY (ARRAY(SELECT id FROM candidates))
+    RETURNING job.id, job.dedupe_key, job.queue, job.name,
+              job.payload, job.status, job.priority,
+              job.attempts, job.refunds, job.max_attempts, job.timeout_ms,
+              job.retry_delay_ms, job.backoff,
+              job.result_ttl_ms, job.failed_ttl_ms, job.scheduled_at, job.enqueued_at,
+              job.started_at, job.touched_at, job.completed_at,
+              job.expires_at, job.result, job.error, job.meta,
+              job.worker_id, job.kind, job.cron_expr, job.retried_at
+"#;
+
+/// Checks whether a worker's intake lease is still open and whether matching queued work remains
+/// ready after an empty or underfilled dequeue.
+const DEQUEUE_PROBE_SQL: &str = r#"
+    SELECT
+        EXISTS (
+            SELECT 1 FROM pgqueue.workers
+            WHERE id = $2 AND queue = $1
+              AND accepting AND expires_at > now()
+        ) AS intake_open,
+        EXISTS (
+            SELECT 1 FROM pgqueue.jobs job
+            WHERE job.queue = $1 AND job.status = 'queued'
+              AND job.scheduled_at <= now()
+              AND job.priority BETWEEN $3 AND $4
+        ) AS work_available
 "#;
 
 // An uncorrelated condition evaluated before the candidate can be locked. Give the first worker write
@@ -5453,17 +5718,17 @@ pub(crate) const FINISH_GUARDED_SQL: &str = finish_rows_sql!(
                             ELSE false END
           AND j.attempts = $5 AND j.worker_id IS NOT DISTINCT FROM $6
         "#,
-        first_write_lock_bound!("$13"),
+        first_write_lock_bound!("$12"),
         "FOR UPDATE)"
     ),
     r#"status = $2, result = $3,
             error = CASE WHEN $2 = 'complete' THEN $4 ELSE COALESCE($4, j.error) END"#,
-    // The one caller that needs a *decision* rather than the ids, and the
-    // one whose payload is bound rather than built per row: the status is
-    // the caller's, not a literal. The notification goes out only for a
-    // row somebody is waiting on.
+    // The notification goes out only for a row somebody is waiting on, with the
+    // JSON payload assembled inside SQL so non-awaited completions skip
+    // formatting it on the client.
     r#"SELECT EXISTS (SELECT 1 FROM finished) AS finished,
-           (SELECT pg_notify($11, $12) FROM finished WHERE finished.awaited) IS NULL
+           (SELECT pg_notify($11, '{"id":"' || finished.id || '","status":"' || $2 || '"}')
+            FROM finished WHERE finished.awaited) IS NULL
                AS notify_skipped"#
 );
 
@@ -5778,7 +6043,10 @@ async fn requeue_unacknowledged_claims(
                      WHERE j.queue = $4 AND j.worker_id = $5 AND j.status IN ('running', 'aborting')
                        AND (c.started_at IS NULL OR j.started_at = c.started_at)
                  ), available AS (
-                     SELECT j.id FROM pgqueue.jobs j JOIN owned USING (id, attempts, started_at)
+                     SELECT j.id FROM pgqueue.jobs j
+                     JOIN owned ON j.id = owned.id
+                       AND j.attempts = owned.attempts
+                       AND j.started_at IS NOT DISTINCT FROM owned.started_at
                      WHERE j.queue = $4 AND j.worker_id = $5 AND j.status IN ('running', 'aborting')
                      FOR UPDATE OF j SKIP LOCKED
                  )
@@ -6052,21 +6320,27 @@ fn spawn_unacknowledged_claim_resolver(
 /// custom consumer — hands the claims to the background resolver. Only
 /// [`UnacknowledgedClaimGuard::disarm`], called when no await remains between
 /// the committed claim and its caller, lets the batch pass without one.
-struct UnacknowledgedClaimGuard {
-    context: RecoveryContext,
+struct UnacknowledgedClaimGuard<'a> {
+    database: &'a Database,
     worker_id: Uuid,
     claims: Vec<DatabaseUnacknowledgedClaim>,
 }
 
-impl UnacknowledgedClaimGuard {
-    fn disarm(mut self) {
+impl UnacknowledgedClaimGuard<'_> {
+    fn disarm(&mut self) {
         self.claims.clear();
     }
 }
 
-impl Drop for UnacknowledgedClaimGuard {
+impl Drop for UnacknowledgedClaimGuard<'_> {
     fn drop(&mut self) {
-        spawn_unacknowledged_claim_resolver(self.context.clone(), self.worker_id, std::mem::take(&mut self.claims));
+        if !self.claims.is_empty() {
+            spawn_unacknowledged_claim_resolver(
+                self.database.recovery_context(),
+                self.worker_id,
+                std::mem::take(&mut self.claims),
+            );
+        }
     }
 }
 
@@ -6234,5 +6508,192 @@ fn spawn_dropped_attempt_resolver(
 /// mid-commit cancellation.
 #[cfg(feature = "_test")]
 pub(crate) fn drop_armed_claim_guard(database: &Database, worker_id: Uuid, claims: Vec<DatabaseUnacknowledgedClaim>) {
-    drop(UnacknowledgedClaimGuard { context: database.recovery_context(), worker_id, claims });
+    drop(UnacknowledgedClaimGuard { database, worker_id, claims });
+}
+
+#[cfg(test)]
+mod correctness_tests {
+    use super::*;
+    use crate::Queue;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_abort_stuck_abandoned_batch_ignores_running_row_with_stale_swept_markers(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let worker_id = Uuid::now_v7();
+        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let id = match queue.enqueue_raw(JobRequest::new("stale-marker", Value::Null)).await.unwrap() {
+            crate::EnqueueResult::Enqueued(id) | crate::EnqueueResult::Deduplicated(id) => id,
+        };
+        let claimed = queue.database().dequeue_consumer(1, worker_id).await.unwrap().remove(0);
+
+        // Simulate stale sweeper markers remaining on a healthy running row.
+        sqlx::query("UPDATE pgqueue.jobs SET error = $2, result = $3 WHERE id = $1")
+            .bind(id)
+            .bind(SWEPT)
+            .bind(swept_marker())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let stuck = DatabaseStuckJob {
+            id: claimed.id,
+            name: claimed.name.clone(),
+            status: JobStatus::Running,
+            attempts: claimed.attempts,
+            refunds: claimed.refunds,
+            max_attempts: claimed.max_attempts,
+            retry_delay_ms: claimed.retry_delay_ms,
+            backoff: claimed.backoff,
+            worker_id: claimed.worker_id,
+            swept: true,
+            owner_gone: true,
+        };
+        let aborted = queue.database().abort_stuck_abandoned_batch(&[&stuck]).await.unwrap();
+        assert!(aborted.is_empty(), "phase two must never abort a running row bypassing phase one");
+        let row = queue.fetch_job(id).await.unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Running);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_requeue_unacknowledged_claims_skip_locked_handles_null_started_at(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let worker_id = Uuid::now_v7();
+        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let id = match queue.enqueue_raw(JobRequest::new("null-started", Value::Null)).await.unwrap() {
+            crate::EnqueueResult::Enqueued(id) | crate::EnqueueResult::Deduplicated(id) => id,
+        };
+        let claimed = queue.database().dequeue_consumer(1, worker_id).await.unwrap().remove(0);
+
+        // Simulate a row that violates `jobs_active_started_at_check` by dropping the constraint.
+        sqlx::raw_sql("ALTER TABLE pgqueue.jobs DROP CONSTRAINT jobs_active_started_at_check")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pgqueue.jobs SET started_at = NULL WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+
+        let mut claims =
+            vec![DatabaseUnacknowledgedClaim { id: claimed.id, attempts: claimed.attempts, started_at: None }];
+        let requeued = requeue_unacknowledged_claims(
+            &queue.database().recovery_context(),
+            worker_id,
+            &mut claims,
+            true,
+            false,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(requeued, Some(1));
+        assert!(claims.is_empty(), "a row with NULL started_at must not be stuck as skipped forever");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_closed_intake_dequeue_does_not_lock_queued_jobs(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let closed_worker = Uuid::now_v7();
+        let healthy_worker = Uuid::now_v7();
+        queue.consumer(healthy_worker).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let id = match queue.enqueue_raw(JobRequest::new("no-lock", Value::Null)).await.unwrap() {
+            crate::EnqueueResult::Enqueued(id) | crate::EnqueueResult::Deduplicated(id) => id,
+        };
+
+        // Run DEQUEUE_CLAIM_SQL inside an open transaction for a worker without a live lease.
+        let mut tx = pool.begin().await.unwrap();
+        let rows = sqlx::query(DEQUEUE_CLAIM_SQL)
+            .bind(queue.name())
+            .bind(i16::MIN)
+            .bind(i16::MAX)
+            .bind(10_i64)
+            .bind(closed_worker)
+            .bind(true)
+            .bind(queue.database().claim_resolution_lock_key)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+
+        // While that transaction is still open, a healthy worker must still be able to claim the queued job.
+        let claimed = queue.database().dequeue_consumer(1, healthy_worker).await.unwrap();
+        assert_eq!(claimed.len(), 1, "a closed-intake dequeue must not hold FOR UPDATE locks on queued rows");
+        assert_eq!(claimed[0].id, id);
+        tx.rollback().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_finish_batch_handles_mixed_outcomes_delete_immediately_and_skip_locked(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let worker_id = Uuid::now_v7();
+        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+
+        let retained = match queue.enqueue_raw(JobRequest::new("retained", Value::Null)).await.unwrap() {
+            crate::EnqueueResult::Enqueued(id) | crate::EnqueueResult::Deduplicated(id) => id,
+        };
+        let mut ephemeral_req = JobRequest::new("ephemeral", Value::Null);
+        ephemeral_req.config.retention = JobRetention::DeleteImmediately;
+        let ephemeral = match queue.enqueue_raw(ephemeral_req).await.unwrap() {
+            crate::EnqueueResult::Enqueued(id) | crate::EnqueueResult::Deduplicated(id) => id,
+        };
+        let failed = match queue.enqueue_raw(JobRequest::new("failed", Value::Null)).await.unwrap() {
+            crate::EnqueueResult::Enqueued(id) | crate::EnqueueResult::Deduplicated(id) => id,
+        };
+        let locked = match queue.enqueue_raw(JobRequest::new("locked", Value::Null)).await.unwrap() {
+            crate::EnqueueResult::Enqueued(id) | crate::EnqueueResult::Deduplicated(id) => id,
+        };
+
+        let claimed = queue.database().dequeue_consumer(4, worker_id).await.unwrap();
+        assert_eq!(claimed.len(), 4);
+
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
+            .bind(locked)
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+
+        let items = [
+            DatabaseFinishBatchItem {
+                id: retained,
+                attempts: 1,
+                status: JobStatus::Complete,
+                result_json: Some("{\"ok\":true}"),
+                error: None,
+            },
+            DatabaseFinishBatchItem {
+                id: ephemeral,
+                attempts: 1,
+                status: JobStatus::Complete,
+                result_json: Some("{\"gone\":true}"),
+                error: None,
+            },
+            DatabaseFinishBatchItem {
+                id: failed,
+                attempts: 1,
+                status: JobStatus::Failed,
+                result_json: None,
+                error: Some("boom"),
+            },
+            DatabaseFinishBatchItem {
+                id: locked,
+                attempts: 1,
+                status: JobStatus::Complete,
+                result_json: Some("null"),
+                error: None,
+            },
+        ];
+        let finished = queue.database().finish_batch(worker_id, &items).await.unwrap();
+        let settled: HashSet<_> = finished.into_iter().collect();
+        assert_eq!(settled, HashSet::from([(retained, 1), (ephemeral, 1), (failed, 1)]));
+
+        holder.rollback().await.unwrap();
+
+        let retained_row = queue.fetch_job(retained).await.unwrap().unwrap();
+        assert_eq!(retained_row.status, JobStatus::Complete);
+        assert_eq!(retained_row.result, Some(serde_json::json!({"ok": true})));
+        assert!(queue.fetch_job(ephemeral).await.unwrap().is_none(), "DeleteImmediately row must be deleted");
+        let failed_row = queue.fetch_job(failed).await.unwrap().unwrap();
+        assert_eq!(failed_row.status, JobStatus::Failed);
+        assert_eq!(failed_row.error.as_deref(), Some("boom"));
+        let locked_row = queue.fetch_job(locked).await.unwrap().unwrap();
+        assert_eq!(locked_row.status, JobStatus::Running, "locked row must be skipped for single-row fallback");
+    }
 }

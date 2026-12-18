@@ -2832,6 +2832,7 @@ enum CredentialCheck {
 
 struct DashboardCredentials {
     password: String,
+    basic_expected: String,
     revision: Uuid,
 }
 
@@ -3360,9 +3361,10 @@ impl DashboardAuthState {
         // out of secure cookies or served under a mount path keeps the
         // unprefixed name those attributes allow.
         let host_prefix = if secure_cookies && root.is_empty() { "__Host-" } else { "" };
+        let basic_expected = base64(format!("{username}:{password}"));
         Arc::new(Self {
             username,
-            credentials: RwLock::new(DashboardCredentials { password, revision: Uuid::now_v7() }),
+            credentials: RwLock::new(DashboardCredentials { password, basic_expected, revision: Uuid::now_v7() }),
             sessions: Mutex::new(HashMap::new()),
             throttle: AuthThrottle::new(),
             session_cookie_name: format!("{host_prefix}{SESSION_COOKIE_PREFIX}{}", Uuid::now_v7().simple()),
@@ -3456,8 +3458,7 @@ impl DashboardAuthState {
             tracing::error!("dashboard password lock poisoned");
             return None;
         };
-        let expected = base64(format!("{}:{}", self.username, credentials.password));
-        constant_time_eq(supplied, expected.as_bytes()).then_some(credentials.revision)
+        constant_time_eq(supplied, credentials.basic_expected.as_bytes()).then_some(credentials.revision)
     }
 
     fn check_credentials(&self, client: AuthClient, username: &str, password: &str) -> CredentialCheck {
@@ -3542,6 +3543,10 @@ impl DashboardAuthState {
     }
 
     fn session_is_valid(&self, headers: &HeaderMap) -> bool {
+        let mut tokens = session_tokens(headers, &self.session_cookie_name).peekable();
+        if tokens.peek().is_none() {
+            return false;
+        }
         let now = tokio::time::Instant::now();
         let Ok(credentials) = self.credentials.read() else {
             tracing::error!("dashboard password lock poisoned");
@@ -3552,7 +3557,7 @@ impl DashboardAuthState {
             return false;
         };
         sessions.retain(|_, session| session.expires_at > now && session.credential_revision == credentials.revision);
-        session_tokens(headers, &self.session_cookie_name).any(|token| stored_session_key(&sessions, token).is_some())
+        tokens.any(|token| stored_session_key(&sessions, token).is_some())
     }
 
     /// Retires every session this request names, not merely the first: a logout
@@ -3585,6 +3590,7 @@ impl DashboardAuthState {
             return PasswordRotation::Unavailable;
         };
         let revision = Uuid::now_v7();
+        credentials.basic_expected = base64(format!("{}:{new_password}", self.username));
         credentials.password = new_password;
         credentials.revision = revision;
         let now = tokio::time::Instant::now();

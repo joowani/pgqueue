@@ -214,22 +214,18 @@ impl<'r> sqlx::Decode<'r, sqlx::Postgres> for JobRetryBackoff {
     fn decode(
         value: sqlx::postgres::PgValueRef<'r>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync + 'static>> {
-        // `Json` borrows the raw bytes, so keep them for the warning: `Decode`
-        // sees one column, not the row it belongs to, and the stored text is
-        // the only thing that identifies which strategy was unreadable.
-        //
         // Binary-format `jsonb` — what every query here uses — arrives with a
-        // one-byte version header (currently 1) in front of the JSON text, and
-        // `as_str` returns the wire bytes verbatim. `Json::decode` strips that
-        // header before parsing; without the same strip the warning glued a
-        // stray U+0001 to the front of the very string it exists to show. No
-        // JSON text begins with a control character, so this can only ever take
-        // the header off.
-        let raw = value.as_str().unwrap_or("<binary>");
-        let raw = raw.strip_prefix('\u{1}').unwrap_or(raw).to_owned();
+        // one-byte version header (currently 1) in front of the JSON text.
+        // Fast-path the default `None` strategy without invoking `serde_json`
+        // or allocating a `String`.
+        let trimmed = value.as_bytes().ok().map(|raw| raw.strip_prefix(b"\x01").unwrap_or(raw));
+        if matches!(trimmed, Some(b"{\"type\": \"none\"}" | b"{\"type\":\"none\"}")) {
+            return Ok(JobRetryBackoff::None);
+        }
         match <sqlx::types::Json<Self> as sqlx::Decode<sqlx::Postgres>>::decode(value) {
             Ok(json) => Ok(json.0),
             Err(error) => {
+                let raw = trimmed.and_then(|raw| std::str::from_utf8(raw).ok()).unwrap_or("<binary>");
                 tracing::warn!(
                     backoff = %raw,
                     %error,
@@ -1567,24 +1563,56 @@ impl CronSchedule {
             return Some(minute);
         }
 
+        // Probe progressively wider windows before the 400-year floor so common
+        // schedules narrow the binary search to a few steps, and search at
+        // minute granularity since standard 5-field cron only matches on minute
+        // boundaries.
+        const WINDOWS_SECONDS: [i64; 5] = [
+            86_400,
+            7 * 86_400,
+            32 * 86_400,
+            366 * 86_400,
+            CRON_CYCLE_SECONDS,
+        ];
         let floor_seconds = now.as_second().saturating_sub(CRON_CYCLE_SECONDS).max(Timestamp::MIN.as_second());
-        let floor = Timestamp::from_second(floor_seconds).ok()?;
-        let mut latest = self.next_after(floor)?;
-        if latest > now {
-            return None;
+        let mut low_minute = floor_seconds.div_euclid(60);
+        let mut latest = None;
+        for window in WINDOWS_SECONDS {
+            let start_seconds = minute_seconds.saturating_sub(window).max(floor_seconds);
+            let start = Timestamp::from_second(start_seconds).ok()?;
+            if let Some(next) = self.next_after(start)
+                && next <= minute
+            {
+                latest = Some(next);
+                low_minute = next.as_second().div_euclid(60);
+                break;
+            }
+            if start_seconds.rem_euclid(60) == 0 && self.cron.matches(MakeTimestamp::from(start)).ok()? {
+                return Some(start);
+            }
+            if start_seconds == floor_seconds {
+                return None;
+            }
         }
+        let mut latest = latest?;
 
-        let mut low = floor_seconds;
-        let mut high = now.as_second();
-        while high - low > 1 {
-            let midpoint = low + (high - low) / 2;
-            let probe = Timestamp::from_second(midpoint).ok()?;
+        let mut high_minute = minute_seconds.div_euclid(60);
+        while high_minute - low_minute > 1 {
+            let midpoint = low_minute + (high_minute - low_minute) / 2;
+            let probe = Timestamp::from_second(midpoint * 60).ok()?;
             match self.next_after(probe) {
-                Some(next) if next <= now => {
+                Some(next) if next <= minute => {
                     latest = next;
-                    low = midpoint;
+                    low_minute = next.as_second().div_euclid(60);
                 }
-                _ => high = midpoint,
+                _ => {
+                    // `next_after` is strict, so when no match lies in `(probe, minute]`,
+                    // `probe` itself may be the latest matching minute.
+                    if self.cron.matches(MakeTimestamp::from(probe)).ok()? {
+                        return Some(probe);
+                    }
+                    high_minute = midpoint;
+                }
             }
         }
         Some(latest)
@@ -1807,6 +1835,38 @@ mod cron_tests {
             entry.previous_occurrence("2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap()).unwrap(),
             "2024-02-29T00:00:00Z".parse::<Timestamp>().unwrap()
         );
+    }
+
+    #[test]
+    fn test_finds_latest_of_consecutive_matching_minutes() {
+        let half_hour = JobCronEntry::new("0-30 * * * *", JobRequest::new("tick", json!(null))).unwrap();
+        assert_eq!(
+            half_hour.previous_occurrence("2026-06-15T12:45:00Z".parse::<Timestamp>().unwrap()).unwrap(),
+            "2026-06-15T12:30:00Z".parse::<Timestamp>().unwrap()
+        );
+
+        let business = JobCronEntry::new("* 9-17 * * *", JobRequest::new("tick", json!(null))).unwrap();
+        assert_eq!(
+            business.previous_occurrence("2026-06-15T18:00:00Z".parse::<Timestamp>().unwrap()).unwrap(),
+            "2026-06-15T17:59:00Z".parse::<Timestamp>().unwrap()
+        );
+        assert_eq!(
+            business.previous_occurrence("2026-06-16T08:59:30Z".parse::<Timestamp>().unwrap()).unwrap(),
+            "2026-06-15T17:59:00Z".parse::<Timestamp>().unwrap()
+        );
+
+        // Exhaustively verify every minute across a full 2-hour span for a range schedule.
+        let range = JobCronEntry::new("5-37 * * * *", JobRequest::new("tick", json!(null))).unwrap();
+        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap();
+        for offset_min in 0..120i64 {
+            let now = Timestamp::from_second(base.as_second() + offset_min * 60 + 17).unwrap();
+            let actual = range.previous_occurrence(now).unwrap();
+            let expected = (0..=120i64)
+                .map(|back| Timestamp::from_second((now.as_second() / 60 - back) * 60).unwrap())
+                .find(|&candidate| range.cron.cron.matches(MakeTimestamp::from(candidate)).unwrap())
+                .unwrap();
+            assert_eq!(actual, expected, "mismatch at offset {offset_min} ({now})");
+        }
     }
 
     /// `Crontab::find_next` bounds its own search with `&zoned + 4.years()`, and
@@ -2219,28 +2279,6 @@ pub const MAX_ENQUEUE_BATCH_JOBS: usize = 1_000;
 /// `JobRequest::validate` admits would otherwise reach twice the limit.
 pub const MAX_ENQUEUE_BATCH_BYTES: usize = 256 * 1_048_576;
 
-/// The serialized size of `value` in bytes, counted rather than allocated.
-/// Bounded by its caller the way [`json_exceeds_bytes`] is: the depth check
-/// has already run, so serialization cannot recurse past [`MAX_JSON_DEPTH`].
-pub(crate) fn json_byte_len(value: &Value) -> usize {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(buf.len());
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    // A `Value` cannot fail to serialize and the counter never refuses a
-    // byte, so there is no error to report; the count is the answer.
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
-}
-
 /// The most UTF-8 data stored in a job's `error` column, including its error-kind prefix.
 pub(crate) const MAX_STORED_ERROR_BYTES: usize = MAX_JSON_DOCUMENT_BYTES;
 
@@ -2356,46 +2394,49 @@ enum JsonNumberRefusal {
 /// them passed the document limit and was stored in 1.1 MB — and then no read
 /// of the row could print it (`54000`, past PostgreSQL's 1 GB string limit),
 /// the dequeue claim included, so no job on its queue ran again.
+fn json_number_text_growth(text: &str) -> Result<usize, JsonNumberRefusal> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => {
+            // PostgreSQL also bounds the explicit exponent, including
+            // for zero, whose significant digit count is always zero.
+            let exponent = exponent.parse::<i32>().map_err(|_| JsonNumberRefusal::PostgresRange)?;
+            if exponent.unsigned_abs() > (i32::MAX / 2) as u32 {
+                return Err(JsonNumberRefusal::PostgresRange);
+            }
+            (mantissa, i64::from(exponent))
+        }
+        None => (unsigned, 0),
+    };
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let first_significant = mantissa.bytes().filter(|byte| *byte != b'.').position(|byte| byte != b'0');
+    let integer_digits = first_significant.map_or(0, |first| integer.len() as i64 - first as i64 + exponent);
+    // Scale includes trailing zeroes, even for a zero value. Input size
+    // was bounded before this walk, so these lengths fit comfortably.
+    let scale = fraction.len() as i64 - exponent;
+    if integer_digits > 131_072 || scale > 16_383 {
+        return Err(JsonNumberRefusal::PostgresRange);
+    }
+    // Rounded exactly as serde_json rounds the decimal PostgreSQL prints
+    // back (`float_roundtrip` is always on for this crate), so this is
+    // the same cut-off a reader without `arbitrary_precision` applies.
+    if !text.parse::<f64>().is_ok_and(f64::is_finite) {
+        return Err(JsonNumberRefusal::F64Range);
+    }
+    // `numeric_out` prints a sign unless the value is zero, at least one
+    // integer digit, and a point followed by every digit of the scale.
+    let sign = usize::from(first_significant.is_some() && unsigned.len() < text.len());
+    let point_and_scale = if scale > 0 { scale as usize + 1 } else { 0 };
+    Ok((sign + integer_digits.max(1) as usize + point_and_scale).saturating_sub(text.len()))
+}
+
 fn json_number_growth(value: &Value) -> Result<usize, JsonNumberRefusal> {
     match value {
         Value::Number(number) => {
             if number.is_i64() || number.is_u64() {
                 return Ok(0);
             }
-            let text = number.to_string();
-            let unsigned = text.strip_prefix('-').unwrap_or(&text);
-            let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-                Some((mantissa, exponent)) => {
-                    // PostgreSQL also bounds the explicit exponent, including
-                    // for zero, whose significant digit count is always zero.
-                    let exponent = exponent.parse::<i32>().map_err(|_| JsonNumberRefusal::PostgresRange)?;
-                    if exponent.unsigned_abs() > (i32::MAX / 2) as u32 {
-                        return Err(JsonNumberRefusal::PostgresRange);
-                    }
-                    (mantissa, i64::from(exponent))
-                }
-                None => (unsigned, 0),
-            };
-            let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-            let first_significant = mantissa.bytes().filter(|byte| *byte != b'.').position(|byte| byte != b'0');
-            let integer_digits = first_significant.map_or(0, |first| integer.len() as i64 - first as i64 + exponent);
-            // Scale includes trailing zeroes, even for a zero value. Input size
-            // was bounded before this walk, so these lengths fit comfortably.
-            let scale = fraction.len() as i64 - exponent;
-            if integer_digits > 131_072 || scale > 16_383 {
-                return Err(JsonNumberRefusal::PostgresRange);
-            }
-            // Rounded exactly as serde_json rounds the decimal PostgreSQL prints
-            // back (`float_roundtrip` is always on for this crate), so this is
-            // the same cut-off a reader without `arbitrary_precision` applies.
-            if !text.parse::<f64>().is_ok_and(f64::is_finite) {
-                return Err(JsonNumberRefusal::F64Range);
-            }
-            // `numeric_out` prints a sign unless the value is zero, at least one
-            // integer digit, and a point followed by every digit of the scale.
-            let sign = usize::from(first_significant.is_some() && unsigned.len() < text.len());
-            let point_and_scale = if scale > 0 { scale as usize + 1 } else { 0 };
-            Ok((sign + integer_digits.max(1) as usize + point_and_scale).saturating_sub(text.len()))
+            json_number_text_growth(&number.to_string())
         }
         Value::Array(items) => {
             items.iter().try_fold(0_usize, |growth, item| Ok(growth.saturating_add(json_number_growth(item)?)))
@@ -2407,51 +2448,160 @@ fn json_number_growth(value: &Value) -> Result<usize, JsonNumberRefusal> {
     }
 }
 
-/// Refuses documents that are too deep to read back, contain a NUL, exceed
-/// [`MAX_JSON_DOCUMENT_BYTES`] — counting each number at the length PostgreSQL
-/// prints it back in, where that is longer (see `json_number_growth`) — or
-/// contain numbers outside PostgreSQL's numeric range or past `f64`'s. The
-/// message names `field`. `Err` carries the message alone, so a caller
-/// can wrap it in whichever error its layer reports —
-/// [`Error::Config`] before a write, a
-/// [`JobError`] for a handler's result.
-///
-/// The checks stay in one place because their *order* is load-bearing and was
-/// maintained by hand at five call sites. `json_exceeds_depth` is the only
-/// bounded one — it cannot recurse past the budget it checks — so it has to run
-/// first, and the later walks cannot see a document deep enough to overflow
-/// the thread's stack. Running them in the other order aborts the process rather
-/// than returning an error, which is why `worker.rs` carries a regression test
-/// pinning this sequence.
-pub(crate) fn validate_json_document(field: &str, value: &Value) -> Result<(), String> {
+/// Serialized byte length of a JSON string under `serde_json`'s compact escaping, rejecting NUL bytes.
+fn json_string_encoded_len(text: &str) -> Result<usize, ()> {
+    let bytes = text.as_bytes();
+    let mut extra = 2usize;
+    for &byte in bytes {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+            continue;
+        }
+        match byte {
+            0 => return Err(()),
+            b'"' | b'\\' | b'\x08' | b'\x09' | b'\x0A' | b'\x0C' | b'\x0D' => extra += 1,
+            _ => extra += 5,
+        }
+    }
+    Ok(bytes.len().saturating_add(extra))
+}
+
+/// Single-pass bounded validation accumulating `(raw_bytes, numeric_growth)`.
+fn scan_json_document(value: &Value, budget: usize, raw: &mut usize, growth: &mut usize) -> Result<(), ()> {
+    match value {
+        Value::Null => *raw = raw.saturating_add(4),
+        Value::Bool(flag) => *raw = raw.saturating_add(if *flag { 4 } else { 5 }),
+        Value::Number(number) => {
+            if let Some(v) = number.as_u64() {
+                let len = if v == 0 { 1 } else { (v.ilog10() as usize) + 1 };
+                *raw = raw.saturating_add(len);
+            } else if let Some(v) = number.as_i64().filter(|&v| v != 0) {
+                let len = (v.unsigned_abs().ilog10() as usize) + 1 + usize::from(v < 0);
+                *raw = raw.saturating_add(len);
+            } else {
+                struct StackBuf {
+                    buf: [u8; 64],
+                    len: usize,
+                }
+                impl std::fmt::Write for StackBuf {
+                    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                        let bytes = s.as_bytes();
+                        let end = self.len.checked_add(bytes.len()).ok_or(std::fmt::Error)?;
+                        if end > self.buf.len() {
+                            return Err(std::fmt::Error);
+                        }
+                        self.buf[self.len..end].copy_from_slice(bytes);
+                        self.len = end;
+                        Ok(())
+                    }
+                }
+                let mut stack = StackBuf { buf: [0; 64], len: 0 };
+                let owned;
+                let text = if std::fmt::Write::write_fmt(&mut stack, format_args!("{number}")).is_ok() {
+                    std::str::from_utf8(&stack.buf[..stack.len]).map_err(|_| ())?
+                } else {
+                    owned = number.to_string();
+                    owned.as_str()
+                };
+                *raw = raw.saturating_add(text.len());
+                if *raw > MAX_JSON_DOCUMENT_BYTES {
+                    return Err(());
+                }
+                let extra = json_number_text_growth(text).map_err(|_| ())?;
+                *growth = growth.saturating_add(extra);
+                if raw.saturating_add(*growth) > MAX_JSON_DOCUMENT_BYTES {
+                    return Err(());
+                }
+                return Ok(());
+            }
+        }
+        Value::String(text) => {
+            *raw = raw.saturating_add(json_string_encoded_len(text)?);
+        }
+        Value::Array(items) => {
+            if budget == 0 {
+                return Err(());
+            }
+            let framing = 2usize.saturating_add(items.len().saturating_sub(1));
+            *raw = raw.saturating_add(framing);
+            if *raw > MAX_JSON_DOCUMENT_BYTES {
+                return Err(());
+            }
+            for item in items {
+                scan_json_document(item, budget - 1, raw, growth)?;
+            }
+            return Ok(());
+        }
+        Value::Object(fields) => {
+            if budget == 0 {
+                return Err(());
+            }
+            let framing = if fields.is_empty() { 2 } else { 2usize.saturating_add(fields.len().saturating_mul(2) - 1) };
+            *raw = raw.saturating_add(framing);
+            if *raw > MAX_JSON_DOCUMENT_BYTES {
+                return Err(());
+            }
+            for (key, field) in fields {
+                *raw = raw.saturating_add(json_string_encoded_len(key)?);
+                if *raw > MAX_JSON_DOCUMENT_BYTES {
+                    return Err(());
+                }
+                scan_json_document(field, budget - 1, raw, growth)?;
+            }
+            return Ok(());
+        }
+    }
+    if raw.saturating_add(*growth) > MAX_JSON_DOCUMENT_BYTES {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Cold diagnostic path preserving exact error precedence when [`scan_json_document`] rejects a document.
+#[cold]
+fn diagnose_json_document_error(field: &str, value: &Value) -> String {
     if json_exceeds_depth(value, MAX_JSON_DEPTH) {
-        return Err(format!("{field} must not nest deeper than {MAX_JSON_DEPTH} levels"));
+        return format!("{field} must not nest deeper than {MAX_JSON_DEPTH} levels");
     }
     if json_contains_nul(value) {
-        return Err(format!("{field} must not contain NUL"));
+        return format!("{field} must not contain NUL");
     }
     if json_exceeds_bytes(value, MAX_JSON_DOCUMENT_BYTES) {
-        return Err(format!("{field} must not exceed {MAX_JSON_DOCUMENT_BYTES} bytes of serialized JSON"));
+        return format!("{field} must not exceed {MAX_JSON_DOCUMENT_BYTES} bytes of serialized JSON");
     }
     let growth = match json_number_growth(value) {
         Ok(growth) => growth,
         Err(JsonNumberRefusal::PostgresRange) => {
-            return Err(format!("{field} contains a number outside PostgreSQL's numeric range"));
+            return format!("{field} contains a number outside PostgreSQL's numeric range");
         }
         Err(JsonNumberRefusal::F64Range) => {
-            return Err(format!(
+            return format!(
                 "{field} contains a number past f64's range, which a build without serde_json's \
                  `arbitrary_precision` cannot read back"
-            ));
+            );
         }
     };
     if growth > 0 && json_exceeds_bytes(value, MAX_JSON_DOCUMENT_BYTES.saturating_sub(growth)) {
-        return Err(format!(
+        return format!(
             "{field} must not exceed {MAX_JSON_DOCUMENT_BYTES} bytes of serialized JSON once PostgreSQL expands its \
              numbers"
-        ));
+        );
     }
-    Ok(())
+    format!("{field} must not exceed {MAX_JSON_DOCUMENT_BYTES} bytes of serialized JSON")
+}
+
+/// Refuses documents that are too deep to read back, contain a NUL, exceed
+/// [`MAX_JSON_DOCUMENT_BYTES`] — counting each number at the length PostgreSQL
+/// prints it back in, where that is longer (see `json_number_growth`) — or
+/// contain numbers outside PostgreSQL's numeric range or past `f64`'s. Returns
+/// the serialized raw JSON byte length so batch validation needs no second
+/// walk.
+pub(crate) fn validate_json_document(field: &str, value: &Value) -> Result<usize, String> {
+    let mut raw = 0usize;
+    let mut growth = 0usize;
+    match scan_json_document(value, MAX_JSON_DEPTH, &mut raw, &mut growth) {
+        Ok(()) if raw.saturating_add(growth) <= MAX_JSON_DOCUMENT_BYTES => Ok(raw),
+        _ => Err(diagnose_json_document_error(field, value)),
+    }
 }
 
 /// An untyped enqueue request: the template the typed `JobBuilder` API and the
@@ -2490,7 +2640,7 @@ impl JobRequest {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<usize, Error> {
         if self.name.is_empty() {
             return Err(Error::Config("job name must not be empty".into()));
         }
@@ -2508,9 +2658,8 @@ impl JobRequest {
         // *caller's* transaction and destroys their whole unit of work, and
         // outside it answers a permanently invalid request with a
         // transient-looking `Error::Db`.
-        for (field, value) in [("job payload", &self.payload), ("job meta", &self.meta)] {
-            validate_json_document(field, value).map_err(Error::Config)?;
-        }
+        let payload_bytes = validate_json_document("job payload", &self.payload).map_err(Error::Config)?;
+        let meta_bytes = validate_json_document("job meta", &self.meta).map_err(Error::Config)?;
         // `delay` is bounded by the same window (see `validate_duration`), and
         // `at()` is the same instant expressed absolutely, so accepting one and
         // refusing the other would be arbitrary.
@@ -2529,7 +2678,8 @@ impl JobRequest {
                 )));
             }
         }
-        self.config.validate()
+        self.config.validate()?;
+        Ok(payload_bytes.saturating_add(meta_bytes))
     }
 }
 
@@ -2750,9 +2900,8 @@ fn collect_batch<J: JobType>(
             return Err(Error::Config(format!("enqueue batch exceeds the maximum of {MAX_ENQUEUE_BATCH_JOBS} jobs")));
         }
         let (job, delay) = builder.into_parts()?;
-        crate::database::validate_enqueue(&job, delay)?;
-        // Per-document validation bounds the depth and size before these serialization walks.
-        bytes = bytes.saturating_add(json_byte_len(&job.payload)).saturating_add(json_byte_len(&job.meta));
+        let doc_bytes = crate::database::validate_enqueue(&job, delay)?;
+        bytes = bytes.saturating_add(doc_bytes);
         if bytes > MAX_ENQUEUE_BATCH_BYTES {
             return Err(Error::Config(format!(
                 "enqueue batch exceeds the maximum of {MAX_ENQUEUE_BATCH_BYTES} bytes of serialized payload and \
@@ -2912,10 +3061,18 @@ impl Queue {
         // `None` for a timeout past the clock's range, which no wait outlives anyway.
         let deadline = timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
         let enqueue_and_wait = async {
-            let enqueued = self.database().enqueue_raw_delayed_result(new_job, delay, true, deadline).await?;
-            let handle: JobHandle<J> = match enqueued {
-                DatabaseEnqueueResult::Inserted(id) => JobHandle::new(id, self.clone(), retentions, true),
+            // Subscribe before the insert when the listener is already connected so a fast completion can resolve
+            // directly from the notification without an extra initial `job_outcome` poll.
+            let pre_id = Uuid::now_v7();
+            let pre_sub = self.notify_listener().is_connected().then(|| self.notify_listener().subscribe_done(pre_id));
+            let enqueued =
+                self.database().enqueue_raw_delayed_with_id(new_job, delay, true, deadline, Some(pre_id)).await?;
+            let (handle, pre_subscribed): (JobHandle<J>, Option<crate::queue::QueueDoneSubscription>) = match enqueued {
+                DatabaseEnqueueResult::Inserted(id) => {
+                    (JobHandle::new(id, self.clone(), retentions, true), pre_sub.filter(|_| id == pre_id))
+                }
                 DatabaseEnqueueResult::Deduplicated { id, name, retentions } => {
+                    drop(pre_sub);
                     if retentions.deletes_immediately() {
                         return Err(Error::Config(
                             "enqueue_and_wait cannot wait on the existing deduplicated job because it deletes its row \
@@ -2926,10 +3083,10 @@ impl Queue {
                     if name != J::NAME {
                         return Err(Error::Config(format!("dedupe key belongs to job {name:?}, not {:?}", J::NAME)));
                     }
-                    JobHandle::new(id, self.clone(), retentions, false)
+                    (JobHandle::new(id, self.clone(), retentions, false), None)
                 }
             };
-            Ok(serde_json::from_value(handle.wait_value_inner(deadline).await?)?)
+            Ok(serde_json::from_value(handle.wait_value_with_subscription(deadline, pre_subscribed).await?)?)
         };
         match deadline {
             Some(deadline) => {
@@ -3055,6 +3212,14 @@ impl<J: JobType> JobHandle<J> {
     }
 
     async fn wait_value_inner(&self, deadline: Option<tokio::time::Instant>) -> Result<Value, Error> {
+        self.wait_value_with_subscription(deadline, None).await
+    }
+
+    async fn wait_value_with_subscription(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        pre_subscribed: Option<crate::queue::QueueDoneSubscription>,
+    ) -> Result<Value, Error> {
         if self.retentions.deletes_immediately() {
             // Queued aborts intentionally remain until sweep, so a caller that
             // already aborted may still read that terminal result. Running or
@@ -3068,7 +3233,7 @@ impl<J: JobType> JobHandle<J> {
                 "wait requires retention for both outcomes; a DeleteImmediately job has no durable row to read".into(),
             ));
         }
-        self.wait_inner(deadline).await
+        self.wait_inner(deadline, pre_subscribed).await
     }
 
     /// How a wait reports an id whose row is not there any more, given when the poll that last saw it claimed was sent.
@@ -3100,7 +3265,11 @@ impl<J: JobType> JobHandle<J> {
         }
     }
 
-    async fn wait_inner(&self, deadline: Option<tokio::time::Instant>) -> Result<Value, Error> {
+    async fn wait_inner(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        pre_subscribed: Option<crate::queue::QueueDoneSubscription>,
+    ) -> Result<Value, Error> {
         // The fallback poll only matters when a notification was lost, so it
         // backs off: short waits stay snappy while long waits settle at the
         // maximum instead of hammering the pool even though completions arrive
@@ -3118,7 +3287,8 @@ impl<J: JobType> JobHandle<J> {
         // outside the query pool, so it can be refused while the queue is
         // perfectly reachable; it reconnects in the background and the poll
         // loop below carries the wait until it does.
-        let mut done = self.queue.notify_listener().subscribe_done(self.id);
+        let mut skip_initial_poll = pre_subscribed.is_some();
+        let mut done = pre_subscribed.unwrap_or_else(|| self.queue.notify_listener().subscribe_done(self.id));
         let mut poll_interval = INITIAL_POLL_INTERVAL;
         // When the poll that last saw this id claimed — `running`, or `aborting` on its way out of a run — was sent. A
         // poll that finds no row cannot tell a purged job from one that never existed, but a wait that watched the row
@@ -3142,74 +3312,83 @@ impl<J: JobType> JobHandle<J> {
         // disproves a stale or foreign notification and clears it.
         let mut pending_terminal_event = None;
         'poll: loop {
-            // A poll that could not reach the database is a *lost poll*, not a
-            // lost wait. Propagating it ended every in-flight wait on the first
-            // `PoolTimedOut` of an outage — about thirty seconds in, whatever
-            // deadline the caller gave — while the job itself ran to completion
-            // and a later wait on the same id returned its result. The polling
-            // fallback exists for exactly the interval in which notifications
-            // are not arriving, and every other long-lived consumer of this pool
-            // (the listener's reconnect loop, every worker loop) already retries
-            // rather than giving up. `enqueue_and_wait` made it worse: it
-            // returns no handle, so a caller that lost the wait could not
-            // re-wait, poll, or abort what it had started.
-            //
-            // The caller's own `timeout` still bounds the whole thing, and the
-            // outcomes that mean something — a missing job, a failed job, an
-            // expired result — are unaffected.
-            let polled_at = tokio::time::Instant::now();
-            let outcome = match self.queue.database().job_outcome(self.id, true, deadline).await {
-                Ok(outcome) => outcome,
-                // Retrying cannot reopen the pool or make an unreadable stored result decodable.
-                Err(
-                    error
-                    @ (Error::WaitTimeout | Error::Db(sqlx::Error::PoolClosed | sqlx::Error::ColumnDecode { .. })),
-                ) => {
-                    return Err(error);
+            let missing = 'check: {
+                if std::mem::take(&mut skip_initial_poll) {
+                    break 'check false;
                 }
-                Err(error) => {
-                    tracing::warn!(job.id = %self.id, %error, "job result poll failed; retrying");
-                    tokio::time::sleep(poll_interval).await;
-                    poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
-                    continue 'poll;
+                // A poll that could not reach the database is a *lost poll*, not a
+                // lost wait. Propagating it ended every in-flight wait on the first
+                // `PoolTimedOut` of an outage — about thirty seconds in, whatever
+                // deadline the caller gave — while the job itself ran to completion
+                // and a later wait on the same id returned its result. The polling
+                // fallback exists for exactly the interval in which notifications
+                // are not arriving, and every other long-lived consumer of this pool
+                // (the listener's reconnect loop, every worker loop) already retries
+                // rather than giving up. `enqueue_and_wait` made it worse: it
+                // returns no handle, so a caller that lost the wait could not
+                // re-wait, poll, or abort what it had started.
+                //
+                // The caller's own `timeout` still bounds the whole thing, and the
+                // outcomes that mean something — a missing job, a failed job, an
+                // expired result — are unaffected.
+                let polled_at = tokio::time::Instant::now();
+                let outcome = match self.queue.database().job_outcome(self.id, true, deadline).await {
+                    Ok(outcome) => outcome,
+                    // Retrying cannot reopen the pool or make an unreadable stored result decodable.
+                    Err(
+                        error @ (Error::WaitTimeout
+                        | Error::Db(sqlx::Error::PoolClosed | sqlx::Error::ColumnDecode { .. })),
+                    ) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        tracing::warn!(job.id = %self.id, %error, "job result poll failed; retrying");
+                        tokio::time::sleep(poll_interval).await;
+                        poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
+                        continue 'poll;
+                    }
+                };
+                let Some(outcome) = outcome else {
+                    // A delete-immediately finish commits the row deletion and
+                    // NOTIFY atomically, but listener delivery can lag this read.
+                    // Give the already-subscribed receiver one poll interval to
+                    // observe that terminal event before declaring the ID absent.
+                    match pending_terminal_event.take() {
+                        Some(event) => return resolve_deleted(event),
+                        None => break 'check true,
+                    }
+                };
+                if outcome.status.is_terminal() {
+                    return resolve(outcome);
                 }
-            };
-            let missing = match outcome {
-                Some(outcome) if outcome.status.is_terminal() => return resolve(outcome),
-                Some(outcome) => {
-                    pending_terminal_event = None;
-                    claimed_seen_at =
-                        matches!(outcome.status, JobStatus::Running | JobStatus::Aborting).then_some(polled_at);
-                    if registering && !outcome.awaited && !rechecking {
-                        match self.queue.database().mark_awaited(self.id, deadline).await {
-                            Ok(true) => registering = false,
-                            Ok(false) => {
-                                // A finish before registration emits no notification. Recheck
-                                // once immediately, then back off if the row is still locked.
-                                rechecking = true;
-                                continue 'poll;
-                            }
-                            Err(error @ (Error::WaitTimeout | Error::Db(sqlx::Error::PoolClosed))) => {
-                                return Err(error);
-                            }
-                            Err(error) => {
-                                // A persistent failure such as a read-only role must not repeat on every poll.
-                                tracing::warn!(job.id = %self.id, %error, "could not register for completion; polling");
-                                registering = false;
-                            }
+                pending_terminal_event = None;
+                claimed_seen_at =
+                    matches!(outcome.status, JobStatus::Running | JobStatus::Aborting).then_some(polled_at);
+                if registering && !outcome.awaited && !rechecking {
+                    match self.queue.database().mark_awaited(self.id, deadline).await {
+                        Ok(true) => registering = false,
+                        Ok(false) => {
+                            // A finish before registration emits no notification. Recheck
+                            // once immediately, then back off if the row is still locked.
+                            rechecking = true;
+                            continue 'poll;
+                        }
+                        Err(error @ (Error::WaitTimeout | Error::Db(sqlx::Error::PoolClosed))) => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            // A persistent failure such as a read-only role must not repeat on every poll.
+                            tracing::warn!(
+                                job.id = %self.id,
+                                %error,
+                                "could not register for completion; polling"
+                            );
+                            registering = false;
                         }
                     }
-                    rechecking = false;
-                    false
                 }
-                // A delete-immediately finish commits the row deletion and
-                // NOTIFY atomically, but listener delivery can lag this read.
-                // Give the already-subscribed receiver one poll interval to
-                // observe that terminal event before declaring the ID absent.
-                None => match pending_terminal_event.take() {
-                    Some(event) => return resolve_deleted(event),
-                    None => true,
-                },
+                rechecking = false;
+                false
             };
             let poll_deadline = tokio::time::sleep(poll_interval);
             poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
@@ -3460,5 +3639,41 @@ mod api_tests {
         };
         assert_eq!(error.kind, JobErrorKind::Failed);
         assert_eq!(error.message, "job failed and was deleted");
+    }
+
+    #[test]
+    fn test_validate_json_document_matches_serde_json_byte_lengths() {
+        for byte in 1u8..=127 {
+            let buf = [byte];
+            let text = std::str::from_utf8(&buf).unwrap();
+            let value = Value::String(text.to_string());
+            let expected = serde_json::to_string(&value).unwrap().len();
+            assert_eq!(validate_json_document("byte", &value).unwrap(), expected, "mismatch for byte {byte:#x}");
+        }
+        assert!(validate_json_document("nul", &Value::String("\0".into())).is_err());
+
+        let cases = [
+            Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(i64::MIN),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(0.0),
+            serde_json::json!(-123.456e-7),
+            serde_json::from_str::<Value>("-0").unwrap(),
+            serde_json::from_str::<Value>("[-0, -0.0, 0, 0.0]").unwrap(),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({
+                "key\"\\\t\n\x01": [1, -42, 3.5, true, false, null, "héllo \u{1F600}/world", {}],
+                "nested": {"a": [1, 2, 3], "b": ""},
+            }),
+        ];
+        for value in &cases {
+            let expected = serde_json::to_string(value).unwrap().len();
+            assert_eq!(validate_json_document("case", value).unwrap(), expected, "mismatch for {value:?}");
+        }
     }
 }

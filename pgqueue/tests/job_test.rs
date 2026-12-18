@@ -19,7 +19,7 @@ mod enqueue_and_wait {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
-    const JOB_OUTCOME_READ: &str = "%SELECT status, attempts, awaited,%FROM pgqueue.jobs WHERE id = $1%";
+    const JOB_OUTCOME_READ: &str = "%SELECT status, attempts, awaited%FROM pgqueue.job_outcome(%";
 
     #[pgqueue::job]
     async fn double(args: u32) -> anyhow::Result<u32> {

@@ -421,6 +421,37 @@ async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics
     let _db = TestDb::new(pool.clone()).await;
     seed_attempts_in_flight_behind_stale_statistics(&pool).await;
 
+    // Extract the deployed `RETURN QUERY` SQL directly from `pg_proc` so the plan-shape check pins the live
+    // `pgqueue.finish_batch` body rather than a hand-maintained Rust copy.
+    let finish_batch_src: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc \
+         WHERE oid = 'pgqueue.finish_batch(uuid[],text[],text[],text[],integer[],\
+         uuid,text,text,jsonb,text,integer)'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (_, query_tail) =
+        finish_batch_src.split_once("RETURN QUERY").expect("pgqueue.finish_batch must contain RETURN QUERY");
+    let (finish_batch_body, _) = query_tail.split_once(';').expect("RETURN QUERY statement must terminate with `;`");
+    // Replace longer parameter names before any shared prefix (`p_swept_marker` before `p_swept`).
+    let mut finish_batch_sql = finish_batch_body.to_owned();
+    for (param, placeholder) in [
+        ("p_ids", "$1"),
+        ("p_statuses", "$2"),
+        ("p_results", "$3"),
+        ("p_errors", "$4"),
+        ("p_attempts", "$5"),
+        ("p_worker_id", "$6"),
+        ("p_queue", "$7"),
+        ("p_swept_marker", "$9"),
+        ("p_swept", "$8"),
+        ("p_done_channel", "$10"),
+    ] {
+        finish_batch_sql = finish_batch_sql.replace(param, placeholder);
+    }
+    assert!(!finish_batch_sql.contains("p_"), "unreplaced parameter in finish_batch SQL:\n{finish_batch_sql}");
+
     for queue in ["default", "other"] {
         let (id, worker_id) = sqlx::query_as::<_, (Uuid, Uuid)>(
             "SELECT id, worker_id FROM pgqueue.jobs WHERE queue = $1 AND status = 'running' ORDER BY id DESC LIMIT 1",
@@ -434,16 +465,32 @@ async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics
         // abort poll alone takes its ids as an array, which is also why the plan
         // cache never trades its custom plan for the generic one: the generic
         // plan is costed for an array of ten.
+        #[derive(Clone, Copy)]
+        enum KeyProbe {
+            Single,
+            Array,
+            Unnest,
+        }
         let statements = [
             (
                 "finish",
-                "uuid, text, jsonb, text, integer, uuid, text, boolean, text, jsonb, text, text, boolean",
+                "uuid, text, jsonb, text, integer, uuid, text, boolean, text, jsonb, text, boolean",
                 pgqueue::__test_support::finish_guarded_sql(),
                 format!(
                     "'{id}', 'complete', '{{}}', NULL, 1, '{worker_id}', '{queue}', false, 'swept', \
-                     '\"pgqueue:swept\"', 'done', 'payload', true"
+                     '\"pgqueue:swept\"', 'done', true"
                 ),
-                false,
+                KeyProbe::Single,
+            ),
+            (
+                "finish batch",
+                "uuid[], text[], text[], text[], integer[], uuid, text, text, jsonb, text",
+                finish_batch_sql.as_str(),
+                format!(
+                    "ARRAY['{id}'::uuid], ARRAY['complete'], ARRAY['{{}}'], ARRAY[NULL::text], ARRAY[1], \
+                     '{worker_id}', '{queue}', 'swept', '\"pgqueue:swept\"', 'done'"
+                ),
+                KeyProbe::Unnest,
             ),
             (
                 "requeue",
@@ -454,34 +501,35 @@ async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics
                     "'{id}', 0, 'boom', 1, '{worker_id}', '{queue}', false, true, true, 'swept', \
                      '\"pgqueue:swept\"', 'enqueue', false, NULL, true"
                 ),
-                false,
+                KeyProbe::Single,
             ),
             (
                 "unsettled-claim abort",
                 "uuid, text, integer, uuid, text, jsonb, text, text, timestamptz",
                 pgqueue::__test_support::abort_unsettled_claim_sql(),
                 format!("'{id}', '{queue}', 1, '{worker_id}', 'swept', '\"pgqueue:swept\"', 'gone', 'done', NULL"),
-                false,
+                KeyProbe::Single,
             ),
             (
                 "abort poll",
                 "uuid[], text, text, jsonb",
                 pgqueue::__test_support::abort_poll_sql(),
                 format!("ARRAY['{id}'::uuid], '{queue}', 'swept', '\"pgqueue:swept\"'"),
-                true,
+                KeyProbe::Array,
             ),
         ];
-        for (label, types, sql, args, by_array) in &statements {
+        for (label, types, sql, args, key_probe) in &statements {
             for mode in ["force_custom_plan", "force_generic_plan"] {
                 let plan = analyzed_plan(&pool, mode, types, sql, args).await;
                 let context = format!("{label}, {queue}, {mode}");
                 // The guard's own lookup, as opposed to the finish's later
                 // writes, which probe the key with the candidate's id.
-                let probe = match (*by_array, mode == "force_generic_plan") {
-                    (false, true) => "Index Cond: (id = $1)".to_owned(),
-                    (false, false) => format!("Index Cond: (id = '{id}'::uuid)"),
-                    (true, true) => "Index Cond: (id = ANY ($1))".to_owned(),
-                    (true, false) => format!("Index Cond: (id = ANY ('{{{id}}}'::uuid[]))"),
+                let probe = match (*key_probe, mode == "force_generic_plan") {
+                    (KeyProbe::Single, true) => "Index Cond: (id = $1)".to_owned(),
+                    (KeyProbe::Single, false) => format!("Index Cond: (id = '{id}'::uuid)"),
+                    (KeyProbe::Array, true) => "Index Cond: (id = ANY ($1))".to_owned(),
+                    (KeyProbe::Array, false) => format!("Index Cond: (id = ANY ('{{{id}}}'::uuid[]))"),
+                    (KeyProbe::Unnest, _) => "Index Cond: (id = t.id)".to_owned(),
                 };
                 let lines = plan.lines().collect::<Vec<_>>();
                 assert!(
@@ -1291,7 +1339,8 @@ async fn test_migration_2_applies_as_the_owner_whatever_grants_it_does_not_manag
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(versions, [1, 2]);
+    let expected = all.iter().map(|m| m.version).collect::<Vec<_>>();
+    assert_eq!(versions, expected);
     let metadata = sqlx::query_scalar::<_, bool>(
         "SELECT has_column_privilege('pg_monitor', 'pgqueue.workers', 'metadata', 'SELECT')",
     )
@@ -1645,7 +1694,7 @@ async fn test_enqueue_raw_in_deduplicates_against_a_dedupe_owner_committed_out_o
         caller.rollback().await.unwrap();
         result
     });
-    wait_for_lock_waiter(&control, "%WITH inserted AS (%", "transactional enqueue did not reach its insert").await;
+    wait_for_lock_waiter(&control, "%pgqueue.enqueue_keyed(%", "transactional enqueue did not reach its insert").await;
 
     // A row that takes the dedupe key without going through the enqueue
     // advisory lock: the caller's snapshot cannot see it, but the partial unique
@@ -1700,7 +1749,7 @@ async fn test_enqueue_raw_reports_a_vanished_out_of_band_dedupe_owner_as_retryab
             }))
             .await
     });
-    wait_for_lock_waiter(&control, "%WITH inserted AS (%", "enqueue did not reach its insert").await;
+    wait_for_lock_waiter(&control, "%pgqueue.enqueue_keyed(%", "enqueue did not reach its insert").await;
 
     // A row that takes the dedupe key without the enqueue advisory lock...
     let owner = sqlx::query_scalar::<_, Uuid>(
@@ -5923,7 +5972,7 @@ async fn test_enqueue_deduplicates_against_a_holder_committed_by_an_unlocked_wri
     let enqueue = tokio::spawn(async move {
         queue.enqueue_raw(new_job("gated", |job| job.dedupe_key = Some("contended-key".into()))).await
     });
-    wait_for_lock_waiter(&db, "%INSERT INTO pgqueue.jobs%", "the enqueue never reached its insert").await;
+    wait_for_lock_waiter(&db, "%pgqueue.enqueue_keyed(%", "the enqueue never reached its insert").await;
 
     // A writer that never takes the enqueue lock, committing the key in the
     // window the guarded read has already passed.
@@ -6659,6 +6708,52 @@ async fn test_notify_throttle_emits_one_wakeup_per_window(pool: PgPool) {
     disabled.enqueue_raw(new_job("disabled-2", |_| {})).await.unwrap();
     expect_notification(&mut wakeups, "the first enqueue with the throttle disabled").await;
     expect_notification(&mut wakeups, "the second enqueue with the throttle disabled").await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn test_deduplicated_enqueue_does_not_spend_notify_throttle_slot(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let mut wakeups = listen(&pool, &pgqueue::__test_support::notify_channel(db.queue.name())).await;
+
+    // Seed an active keyed job from a separate handle so the throttled handle starts with a fresh window.
+    db.queue.enqueue_raw(new_job("seeded", |job| job.dedupe_key = Some("held-key".into()))).await.unwrap();
+    expect_notification(&mut wakeups, "the initial seeded job").await;
+
+    let throttled = db.another_queue(|builder| builder.notify_throttle(Duration::from_secs(60))).await;
+    let dup = throttled.enqueue_raw(new_job("seeded", |job| job.dedupe_key = Some("held-key".into()))).await.unwrap();
+    assert!(dup.is_deduplicated(), "expected deduplication against the active row");
+    expect_silence(&mut wakeups, "a deduplicated enqueue must not notify").await;
+
+    // A fresh job immediately afterward must still receive the window's wakeup slot.
+    throttled.enqueue_raw(new_job("fresh", |_| {})).await.unwrap();
+    expect_notification(&mut wakeups, "a fresh enqueue after a deduplicated one").await;
+
+    // An awaited enqueue that times out on a 1s lock slice and retries must release its slot on the
+    // timed-out slice and still notify when the lock frees on a later slice.
+    #[pgqueue::job]
+    async fn retry_keyed(_: ()) -> anyhow::Result<()> {
+        Ok(())
+    }
+    let retry_throttled = db.another_queue(|builder| builder.notify_throttle(Duration::from_secs(60))).await;
+    let mut holder = pool.begin().await.unwrap();
+    db.queue
+        .enqueue_raw_in(&mut holder, new_job("retry_keyed", |job| job.dedupe_key = Some("retry-key".into())))
+        .await
+        .unwrap();
+    let waiter = {
+        let queue = retry_throttled.clone();
+        tokio::spawn(async move {
+            let _ = queue
+                .enqueue_and_wait(retry_keyed::job(()).dedupe_key("retry-key"), Some(Duration::from_secs(5)))
+                .await;
+        })
+    };
+    wait_for_lock_waiter(&db, "%pgqueue.enqueue_keyed(%", "awaited enqueue did not block on the dedupe lock").await;
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    holder.rollback().await.unwrap();
+    expect_notification(&mut wakeups, "an awaited enqueue after a lock-timeout retry").await;
+    waiter.abort();
+    let _ = waiter.await;
 }
 
 /// Only the enqueue channel wakes fetchers. A completion never makes a row claimable, yet every awaited completion woke

@@ -627,7 +627,7 @@ pub mod __test_support {
         result: Option<Value>,
         error: Option<&str>,
     ) -> Result<bool, Error> {
-        queue.database().finish(job, status, result, error, crate::database::FinalizeMode::Consumer).await
+        queue.database().finish(job, status, result.as_ref(), error, crate::database::FinalizeMode::Consumer).await
     }
 
     /// Raw access to guarded retry.
