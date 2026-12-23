@@ -12,7 +12,7 @@ default_install_hook_types = ["pre-commit", "pre-push"]
 #   4    fast read-only checks: built-ins, parity, shellcheck, actionlint, zizmor, line width, migrations, dashboard
 #        tests, rustfmt (plus pre-push dependency audit)
 #   5    Clippy (all targets/features on commit)
-#   6    pre-push Clippy feature-isolation checks (default and dashboard builds)
+#   6    pre-push Clippy feature-isolation checks (default, dashboard, and opentelemetry builds)
 #   7-8  pre-push Rust test and stress suites, run one after another since both share PostgreSQL
 fail_fast = true
 
@@ -221,7 +221,6 @@ files = { glob = [
     "pgqueue/sqlx.toml",
     "pgqueue/migrations/**",
     "pgqueue/dashboard/**",
-    "pgqueue/tests/fixtures/**",
     "pgqueue/tests/macros/**",
     "shell/scripts/test",
 ] }

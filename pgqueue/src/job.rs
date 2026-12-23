@@ -22,9 +22,9 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::Error;
 use crate::database::DatabaseEnqueueResult;
 use crate::queue::{Queue, QueueDoneEvent};
+use crate::{Error, trace};
 
 // One hundred years is beyond a useful queue delay while remaining safe for
 // SQL date arithmetic and runtime clocks.
@@ -1559,6 +1559,12 @@ pub(crate) struct CronSchedule {
 }
 
 impl CronSchedule {
+    /// [`Self::next_after`], or the error reported for a schedule that has no occurrence left.
+    pub(crate) fn next_occurrence(&self, after: Timestamp) -> Result<Timestamp, Error> {
+        self.next_after(round_cron_timestamp(after)?)
+            .ok_or_else(|| Error::Config("cron occurrence: schedule has no next occurrence".into()))
+    }
+
     /// The next matching minute strictly after `after`, searching at most one
     /// Gregorian cycle so impossible schedules terminate deterministically.
     fn next_after(&self, after: Timestamp) -> Option<Timestamp> {
@@ -1678,6 +1684,8 @@ impl JobCronEntry {
             .map_err(|_| Error::Config("cron revision must fit PostgreSQL bigint".into()))?;
         let dedupe_key = template.dedupe_key.clone().unwrap_or_else(|| format!("cron:{}", template.name));
         template.dedupe_key = Some(dedupe_key.clone());
+        // A trace context in meta copied from a stored job would make the definition differ from one start to the next.
+        trace::take(&mut template.meta);
         template.validate()?;
         let definition = serde_json::json!({
             "payload": template.payload.clone(),
@@ -1695,10 +1703,7 @@ impl JobCronEntry {
 
     /// The next fire time strictly after `now`.
     pub(crate) fn next_occurrence(&self, now: Timestamp) -> Result<Timestamp, Error> {
-        let now = round_cron_timestamp(now)?;
-        self.cron
-            .next_after(now)
-            .ok_or_else(|| Error::Config("cron occurrence: schedule has no next occurrence".into()))
+        self.cron.next_occurrence(now)
     }
 
     pub(crate) fn previous_occurrence(&self, now: Timestamp) -> Result<Timestamp, Error> {
@@ -2933,17 +2938,18 @@ impl EnqueueResult<Uuid> {
 }
 
 /// Collects and validates incrementally so a large or endless iterator cannot allocate past the batch limits. Returns
-/// the batch and its bytes of serialized payload and metadata.
+/// the batch and its bytes of serialized payload and metadata, without the trace context each job is given.
 fn collect_batch<J: JobType>(
     jobs: impl IntoIterator<Item = JobBuilder<J>>,
 ) -> Result<(crate::database::EnqueueBatch, usize), Error> {
     let mut batch = Vec::new();
     let mut bytes = 0usize;
+    let context = trace::current();
     for builder in jobs {
         if batch.len() == MAX_ENQUEUE_BATCH_JOBS {
             return Err(Error::Config(format!("enqueue batch exceeds the maximum of {MAX_ENQUEUE_BATCH_JOBS} jobs")));
         }
-        let (job, delay) = builder.into_parts()?;
+        let (mut job, delay) = builder.into_parts()?;
         let doc_bytes = crate::database::validate_enqueue(&job, delay)?;
         bytes = bytes.saturating_add(doc_bytes);
         if bytes > MAX_ENQUEUE_BATCH_BYTES {
@@ -2952,6 +2958,7 @@ fn collect_batch<J: JobType>(
                  metadata"
             )));
         }
+        trace::save(&mut job.meta, context.as_ref());
         batch.push((job, delay));
     }
     Ok((batch, bytes))

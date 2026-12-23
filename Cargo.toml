@@ -55,7 +55,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT"
@@ -71,7 +71,9 @@ hyper = { version = "1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 jiff = { version = "1.1.1", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
-pgqueue-macros = { path = "pgqueue-macros", version = "=0.4.0" }
+pgqueue-macros = { path = "pgqueue-macros", version = "=0.5.0" }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing", "trace"] }
 proc-macro-crate = "3.5.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
@@ -101,6 +103,7 @@ tokio = { version = "1.54.1", features = [
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 trybuild = "1.0.122"
 uuid = { version = "1.28.0", features = ["v7", "serde"] }

@@ -70,7 +70,6 @@ tmp/
 *service-account*.json
 .dev.vars
 .netrc
-.sentryclirc
 application_default_credentials.json
 gha-creds-*.json
 id_ecdsa

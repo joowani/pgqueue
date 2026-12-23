@@ -22,6 +22,34 @@ use crate::job::{JobFilter, JobRow, JobStatus, MIN_TIMESTAMPTZ, validate_dedupe_
 use crate::sweeper::Sweeper;
 use crate::worker::{WorkerFilter, WorkerInfo};
 
+/// One of a queue's cron schedules, from [`Queue::cron_schedules`].
+///
+/// Read-only, and `#[non_exhaustive]` so a new column can be reported without a
+/// breaking release.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct CronScheduleInfo {
+    /// Name of the job the cron runs.
+    pub name: String,
+    /// The key that identifies the schedule within its queue, as [`Queue::remove_cron_schedule`] takes it.
+    pub dedupe_key: String,
+    /// The five-field cron expression, evaluated in UTC.
+    pub expression: String,
+    /// When the scheduler next acts on the cron. This moves on whether or not a run succeeds, or is even queued.
+    pub next_run_at: jiff::Timestamp,
+    /// When a run of this cron was last recorded as a success, or `None` if none was.
+    ///
+    /// A run retried with [`Queue::retry_job`] counts if exactly one cron still has the job, expression, payload and
+    /// `meta` it runs with. A job of the same name enqueued directly does not. A success goes unrecorded, with a
+    /// warning in the log, when another transaction keeps the schedule's row locked and the worker cannot wait.
+    pub last_success_at: Option<jiff::Timestamp>,
+    /// When the next success is due: the first occurrence after `last_success_at`.
+    ///
+    /// Counted instead from when the cron was added or got its present expression, if that is later, so neither makes
+    /// a cron overdue at once.
+    pub next_success_due_at: jiff::Timestamp,
+}
+
 /// Current and retained job counts for one queue.
 ///
 /// Read-only, and `#[non_exhaustive]` so a new gauge can be reported without a
@@ -899,7 +927,7 @@ impl QueueBuilder {
     /// trying again: a long transaction on the table, such as a `pg_dump` or an
     /// open caller transaction, delays the rest of the fleet by an attempt at a
     /// time rather than for this whole budget. If the table never comes free
-    /// within it, connecting fails with [`Error::Migration`]; apply that upgrade,
+    /// within it, connecting fails with [`Error::Migration`]; apply the migration,
     /// for example with `pgqueue-migrate`, outside whatever holds the table.
     ///
     /// An attempt waits half a second longer than the server's
@@ -1165,6 +1193,33 @@ impl Queue {
     /// [`JobHandle::wait`]: crate::JobHandle::wait
     pub async fn retry_job_occurrence(&self, id: Uuid, reason: &str) -> Result<Option<Uuid>, Error> {
         self.database.retry_job_occurrence(id, reason).await
+    }
+
+    /// Lists this queue's cron schedules by name, with when each last succeeded and when its next success is due.
+    ///
+    /// Poll this to notice a cron that has stopped succeeding, whether its runs fail, are skipped or are never
+    /// scheduled:
+    ///
+    /// ```no_run
+    /// # async fn check(queue: &pgqueue::Queue) -> Result<(), pgqueue::Error> {
+    /// let grace = std::time::Duration::from_secs(30 * 60);
+    /// for cron in queue.cron_schedules().await? {
+    ///     if jiff::Timestamp::now() > cron.next_success_due_at + grace {
+    ///         println!("{} is overdue; it last succeeded at {:?}", cron.name, cron.last_success_at);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A success is due when its run is scheduled to start, so allow for the time the job waits, runs and retries
+    /// before calling it overdue.
+    ///
+    /// A cron taken out of the code stays listed, and becomes overdue, until [`Queue::remove_cron_schedule`] is
+    /// called with its key. The connected role needs `SELECT` on `pgqueue.cron_schedules`. An expression this version
+    /// cannot read, which only a direct SQL write can store, fails the call with [`Error::Config`] naming its key.
+    pub async fn cron_schedules(&self) -> Result<Vec<CronScheduleInfo>, Error> {
+        self.database.cron_schedules().await
     }
 
     /// Removes one durable cron schedule from this queue.

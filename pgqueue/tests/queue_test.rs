@@ -152,58 +152,6 @@ async fn applied_migrations(pool: &PgPool) -> Vec<i64> {
     sqlx::query_scalar("SELECT version FROM pgqueue.migrations ORDER BY version").fetch_all(pool).await.unwrap()
 }
 
-/// The only migration release 0.2.0 had.
-fn migration_1() -> sqlx::migrate::Migrator {
-    let all = sqlx::migrate!("./migrations");
-    let mut first = sqlx::migrate::Migrator::with_migrations(all.iter().filter(|m| m.version == 1).cloned().collect());
-    first.dangerous_set_table_name("pgqueue.migrations");
-    first
-}
-
-/// Everything a migration defines that the code can observe, keyed by name rather than by position. Column order is
-/// the one difference a repaired schema keeps, since `ADD COLUMN` appends, and no query depends on it.
-async fn schema_fingerprint(pool: &PgPool) -> serde_json::Value {
-    sqlx::query_scalar::<_, serde_json::Value>(
-        r#"
-        SELECT jsonb_build_object(
-            'columns', (
-                SELECT jsonb_agg(jsonb_build_array(table_name, column_name, data_type, is_nullable, column_default)
-                                 ORDER BY table_name, column_name)
-                FROM information_schema.columns WHERE table_schema = 'pgqueue'),
-            'constraints', (
-                SELECT jsonb_agg(jsonb_build_array(conrelid::regclass::text, conname, pg_get_constraintdef(oid),
-                                                   convalidated)
-                                 ORDER BY conrelid::regclass::text, conname)
-                FROM pg_constraint WHERE connamespace = 'pgqueue'::regnamespace),
-            'indexes', (
-                SELECT jsonb_agg(jsonb_build_array(indexname, indexdef) ORDER BY indexname)
-                FROM pg_indexes WHERE schemaname = 'pgqueue'),
-            'functions', (
-                SELECT jsonb_agg(pg_get_functiondef(oid) ORDER BY oid::regprocedure::text)
-                FROM pg_proc WHERE pronamespace = 'pgqueue'::regnamespace),
-            'triggers', (
-                SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY tgname)
-                FROM pg_trigger WHERE NOT tgisinternal AND tgrelid::regclass::text LIKE 'pgqueue.%'),
-            'grants', (
-                SELECT jsonb_agg(jsonb_build_array(table_name, grantee, privilege_type)
-                                 ORDER BY table_name, grantee, privilege_type)
-                FROM information_schema.role_table_grants WHERE table_schema = 'pgqueue'),
-            'column_grants', (
-                SELECT jsonb_agg(jsonb_build_array(table_name, column_name, grantee, privilege_type)
-                                 ORDER BY table_name, column_name, grantee, privilege_type)
-                FROM information_schema.column_privileges WHERE table_schema = 'pgqueue'),
-            'history', (
-                SELECT jsonb_agg(jsonb_build_array(version, description, success, encode(checksum, 'hex'))
-                                 ORDER BY version)
-                FROM pgqueue.migrations)
-        )
-        "#,
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap()
-}
-
 /// Sorted, so a report's ids compare without depending on the order a batch statement returned them in.
 fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
     ids.sort();
@@ -294,14 +242,10 @@ fn test_every_migration_runs_in_a_transaction() {
 
 /// The SHA-384 of every migration a published release carried. The migrator refuses a database whose history
 /// records a different checksum for a version, so editing a released migration in place, even one of its comments,
-/// leaves every database that release migrated unable to connect: 0.2.0 did that to migration 1, and only the repair
-/// in `test_connect_repairs_a_schema_migrated_by_v0_1` undoes it. Add a migration's checksum here when a release first
+/// leaves every database that release migrated unable to connect. Add a migration's checksum here when a release first
 /// ships it, and change a released schema only through a new migration.
-const RELEASED_MIGRATION_CHECKSUMS: &[(i64, &str)] = &[
-    (1, "d840aad4810988405befc24f2c8c97bf3f43383f5d01127cdc52a01cb734981846ecf4f57ccc059a230c18d248b789c8"),
-    (2, "97aadac65a80357fc21210f24759c34b16fc88b938d3cda3e46b4d85e8c54de2cf9c19b2ed8763a1b56ae051ea8346c9"),
-    (3, "2e3c0d59e33a6377a7d5939a85819c0058cc0af0b6427e0f42c42bb3f6c898055e94be3acf4508e42abd2d9e1c837d18"),
-];
+const RELEASED_MIGRATION_CHECKSUMS: &[(i64, &str)] =
+    &[(1, "f257c6a498d5d34bdea62619732e1648fa72be144042f1b0e715427e8d75814d7f5a219f19766123ed14588038d3b25f")];
 
 #[test]
 fn test_released_migrations_keep_their_checksums() {
@@ -319,9 +263,8 @@ fn test_released_migrations_keep_their_checksums() {
     }
 }
 
-/// crates.io keeps the README each release published, so an install line left at the previous version stays wrong on
-/// the crate's page until the next release. Every dependency line names this release's minor version, and every
-/// `cargo install` this exact release, since its `pgqueue-migrate` must apply the migrations this release carries.
+/// crates.io keeps the README each release published, so a dependency line left at the previous version stays wrong on
+/// the crate's page until the next release.
 #[test]
 fn test_readme_installs_the_current_release() {
     let readme = include_str!("../../README.md");
@@ -332,12 +275,6 @@ fn test_readme_installs_the_current_release() {
     assert!(!dependencies.is_empty(), "the README shows how to depend on pgqueue");
     for line in dependencies {
         assert!(line.contains(&format!("\"{minor}\"")), "{line:?} must name version {minor}");
-    }
-
-    let installs: Vec<&str> = readme.lines().filter(|line| line.starts_with("cargo install pgqueue")).collect();
-    assert!(!installs.is_empty(), "the README shows how to install pgqueue-migrate");
-    for line in installs {
-        assert!(line.contains(&format!("--version {version} ")), "{line:?} must name version {version}");
     }
 }
 
@@ -1292,116 +1229,12 @@ async fn test_connect_migrates_an_existing_schema_without_the_database_create_pr
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}; DROP ROLE {role}"))).execute(&pool).await.unwrap();
 }
 
-/// GRANT and REVOKE by a role that holds privileges on the tables but cannot act as their owner only warn, so a
-/// migration made of them would be recorded as applied while changing nothing: an application role granted everything
-/// on a 0.2.0 schema connected first and left `pg_monitor` reading every payload for good. Migration 2 checks its own
-/// outcome, so such a role is refused and the database left as it was, for the owner to migrate.
-#[sqlx::test(migrations = false)]
-async fn test_migration_2_refuses_a_role_that_cannot_act_as_the_tables_owner(pool: PgPool) {
-    let mut first = migration_1();
-    first.create_schema("pgqueue");
-    first.run(&pool).await.unwrap();
-    let role = "pgqueue_test_app";
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP ROLE IF EXISTS {role};
-         CREATE ROLE {role} NOLOGIN;
-         GRANT ALL ON SCHEMA pgqueue TO {role};
-         GRANT ALL ON ALL TABLES IN SCHEMA pgqueue TO {role};"
-    )))
-    .execute(&pool)
-    .await
-    .unwrap();
-    let application = crate::pool_with_max(&pool, 1).await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {role}"))).execute(&application).await.unwrap();
-
-    let error = Queue::builder("postgres://unused").pool(application.clone()).connect().await.unwrap_err();
-    assert!(error.to_string().contains("must be applied as pgqueue or a role with its privileges"), "{error}");
-    application.close().await;
-    assert_eq!(applied_migrations(&pool).await, [1], "the refused migration must not be recorded");
-
-    // The owner then applies it.
-    connect_queue(pool.clone()).await.unwrap();
-    let payload =
-        sqlx::query_scalar::<_, bool>("SELECT has_column_privilege('pg_monitor', 'pgqueue.jobs', 'payload', 'SELECT')")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(!payload);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}; DROP ROLE {role}"))).execute(&pool).await.unwrap();
-}
-
-/// Only what migration 2 changes can refuse it. A default privilege another role holds for someone else, or a table
-/// PUBLIC can read, is not its to manage, and checking either refused even the schema owner it tells to apply it.
-#[sqlx::test(migrations = false)]
-async fn test_migration_2_applies_as_the_owner_whatever_grants_it_does_not_manage(pool: PgPool) {
-    let (owner, dba, reporting) = ("pgqueue_test_owner", "pgqueue_test_dba", "pgqueue_test_reporting");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP ROLE IF EXISTS {owner}, {dba}, {reporting};
-         CREATE ROLE {owner} NOLOGIN; CREATE ROLE {dba} NOLOGIN; CREATE ROLE {reporting} NOLOGIN;
-         CREATE SCHEMA pgqueue AUTHORIZATION {owner};
-         ALTER DEFAULT PRIVILEGES FOR ROLE {dba} IN SCHEMA pgqueue GRANT SELECT ON TABLES TO {reporting};"
-    )))
-    .execute(&pool)
-    .await
-    .unwrap();
-    let as_owner = crate::pool_with_max(&pool, 1).await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {owner}"))).execute(&as_owner).await.unwrap();
-    // A 0.2.0 database, migrated by its owner, whose jobs table PUBLIC can read.
-    migration_1().run(&as_owner).await.unwrap();
-    sqlx::query("GRANT SELECT ON pgqueue.jobs TO PUBLIC").execute(&as_owner).await.unwrap();
-
-    Queue::builder("postgres://unused").pool(as_owner.clone()).connect().await.unwrap();
-    as_owner.close().await;
-    assert_eq!(applied_migrations(&pool).await, crate::migration_versions());
-    let metadata = sqlx::query_scalar::<_, bool>(
-        "SELECT has_column_privilege('pg_monitor', 'pgqueue.workers', 'metadata', 'SELECT')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(!metadata, "pg_monitor's own grants were narrowed");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP OWNED BY {dba}; DROP OWNED BY {reporting}; DROP OWNED BY {owner}; DROP ROLE {owner}, {dba}, {reporting}"
-    )))
-    .execute(&pool)
-    .await
-    .unwrap();
-}
-
-/// pgqueue 0.2.0 edited migration 1 in place, so a database that 0.1.0 migrated recorded a checksum every later
-/// release refused, and lacked the column, check and page functions the edit added. Connecting repairs it to what a
-/// fresh install creates, keeps its jobs, and does so once however many processes connect at the same moment. Also
-/// verifies that connecting to the fresh reference database runs no failing statements (`xact_rollback` delta is 0).
-#[sqlx::test(migrations = false)]
-async fn test_connect_repairs_a_schema_migrated_by_v0_1(pool: PgPool) {
-    let mut v0_1 = sqlx::migrate::Migrator::new(std::path::Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/v0.1.0"
-    )))
-    .await
-    .unwrap();
-    v0_1.dangerous_set_table_name("pgqueue.migrations");
-    v0_1.create_schema("pgqueue");
-    v0_1.run(&pool).await.unwrap();
-    let recorded =
-        sqlx::query_scalar::<_, String>("SELECT encode(checksum, 'hex') FROM pgqueue.migrations WHERE version = 1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(recorded.starts_with("ad4a0842"), "the fixture must be migration 1 exactly as 0.1.0 shipped it");
-    let legacy = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO pgqueue.jobs (queue, name, payload) VALUES ('default', 'legacy', '{}') RETURNING id",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-
-    let (first, second) = tokio::join!(connect_queue(pool.clone()), connect_queue(pool.clone()));
-    let queue = first.unwrap();
-    second.unwrap();
-
-    // One connection on the fresh reference DB so every statement `connect` runs is reported by the same session
-    // `pg_stat_force_next_flush` reads from, confirming zero failed statements or rollbacks on a fresh install.
+/// PostgreSQL logs every failing statement, so a fresh install must not probe for its own schema with one.
+#[tokio::test]
+async fn test_connecting_to_a_fresh_database_runs_no_failing_statement() {
+    // One connection, so that the session that flushes its statistics is the one `connect` ran every statement on.
+    let pool =
+        PgPoolOptions::new().max_connections(1).connect(&crate::fresh_database("fresh_connect").await).await.unwrap();
     async fn rollbacks(pool: &PgPool) -> i64 {
         sqlx::query("SELECT pg_stat_force_next_flush()").execute(pool).await.unwrap();
         sqlx::query_scalar("SELECT xact_rollback FROM pg_stat_database WHERE datname = current_database()")
@@ -1409,22 +1242,12 @@ async fn test_connect_repairs_a_schema_migrated_by_v0_1(pool: PgPool) {
             .await
             .unwrap()
     }
-    let reference = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&crate::fresh_database("v0_1_repair_reference").await)
-        .await
-        .unwrap();
-    let before = rollbacks(&reference).await;
-    let reference_queue = Queue::builder("postgres://unused").pool(reference.clone()).connect().await.unwrap();
-    let after = rollbacks(&reference).await;
-    assert_eq!(after - before, 0, "connecting to a fresh database must not run a failing statement");
-    assert_eq!(applied_migrations(&reference).await, crate::migration_versions());
-    drop(reference_queue);
-    assert_eq!(schema_fingerprint(&pool).await, schema_fingerprint(&reference).await);
-    reference.close().await;
-
-    let claimed = queue.dequeue(1, Uuid::now_v7()).await.unwrap();
-    assert_eq!(claimed.iter().map(|job| (job.id, job.attempts)).collect::<Vec<_>>(), vec![(legacy, 1)]);
+    let before = rollbacks(&pool).await;
+    let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+    assert_eq!(rollbacks(&pool).await, before);
+    assert_eq!(applied_migrations(&pool).await, crate::migration_versions());
+    drop(queue);
+    pool.close().await;
 }
 
 /// The version gate is the first thing `Queue::connect` does, and refusing an

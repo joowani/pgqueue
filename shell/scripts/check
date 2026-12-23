@@ -106,10 +106,10 @@ migrations() {
 
 # Prose must fit in 120 characters: Markdown outside code blocks and tables, and full-line comments in code. A lone
 # token, such as a URL, is let through, since it cannot wrap. Perl counts characters rather than bytes, so non-ASCII
-# text such as Korean is measured correctly. Vendored files and verbatim fixtures are not ours to rewrap.
+# text such as Korean is measured correctly. Vendored files are not ours to rewrap.
 width() {
     git ls-files -z '*.md' '*.rs' '*.mjs' '*.css' '*.toml' '*.yml' '*.yaml' '*.sql' 'shell/scripts/*' \
-        ':!:*.min.css' ':!:pgqueue/tests/fixtures/**' | xargs -0 perl -e "$(cat <<'PERL'
+        ':!:*.min.css' | xargs -0 perl -e "$(cat <<'PERL'
 use strict;
 use warnings;
 my $bad = 0;
@@ -183,13 +183,14 @@ clippy() {
     cargo clippy --locked --quiet --workspace --all-targets --all-features -- -D warnings
 }
 
-# Lint each build users can get on its own, since compiling tests enables a test-only feature they never get: the
-# default one, and the one with the dashboard, which docs.rs builds too. Neither compiles the tests, so neither
-# pulls in the dev-dependency that turns the test-only feature on. Runs on push and in CI to keep commits fast.
+# Lint the default build and each optional feature on its own, since compiling tests enables a test-only feature users
+# never get. None of these compiles the tests, so none pulls in the dev-dependency that turns the test-only feature on.
+# Runs on push and in CI to keep commits fast.
 clippy_features() {
     maybe_clean_target
     cargo clippy --locked --quiet --workspace --lib --bins -- -D warnings
     cargo clippy --locked --quiet --package pgqueue --lib --features dashboard -- -D warnings
+    cargo clippy --locked --quiet --package pgqueue --lib --features opentelemetry -- -D warnings
 }
 
 if (( $# == 0 )); then

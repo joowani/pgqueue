@@ -20,12 +20,15 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod cron_success_test;
 #[path = "cron_test.rs"]
 mod cron_test;
 #[path = "dashboard_test.rs"]
 mod dashboard_test;
 #[path = "job_test.rs"]
 mod job_test;
+#[path = "log_contract_test.rs"]
+mod log_contract_test;
 #[path = "macro_pass_test.rs"]
 pub mod macro_pass_test;
 #[path = "queue_test.rs"]
@@ -34,6 +37,9 @@ mod queue_test;
 mod robustness_test;
 #[path = "stress_test.rs"]
 mod stress_test;
+#[cfg(feature = "opentelemetry")]
+#[path = "trace_test.rs"]
+mod trace_test;
 #[path = "worker_test.rs"]
 mod worker_test;
 
@@ -564,7 +570,8 @@ pub async fn record_idle_bounds(pool: &PgPool) {
              FOR EACH STATEMENT EXECUTE FUNCTION pgqueue.record_idle_bound();
          CREATE TRIGGER record_idle_bound AFTER INSERT OR UPDATE ON pgqueue.workers
              FOR EACH STATEMENT EXECUTE FUNCTION pgqueue.record_idle_bound();
-         CREATE TRIGGER record_idle_bound AFTER INSERT OR UPDATE ON pgqueue.cron_schedules
+         -- Not the stamp of a cron's success, which the worker's batched finish makes in a lone statement.
+         CREATE TRIGGER record_idle_bound AFTER INSERT OR UPDATE OF next_run_at ON pgqueue.cron_schedules
              FOR EACH STATEMENT EXECUTE FUNCTION pgqueue.record_idle_bound();
          CREATE TRIGGER record_idle_bound AFTER INSERT OR UPDATE ON pgqueue.cron_occurrences
              FOR EACH STATEMENT EXECUTE FUNCTION pgqueue.record_idle_bound();",

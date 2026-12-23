@@ -20,7 +20,7 @@ name = "pgqueue"
 workspace = true
 
 [package.metadata.docs.rs]
-features = ["dashboard"]
+features = ["dashboard", "opentelemetry"]
 
 [[test]]
 name = "integration"
@@ -36,6 +36,7 @@ dashboard = [
     "dep:tower",
     "tokio/net",
 ]
+opentelemetry = ["dep:opentelemetry", "dep:tracing-opentelemetry"]
 # Internal: exposes the raw queue protocol to this crate's own integration
 # tests. Never enable it from application code; it bypasses the Consumer and
 # Attempt guards and carries no stability guarantee. The leading underscore
@@ -53,6 +54,7 @@ hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 jiff.workspace = true
 jiff-sqlx.workspace = true
+opentelemetry = { workspace = true, optional = true }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -62,6 +64,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 tower = { workspace = true, optional = true }
 tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
@@ -70,6 +73,7 @@ uuid.workspace = true
 pgqueue = { path = ".", features = ["_test"] }
 
 # Exercise downstream feature unification: JSON numbers can then exceed PostgreSQL's numeric range.
+opentelemetry_sdk.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "test-util"] }
 tracing-subscriber.workspace = true

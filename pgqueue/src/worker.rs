@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::Error;
 #[cfg(feature = "dashboard")]
 use crate::dashboard::{
     DashboardRuntime, DashboardServer, DashboardServerConfig, bind_dashboard, wait_for_dashboard_exit,
@@ -32,6 +31,7 @@ use crate::job::{
 };
 use crate::queue::{Queue, QueueCounters};
 use crate::sweeper::SweepOperations;
+use crate::{Error, trace};
 
 const WORKER_INFO_TTL_MULTIPLIER: u32 = 3;
 const HARD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1558,7 +1558,7 @@ async fn finish_worker_validated(
     error: Option<&str>,
     bound: FinalizeMode,
 ) -> Result<bool, Error> {
-    if !matches!(bound, FinalizeMode::First | FinalizeMode::Bounded { batched: true, .. }) {
+    if !matches!(bound, FinalizeMode::First { .. } | FinalizeMode::Bounded { batched: true, .. }) {
         return inner.database.finish_validated(job, status, result, error, bound).await;
     }
     // Serialize outside the finalizer mutex so large payloads never block concurrent finishers.
@@ -3092,7 +3092,7 @@ mod worker_intake_tests {
                 &WorkerAttemptResult::Cancelled,
                 &reason,
                 &CancellationToken::new(),
-                FinalizeMode::First,
+                FinalizeMode::First { hurried: false },
             )
             .await
             .unwrap();
@@ -3600,6 +3600,7 @@ fn shutdown_write(inner: &WorkerInner, at: tokio::time::Instant, pending: usize)
         lock_limit: shutdown_lock_limit(inner, pending),
         stopping: true,
         batched: false,
+        hurried: true,
     }
 }
 
@@ -3786,7 +3787,7 @@ async fn next_job(inner: &Arc<WorkerInner>, intake: &WorkerIntake, stop: &Cancel
 /// the run.
 async fn process(
     inner: &Arc<WorkerInner>,
-    job: JobRow,
+    mut job: JobRow,
     cooperative_shutdown: &CancellationToken,
     force_shutdown: &CancellationToken,
 ) -> Result<(), Error> {
@@ -3806,6 +3807,8 @@ async fn process(
     );
     let _guard = WorkerInflightJobGuard { inflight: &inner.inflight, key, finished };
 
+    // The handler sees the `meta` its caller passed, so one that decodes it strictly still can.
+    let enqueued_in = trace::take(&mut job.meta);
     // The context owns the dequeue snapshot outright — the row is moved in,
     // never cloned — and the handler decodes its payload from that snapshot by
     // reference, so an attempt costs zero payload copies however large the
@@ -3817,6 +3820,8 @@ async fn process(
     // running — a shutdown requeue, a bounce — is not an attempt. `claim` is
     // the raw counter: what every guard fences this attempt on, half of its
     // in-flight `key`, and what the abort loop's warnings name it by.
+    //
+    // The span's name and its `job.name` are a public contract; see the `job failed` line below.
     let span = tracing::info_span!(
         "job.run",
         job.name = %job.name,
@@ -3825,6 +3830,9 @@ async fn process(
         claim = job.attempts,
         queue = %inner.queue.name(),
     );
+    if let Some(saved) = &enqueued_in {
+        trace::link(&span, saved);
+    }
 
     async {
         let end = run_attempt(inner, job, &ctx, &force).await;
@@ -3847,6 +3855,8 @@ async fn process(
             WorkerProcessResult::RetriedElsewhere(e) => {
                 tracing::warn!(error = %e, "job attempt failed; already requeued elsewhere")
             }
+            // Public contract, with the `job.run` span and its `job.name`: production alerts match this line exactly;
+            // see `tests/log_contract_test.rs`.
             WorkerProcessResult::Failed(e) => tracing::error!(error = %e, "job failed"),
             WorkerProcessResult::Aborted(e) => tracing::warn!(error = %e, "job aborted"),
             WorkerProcessResult::AbortedElsewhere(e) => tracing::warn!(error = %e, "job aborted elsewhere"),
@@ -4055,7 +4065,7 @@ async fn finalize(
         let stopping = forced || cooperative_shutdown.is_cancelled();
         let first = failing_since.is_none() && !forced;
         let bound = if first && !stopping {
-            FinalizeMode::First
+            FinalizeMode::First { hurried: inner.burst }
         } else {
             let grace_left = inner.shutdown_grace_deadline.get().map(|at| at.saturating_duration_since(now));
             let lock_limit = if stopping && grace_left.is_none_or(|left| left <= shutdown_write) {
@@ -4073,6 +4083,7 @@ async fn finalize(
                 // Attempts that end together as the worker stops share their writes, as they do before. One at a time,
                 // hundreds behind a small pool outlasted the shutdown, and finished jobs were left `running`.
                 batched: first,
+                hurried: stopping || inner.burst,
             }
         };
         let attempt = try_finalize(inner, job, &end, abort_reason, cooperative_shutdown, bound);
@@ -4942,6 +4953,7 @@ async fn schedule_crons_once(
             Ok(DatabaseCronScheduleResult::Published { id, occurrence }) => {
                 advance_again |= through.is_some();
                 holder_warned.remove(&entry.dedupe_key);
+                // Public contract: production alerts match this line exactly; see `tests/log_contract_test.rs`.
                 tracing::info!(
                     cron = %entry.template.name,
                     job.id = %id,

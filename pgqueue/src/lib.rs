@@ -101,6 +101,7 @@ mod database;
 mod job;
 mod queue;
 mod sweeper;
+mod trace;
 mod worker;
 
 #[cfg(feature = "dashboard")]
@@ -115,7 +116,7 @@ pub use job::{
     JobCursor, JobDefinition, JobError, JobErrorKind, JobFilter, JobHandle, JobRetention, JobRetryBackoff, JobRow,
     JobState, JobStatus, JobType, MAX_ENQUEUE_BATCH_BYTES, MAX_ENQUEUE_BATCH_JOBS,
 };
-pub use queue::{Attempt, Consumer, Queue, QueueBuilder, QueueCounts, QueueStats};
+pub use queue::{Attempt, Consumer, CronScheduleInfo, Queue, QueueBuilder, QueueCounts, QueueStats};
 pub use sweeper::{SweepOperations, Sweeper, SweeperReport};
 pub use worker::{
     Worker, WorkerBuilder, WorkerComponent, WorkerCursor, WorkerFilter, WorkerHealth, WorkerHealthFailure,

@@ -7,7 +7,9 @@ Async and cron jobs for Rust, backed by PostgreSQL 18+.
 - Turn async functions into background jobs with `#[pgqueue::job]`.
 - Schedule cron jobs with `#[pgqueue::cron]`.
 - Retry, delay, prioritize, deduplicate, batch, and wait for jobs.
+- See when each cron job last succeeded and when its next success is due.
 - View queues, workers, and jobs in the built-in dashboard.
+- Link the trace of each job to the request that enqueued it.
 
 ## Requirements
 
@@ -23,7 +25,7 @@ Add PGQueue to an application with:
 ```toml
 [dependencies]
 anyhow = "1"
-pgqueue = "0.4"
+pgqueue = "0.5"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -124,10 +126,8 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-`Queue::connect` applies database migrations, which needs permission to create or update the `pgqueue` schema. A
-migration that alters a table also needs a moment when no other transaction holds it, so upgrade outside long
-transactions such as a `pg_dump`. Every worker on a queue must register every job. Use separate queues for workers with
-different jobs.
+`Queue::connect` sets up the `pgqueue` schema in the database, so its role must be allowed to create it. Every worker on
+a queue must register every job. Use separate queues for workers with different jobs.
 
 `Queue::enqueue_in` and `Queue::enqueue_batch_in` publish inside your own transaction, which holds each dedupe key's
 lock until it ends. Every such lock takes an entry of PostgreSQL's lock table, which all sessions on the server share,
@@ -216,12 +216,69 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+### Noticing a Cron That Stopped Succeeding
+
+PGQueue records when a run of each cron last succeeded and keeps it after the job itself is deleted.
+`Queue::cron_schedules` lists a queue's crons with that time and when the next success is due. Poll it to alert on a
+cron whose runs fail, are skipped, or are never scheduled. This example also needs `jiff = "1.1"` in `[dependencies]`:
+
+```rust
+use std::time::Duration;
+
+use pgqueue::Queue;
+
+async fn report_overdue_crons(queue: &Queue) -> anyhow::Result<()> {
+    // The next success is due when its run is scheduled, so allow for the time a run waits, takes, and retries.
+    let grace = Duration::from_secs(30 * 60);
+    for cron in queue.cron_schedules().await? {
+        if jiff::Timestamp::now() > cron.next_success_due_at + grace {
+            println!("{} is overdue; last success: {:?}", cron.name, cron.last_success_at);
+        }
+    }
+    Ok(())
+}
+```
+
+`next_success_due_at` is the first occurrence after the last success. For a cron that was just added or given a new
+expression, it is the first occurrence after that instead, so neither makes a cron overdue at once.
+
+- A cron removed from the code stays listed, and becomes overdue, until you call `Queue::remove_cron_schedule`.
+- A failed run retried with `Queue::retry_job` counts once it succeeds, if exactly one cron still has the job,
+  expression, payload, and `meta` it runs with. A job enqueued directly does not count.
+- If another transaction keeps the cron's row in `pgqueue.cron_schedules` locked, a worker that is stopping, a burst
+  worker, or a run retried with `Queue::retry_job` does not wait for it. The run finishes, PGQueue logs a warning that
+  its success was not recorded, and the cron can look overdue until its next success.
+- The role that polls needs `SELECT` on `pgqueue.cron_schedules`. The role that runs cron jobs needs `SELECT` and
+  `UPDATE` on it, which scheduling them already takes. Without both, jobs still finish, but their success is not
+  recorded.
+
+## Tracing
+
+Each attempt runs inside a `job.run` span of the [`tracing`](https://docs.rs/tracing) crate. To find the request that
+enqueued a job from the job's trace, enable the `opentelemetry` feature in both the processes that enqueue and the ones
+that run jobs:
+
+```toml
+pgqueue = { version = "0.5", features = ["opentelemetry"] }
+```
+
+Every enqueue then saves the current span's W3C trace context with the job, and every attempt adds it to its `job.run`
+span as a span link. It is a link and not a parent because a job can run long after the request and more than once. The
+feature uses `opentelemetry` 0.33 and `tracing-opentelemetry` 0.34. The application must use the same versions, or
+PGQueue does not see its spans. It must also install a `tracing_opentelemetry` layer with a tracer in its subscriber, as
+it does to export spans, since without one there is no trace context to save.
+
+- The context is stored under the reserved key `pgqueue:trace` in the job's `meta`. Handlers do not see the key, but
+  `Queue::fetch_job`, `Queue::jobs_page`, the dashboard, and custom consumers do.
+- A job whose `meta` is not a JSON object, or has no room left under the size limit, is enqueued without a context.
+- A deduplicated enqueue keeps the first caller's context. Cron jobs have none.
+
 ## Dashboard
 
 Enable the `dashboard` feature to use the built-in web dashboard:
 
 ```toml
-pgqueue = { version = "0.4", features = ["dashboard"] }
+pgqueue = { version = "0.5", features = ["dashboard"] }
 ```
 
 The dashboard shows your queues, workers, and jobs. Run it as a standalone server behind a reverse proxy:
@@ -261,24 +318,3 @@ per client, and reads each client's address from the entries those proxies appen
 connection's address instead, which behind a proxy is the proxy's for every request, so a flood of wrong passwords from
 anywhere locks everyone out, the operator included. Keep `0` for a dashboard that clients can connect to directly,
 since they can write anything into the header.
-
-## Upgrading
-
-Upgrade every process that shares a database at the same time. When a release adds migrations, the first of its
-processes to connect applies them, and from then on processes of older releases refuse to connect to that database, so
-roll back by restoring the database rather than by redeploying the older release. When the application connects as a
-more restricted role, apply migrations as the owner of the `pgqueue` schema with the `pgqueue-migrate` command of the
-same release, since the command applies every migration it carries:
-
-```sh
-cargo install pgqueue --version 0.4.0 --locked
-DATABASE_URL=postgres://schema_owner@localhost/app pgqueue-migrate
-```
-
-0.4 adds migration 3 with single-round-trip `SECURITY INVOKER` PL/pgSQL routines (`enqueue_keyed`, `enqueue_keyless`,
-`lock_and_read_dedupe_holders`, `finish_batch`, and `job_outcome`) for enqueues, batched worker finalization, and waiter
-outcome reads.
-
-0.3 narrows what PostgreSQL's built-in `pg_monitor` role can read: still queue depth, worker leases and cron schedules,
-but no longer job payloads, results, errors, metadata or dedupe keys. It also repairs, on connect, a database that 0.1
-migrated, which 0.2 refused to connect to.

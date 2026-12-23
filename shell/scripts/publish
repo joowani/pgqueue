@@ -48,8 +48,8 @@ fi
 user_agent="pgqueue release workflow (https://github.com/joowani/pgqueue)"
 
 # A released migration can never change. The migrator refuses a database whose history records another checksum for a
-# version, so editing one in place leaves every database that release migrated unable to connect, as 0.2.0's edit of
-# migration 1 did to databases 0.1.0 had migrated. The latest release carries every migration released so far.
+# version, so editing one in place leaves every database that release migrated unable to connect. The latest release
+# carries every migration released so far. 0.5.0 started them over, so those of 0.4 have nothing to be compared with.
 # An answer this cannot read stops the release rather than skipping the comparison.
 released="$(curl --silent --show-error --fail --user-agent "$user_agent" "https://crates.io/api/v1/crates/pgqueue" |
     sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p')"
@@ -61,12 +61,14 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 curl --silent --show-error --fail --location --user-agent "$user_agent" \
     "https://static.crates.io/crates/pgqueue/pgqueue-$released.crate" | tar -xzf - -C "$scratch"
-for path in "$scratch/pgqueue-$released"/migrations/*.sql; do
-    if ! cmp -s "$path" "pgqueue/migrations/${path##*/}"; then
-        echo "pgqueue/migrations/${path##*/} differs from pgqueue $released; add a new migration instead" >&2
-        exit 1
-    fi
-done
+if [[ $released != 0.4.* ]]; then
+    for path in "$scratch/pgqueue-$released"/migrations/*.sql; do
+        if ! cmp -s "$path" "pgqueue/migrations/${path##*/}"; then
+            echo "pgqueue/migrations/${path##*/} differs from pgqueue $released; add a new migration instead" >&2
+            exit 1
+        fi
+    done
+fi
 
 # A migration the latest release lacks makes this release breaking: processes of any older release refuse a database
 # it migrated, so a fleet mid-deploy stops connecting. It must not reach `pgqueue = "x.y"` users through `cargo update`,

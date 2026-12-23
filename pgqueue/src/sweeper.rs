@@ -747,6 +747,8 @@ impl Sweeper {
         let retried = database.retry_swept_abandoned_batch(&retryable).await?;
         let aborted = database.abort_stuck_abandoned_batch(&terminal).await?;
         for (id, retried) in retried.iter().map(|id| (id, true)).chain(aborted.iter().map(|id| (id, false))) {
+            // Public contract: production alerts match this line exactly; see `tests/log_contract_test.rs`.
+            // `job.name` and the boolean `retried` are part of it.
             tracing::warn!(
                 job.id = %id, job.name = names.get(id).copied().unwrap_or_default(),
                 queue = %database.name(), retried, "swept stuck job"

@@ -7,5 +7,4 @@ export DATABASE_URL="${DATABASE_URL:-postgres://pgqueue:pgqueue@localhost:${PGQU
 
 docker compose up -d --wait postgres
 
-# Use the library's migration path so databases created by 0.1.0 receive its legacy schema repair too.
 cargo run --locked --quiet --bin pgqueue-migrate

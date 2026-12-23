@@ -15,15 +15,17 @@ use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions, PgTypeInfo, PgValueRef
 use sqlx::{ConnectOptions, Connection, Decode, Postgres, Transaction, Type};
 use uuid::Uuid;
 
-use crate::Error;
 use crate::job::{
     CronMisfirePolicy, JobCronEntry, JobCursor, JobRequest, JobRetentions, JobRetryBackoff, JobRow, JobStatus,
-    duration_to_ms, duration_to_ms_checked, truncate_stored_error, validate_duration, validate_json_document,
-    validate_nonzero_duration,
+    duration_to_ms, duration_to_ms_checked, parse_cron, truncate_stored_error, validate_duration,
+    validate_json_document, validate_nonzero_duration,
 };
-use crate::queue::{ListenerProbe, ListenerReconnect, QueueCounters, QueueCounts, QueueNotifyListener, QueueStats};
+use crate::queue::{
+    CronScheduleInfo, ListenerProbe, ListenerReconnect, QueueCounters, QueueCounts, QueueNotifyListener, QueueStats,
+};
 use crate::sweeper::{SWEPT, Sweeper, swept_marker};
 use crate::worker::{WorkerCursor, WorkerInfo};
+use crate::{Error, trace};
 
 /// SQLx decoder for nullable PostgreSQL `timestamptz` values.
 ///
@@ -78,122 +80,7 @@ struct DatabaseServer {
 
 enum MigrationStatus {
     Current,
-    /// Something is left to apply. `repair_v0_1` says the history records version 1 as pgqueue 0.1.0 shipped it, so
-    /// [`repair_v0_1_schema`] must run before the migrator, which would otherwise refuse that version as changed.
-    Pending {
-        repair_v0_1: bool,
-    },
-}
-
-/// SHA-384 of migration 1 as pgqueue 0.1.0 shipped it.
-///
-/// 0.2.0 edited that migration in place instead of adding a second one: it added `jobs.refunds` with its range check
-/// and rewrote the two dashboard page functions. A database that 0.1.0 migrated therefore lacks all three, and its
-/// history records this checksum, which the migrator refuses as a changed migration. Connecting failed with
-/// `VersionMismatch(1)` in either direction between the two releases, and dropping the schema to get past it threw
-/// away every job. [`repair_v0_1_schema`] brings such a database to what migration 1 creates today instead.
-const V0_1_MIGRATION_1_CHECKSUM: [u8; 48] = [
-    0xad, 0x4a, 0x08, 0x42, 0x5e, 0x3c, 0xf5, 0x80, 0x0f, 0xd2, 0xea, 0xf2, 0x52, 0x12, 0xf6, 0xc7, 0xd4, 0xaf, 0xae,
-    0x0b, 0x44, 0xfd, 0x33, 0x1c, 0x9a, 0x84, 0x83, 0x46, 0x74, 0x61, 0x79, 0xbf, 0x67, 0xfa, 0xcc, 0x06, 0x83, 0x73,
-    0xd1, 0x22, 0x32, 0x2f, 0x88, 0xbd, 0xf4, 0x1d, 0x72, 0x6b,
-];
-
-/// What 0.2.0's in-place edit added to migration 1, in the same definitions `0001_migration.sql` carries. A released
-/// migration can no longer change, which a test pins, so this copy cannot drift from it, and another test compares a
-/// repaired schema with a fresh one. Every statement is idempotent, and the column's constant default makes adding it
-/// a catalog change rather than a rewrite of the table. Adding the range check does read every row, though, under the
-/// `ACCESS EXCLUSIVE` lock the column took, so a large 0.1.0 table stalls the queue for that one scan as it upgrades.
-const V0_1_REPAIR_SQL: &str = r#"
-ALTER TABLE pgqueue.jobs ADD COLUMN IF NOT EXISTS refunds integer NOT NULL DEFAULT 0;
-ALTER TABLE pgqueue.jobs DROP CONSTRAINT IF EXISTS jobs_refunds_range_check;
-ALTER TABLE pgqueue.jobs ADD CONSTRAINT jobs_refunds_range_check CHECK (refunds BETWEEN 0 AND attempts);
-
-CREATE OR REPLACE FUNCTION pgqueue.job_page_keys(
-    p_queue     text,
-    p_kind      text,
-    p_statuses  text[],
-    p_cursor_at timestamptz,
-    p_cursor_id uuid,
-    p_limit     bigint
-)
-RETURNS TABLE (enqueued_at timestamptz, id uuid)
-LANGUAGE sql
-STABLE
-AS $$
-    SELECT candidate.enqueued_at, candidate.id
-    FROM unnest(p_statuses) AS requested(status)
-    CROSS JOIN LATERAL (
-        SELECT j.enqueued_at, j.id
-        FROM pgqueue.jobs j
-        WHERE j.queue = p_queue
-          AND j.kind = p_kind
-          AND j.status = requested.status
-          AND (j.enqueued_at, j.id) < (COALESCE(p_cursor_at, 'infinity'),
-                                       COALESCE(p_cursor_id, '00000000-0000-0000-0000-000000000000'))
-        ORDER BY j.enqueued_at DESC, j.id DESC
-        LIMIT p_limit
-    ) candidate
-$$;
-
-CREATE OR REPLACE FUNCTION pgqueue.job_page_keys_by_name(
-    p_queue     text,
-    p_kind      text,
-    p_statuses  text[],
-    p_name      text,
-    p_cursor_at timestamptz,
-    p_cursor_id uuid,
-    p_limit     bigint
-)
-RETURNS TABLE (enqueued_at timestamptz, id uuid)
-LANGUAGE sql
-STABLE
-AS $$
-    SELECT candidate.enqueued_at, candidate.id
-    FROM unnest(p_statuses) AS requested(status)
-    CROSS JOIN LATERAL (
-        SELECT j.enqueued_at, j.id
-        FROM pgqueue.jobs j
-        WHERE j.queue = p_queue
-          AND j.kind = p_kind
-          AND j.name = p_name
-          AND j.status = requested.status
-          AND (j.enqueued_at, j.id) < (COALESCE(p_cursor_at, 'infinity'),
-                                       COALESCE(p_cursor_id, '00000000-0000-0000-0000-000000000000'))
-        ORDER BY j.enqueued_at DESC, j.id DESC
-        LIMIT p_limit
-    ) candidate
-$$;
-"#;
-
-/// Repairs a database that pgqueue 0.1.0 migrated (see [`V0_1_MIGRATION_1_CHECKSUM`]): applies what 0.2.0 added to
-/// migration 1 and records migration 1's current checksum, in one transaction, so the database then reads as one the
-/// current release created. It repairs in place rather than through a new migration because it brings the database to
-/// what migration 1 itself already creates: a database that never ran 0.1.0 has nothing to repair, and its history is
-/// left exactly as it was.
-///
-/// The caller holds the migrator's advisory lock and bounds this connection's lock waits, as for any migration. The
-/// recorded checksum is read again under a row lock, so a repair that another process already committed, or a retry
-/// after a refused lock, changes nothing.
-async fn repair_v0_1_schema(connection: &mut PgConnection) -> Result<(), sqlx::migrate::MigrateError> {
-    let current = MIGRATOR
-        .iter()
-        .find(|migration| migration.version == 1 && !migration.migration_type.is_down_migration())
-        .map(|migration| migration.checksum.to_vec())
-        .ok_or(sqlx::migrate::MigrateError::VersionMissing(1))?;
-    let mut transaction = connection.begin().await?;
-    let recorded =
-        sqlx::query_scalar::<_, Vec<u8>>("SELECT checksum FROM pgqueue.migrations WHERE version = 1 FOR UPDATE")
-            .fetch_optional(&mut *transaction)
-            .await?;
-    if recorded.as_deref() == Some(V0_1_MIGRATION_1_CHECKSUM.as_slice()) {
-        sqlx::raw_sql(V0_1_REPAIR_SQL).execute(&mut *transaction).await?;
-        sqlx::query("UPDATE pgqueue.migrations SET checksum = $1 WHERE version = 1")
-            .bind(current)
-            .execute(&mut *transaction)
-            .await?;
-    }
-    transaction.commit().await?;
-    Ok(())
+    Pending,
 }
 
 /// Reads the migration history, or `None` where there is none yet.
@@ -228,7 +115,7 @@ async fn find_applied_migrations(connection: &mut PgConnection) -> Result<Option
 
 async fn find_migration_status(connection: &mut PgConnection) -> Result<MigrationStatus, Error> {
     let Some(applied) = find_applied_migrations(connection).await? else {
-        return Ok(MigrationStatus::Pending { repair_v0_1: false });
+        return Ok(MigrationStatus::Pending);
     };
 
     for row in &applied {
@@ -239,7 +126,6 @@ async fn find_migration_status(connection: &mut PgConnection) -> Result<Migratio
 
     let expected =
         MIGRATOR.iter().filter(|migration| !migration.migration_type.is_down_migration()).collect::<Vec<_>>();
-    let mut repair_v0_1 = false;
     for (index, row) in applied.iter().enumerate() {
         let Some(migration) = expected.get(index) else {
             return Err(Error::Migration(sqlx::migrate::MigrateError::VersionMissing(row.version)));
@@ -254,18 +140,10 @@ async fn find_migration_status(connection: &mut PgConnection) -> Result<Migratio
             )));
         }
         if migration.checksum.as_ref() != row.checksum.as_slice() {
-            if row.version == 1 && row.checksum.as_slice() == V0_1_MIGRATION_1_CHECKSUM.as_slice() {
-                repair_v0_1 = true;
-                continue;
-            }
             return Err(Error::Migration(sqlx::migrate::MigrateError::VersionMismatch(row.version)));
         }
     }
-    if applied.len() == expected.len() && !repair_v0_1 {
-        Ok(MigrationStatus::Current)
-    } else {
-        Ok(MigrationStatus::Pending { repair_v0_1 })
-    }
+    Ok(if applied.len() == expected.len() { MigrationStatus::Current } else { MigrationStatus::Pending })
 }
 
 /// Begins every transaction the queue owns, and in the same round trip tells the server to end the session if the
@@ -738,13 +616,9 @@ fn is_lock_timeout(error: &sqlx::migrate::MigrateError) -> bool {
 /// caller holds the migrator's advisory lock across all of them, so a second
 /// replica waits on that lock rather than adding its own queued request for the
 /// table. Returns the last refusal once no attempt fits before `deadline`.
-///
-/// `repair_v0_1` runs [`repair_v0_1_schema`] at the start of each attempt, under the same bound, so its DDL waits no
-/// longer than a migration's would; it is idempotent, so an attempt refused after it committed repeats nothing.
 async fn run_migrations_until(
     connection: &mut PgConnection,
     deadline: tokio::time::Instant,
-    repair_v0_1: bool,
 ) -> Result<(), sqlx::migrate::MigrateError> {
     // The status was rechecked while this connection held SQLx's migration
     // lock, so the migrator must not acquire the same session lock again.
@@ -769,12 +643,7 @@ async fn run_migrations_until(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let attempt = migration_attempt_lock_timeout(remaining, deadlock_timeout);
         set_lock_timeout(connection, &format!("{}ms", attempt.as_millis())).await?;
-        let repaired = if repair_v0_1 { repair_v0_1_schema(connection).await } else { Ok(()) };
-        let result = match repaired {
-            Ok(()) => migrator.run_direct(None, &mut *connection, false).await,
-            Err(error) => Err(error),
-        };
-        let refused = match result {
+        let refused = match migrator.run_direct(None, &mut *connection, false).await {
             Err(error) if is_lock_timeout(&error) => error,
             result => return result,
         };
@@ -811,7 +680,7 @@ async fn ensure_migrations(pool: &PgPool, lock_timeout: Duration) -> Result<(), 
             connection.disarm();
             return Ok(());
         }
-        Ok(MigrationStatus::Pending { .. }) => {}
+        Ok(MigrationStatus::Pending) => {}
         Err(error) => {
             if set_lock_timeout(connection.connection(), &previous_lock_timeout).await.is_ok() {
                 connection.disarm();
@@ -827,14 +696,14 @@ async fn ensure_migrations(pool: &PgPool, lock_timeout: Duration) -> Result<(), 
         return Err(Error::Migration(error));
     }
 
-    let repair_v0_1 = match find_migration_status(connection.connection()).await {
+    match find_migration_status(connection.connection()).await {
         Ok(MigrationStatus::Current) => {
             connection.connection().unlock().await?;
             set_lock_timeout(connection.connection(), &previous_lock_timeout).await?;
             connection.disarm();
             return Ok(());
         }
-        Ok(MigrationStatus::Pending { repair_v0_1 }) => repair_v0_1,
+        Ok(MigrationStatus::Pending) => {}
         Err(error) => {
             let unlocked = connection.connection().unlock().await.is_ok();
             let restored = set_lock_timeout(connection.connection(), &previous_lock_timeout).await.is_ok();
@@ -843,9 +712,9 @@ async fn ensure_migrations(pool: &PgPool, lock_timeout: Duration) -> Result<(), 
             }
             return Err(error);
         }
-    };
+    }
 
-    let result = run_migrations_until(connection.connection(), deadline, repair_v0_1).await;
+    let result = run_migrations_until(connection.connection(), deadline).await;
     if let Err(error) = result {
         let unlocked = connection.connection().unlock().await.is_ok();
         let restored = set_lock_timeout(connection.connection(), &previous_lock_timeout).await.is_ok();
@@ -1354,6 +1223,21 @@ struct AbortResult {
     status: String,
 }
 
+/// A row of `pgqueue.cron_schedules` as [`Database::cron_schedules`] reads it.
+#[derive(sqlx::FromRow)]
+struct StoredCron {
+    name: String,
+    dedupe_key: String,
+    expression: String,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    next_run_at: Timestamp,
+    #[sqlx(try_from = "OptionalTimestamp")]
+    last_success_at: Option<Timestamp>,
+    /// The last success, or when the present expression began to count if that is later.
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    counted_from: Timestamp,
+}
+
 #[derive(sqlx::FromRow)]
 struct FinishResult {
     finished: bool,
@@ -1677,7 +1561,9 @@ pub(crate) struct WriteDeadline {
 #[derive(Clone, Copy)]
 pub(crate) enum FinalizeMode {
     Consumer,
-    First,
+    First {
+        hurried: bool,
+    },
     /// `stopping` is as in [`FinalizeMode::own_bound`]. A finish that may still go out in a batch, which waits for no
     /// row, is `batched`; see `worker::finish_worker_validated`.
     Bounded {
@@ -1685,6 +1571,7 @@ pub(crate) enum FinalizeMode {
         lock_limit: Duration,
         stopping: bool,
         batched: bool,
+        hurried: bool,
     },
 }
 
@@ -1693,10 +1580,15 @@ impl FinalizeMode {
     /// [`stopping_commit_bound!`], and `None` for neither.
     fn own_bound(self) -> Option<bool> {
         match self {
-            Self::First => Some(true),
+            Self::First { .. } => Some(true),
             Self::Bounded { stopping: true, .. } => Some(false),
             Self::Consumer | Self::Bounded { .. } => None,
         }
+    }
+
+    /// Whether the worker will soon give up on the outcome, since it is stopping or a burst.
+    fn hurried(self) -> bool {
+        matches!(self, Self::First { hurried: true } | Self::Bounded { hurried: true, .. })
     }
 }
 
@@ -2082,6 +1974,26 @@ mod lock_wait_bound_tests {
         .unwrap();
         assert!(retired);
         shared.close().await;
+    }
+
+    /// The occurrence a cron's cursor was computed for is the first one it can miss, however much later the row is
+    /// written. Counted from the write, a run due in between could fail with nothing reported overdue.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_cron_counts_from_the_time_its_cursor_was_computed_for(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let read = queue.database().now().await.unwrap() - SignedDuration::from_hours(3);
+        for (revision, expression) in [(1, "0 * * * *"), (2, "30 * * * *")] {
+            let entry = JobCronEntry::with_options(
+                expression,
+                JobRequest::new("counted", serde_json::json!({})),
+                crate::CronOptions { revision, misfire: CronMisfirePolicy::FireOnce },
+            )
+            .unwrap();
+            queue.database().reconcile_cron(&entry, read, None).await.unwrap();
+            let cron = queue.cron_schedules().await.unwrap().remove(0);
+            assert_eq!(cron.next_run_at, entry.next_occurrence(read).unwrap());
+            assert_eq!(cron.next_success_due_at, cron.next_run_at, "{expression}");
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -2651,7 +2563,7 @@ impl Database {
     /// deadline, reported as [`Error::WaitTimeout`].
     pub(crate) async fn enqueue_raw_delayed_with_id(
         &self,
-        job: JobRequest,
+        mut job: JobRequest,
         delay: Option<Duration>,
         awaited: bool,
         deadline: Option<tokio::time::Instant>,
@@ -2663,6 +2575,7 @@ impl Database {
         // path answered `Error::Config`, so a permanently invalid job looked
         // retryable purely because it carried a dedupe key.
         validate_enqueue(&job, delay)?;
+        trace::save(&mut job.meta, trace::current().as_ref());
         let bound_waits = awaited || deadline.is_some();
         if !bound_waits {
             // Autocommit, not an explicit transaction: one statement needs no
@@ -2849,10 +2762,11 @@ impl Database {
     pub(crate) async fn enqueue_raw_delayed_in_result(
         &self,
         transaction: &mut sqlx::PgTransaction<'_>,
-        job: JobRequest,
+        mut job: JobRequest,
         delay: Option<Duration>,
     ) -> Result<DatabaseEnqueueResult, Error> {
         validate_enqueue(&job, delay)?;
+        trace::save(&mut job.meta, trace::current().as_ref());
         self.call_enqueue(&job, delay, false, None, None, &mut **transaction).await
     }
 
@@ -3154,9 +3068,9 @@ impl Database {
             r#"
             INSERT INTO pgqueue.cron_schedules AS stored (
                 queue, dedupe_key, name, expression, definition, revision,
-                misfire_policy, grace_ms, next_run_at
+                misfire_policy, grace_ms, next_run_at, tracked_since
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (queue, dedupe_key) DO UPDATE SET
                 name = EXCLUDED.name,
                 expression = EXCLUDED.expression,
@@ -3168,6 +3082,10 @@ impl Database {
                     WHEN stored.expression = EXCLUDED.expression
                     THEN LEAST(stored.next_run_at, EXCLUDED.next_run_at)
                     ELSE EXCLUDED.next_run_at
+                END,
+                tracked_since = CASE
+                    WHEN stored.expression = EXCLUDED.expression THEN stored.tracked_since
+                    ELSE EXCLUDED.tracked_since
                 END,
                 updated_at = now()
             WHERE stored.revision < EXCLUDED.revision
@@ -3188,6 +3106,8 @@ impl Database {
         .bind(policy)
         .bind(grace_ms)
         .bind(next_run_at.to_sqlx())
+        // Not the time of this write, which could be past `next_run_at` and leave that run out of what is due.
+        .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await
         .map_err(Error::from);
@@ -3243,6 +3163,34 @@ impl Database {
             )));
         }
         Ok(DatabaseCronAuthority::Active)
+    }
+
+    pub(crate) async fn cron_schedules(&self) -> Result<Vec<CronScheduleInfo>, Error> {
+        let rows = sqlx::query_as::<_, StoredCron>(
+            "SELECT name, dedupe_key, expression, next_run_at, last_success_at,
+                    GREATEST(last_success_at, tracked_since) AS counted_from
+             FROM pgqueue.cron_schedules
+             WHERE queue = $1
+             ORDER BY name, dedupe_key",
+        )
+        .bind(&self.name)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let next_success_due_at = parse_cron(&row.expression)
+                    .and_then(|cron| cron.next_occurrence(row.counted_from))
+                    .map_err(|error| Error::Config(format!("stored cron {:?}: {error}", row.dedupe_key)))?;
+                Ok(CronScheduleInfo {
+                    name: row.name,
+                    dedupe_key: row.dedupe_key,
+                    expression: row.expression,
+                    next_run_at: row.next_run_at,
+                    last_success_at: row.last_success_at,
+                    next_success_due_at,
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn remove_cron_schedule(&self, dedupe_key: &str) -> Result<bool, Error> {
@@ -4832,6 +4780,7 @@ impl Database {
         unreadable: &[UnreadableClaim],
     ) -> Result<(), sqlx::Error> {
         for claim in unreadable {
+            // Public contract: production alerts match this line exactly; see `tests/log_contract_test.rs`.
             tracing::warn!(
                 queue = %self.name,
                 job.id = %claim.id,
@@ -5036,7 +4985,7 @@ impl Database {
         self.ensure_owns(job)?;
         validate_finalization(result, error)?;
         let error = error.map(truncate_stored_error);
-        self.finish_with_guards(AttemptGuard::from(job), status, result, error.as_deref(), deadline).await
+        self.finish_with_guards(job, status, result, error.as_deref(), deadline).await
     }
 
     /// [`Database::finish`] for a worker result that was already validated by `validate_json_document`.
@@ -5051,7 +5000,7 @@ impl Database {
         self.ensure_owns(job)?;
         validate_finalization(None, error)?;
         let error = error.map(truncate_stored_error);
-        self.finish_with_guards(AttemptGuard::from(job), status, result, error.as_deref(), deadline).await
+        self.finish_with_guards(job, status, result, error.as_deref(), deadline).await
     }
 
     /// Finishes a batch of validated worker attempts in one statement under `SKIP LOCKED`, returning the
@@ -5315,7 +5264,7 @@ impl Database {
 
     async fn finish_with_guards(
         &self,
-        attempt: AttemptGuard,
+        job: &JobRow,
         status: JobStatus,
         result: Option<&Value>,
         error: Option<&str>,
@@ -5323,6 +5272,22 @@ impl Database {
     ) -> Result<bool, Error> {
         if !status.is_terminal() {
             return Err(Error::Config("finish requires a terminal job status".into()));
+        }
+        let attempt = AttemptGuard::from(job);
+        let mut unrecorded = None;
+        if status == JobStatus::Complete && job.kind == "cron" {
+            match self.finish_cron(attempt, result, error, deadline).await {
+                // The job's outcome matters more than the record of its success, so finish the job without it when
+                // there is no time to try again for a schedule somebody holds. A hurried worker has none. Neither has a
+                // run retried by hand, for which `finish_cron` does not even wait once. A timeout of the session's own
+                // can end the wait before the worker's bound does, and that is a database error.
+                Err(error @ (Error::WorkerTask(_) | Error::Db(sqlx::Error::Database(_))))
+                    if job.dedupe_key.is_none() || deadline.hurried() =>
+                {
+                    unrecorded = Some(error);
+                }
+                finished => return finished,
+            }
         }
         // An owner may still finish an attempt the sweeper marked `aborting`
         // underneath it, so the guard accepts that row too: unconditionally
@@ -5349,6 +5314,12 @@ impl Database {
         if !row.finished {
             return Ok(false);
         }
+        if let Some(error) = unrecorded {
+            tracing::warn!(
+                job.id = %job.id, job.name = %job.name, queue = %self.name, %error,
+                "worker could not update a cron's schedule in time; its success was not recorded"
+            );
+        }
 
         match status {
             "complete" => self.counters.record_complete(),
@@ -5357,6 +5328,33 @@ impl Database {
         }
         tracing::debug!(job.id = %attempt.id, status, queue = %self.name, "finished");
         Ok(true)
+    }
+
+    /// Completes a cron job and records its success on its schedule; see `pgqueue.finish_cron`.
+    async fn finish_cron(
+        &self,
+        attempt: AttemptGuard,
+        result: Option<&Value>,
+        error: Option<&str>,
+        deadline: FinalizeMode,
+    ) -> Result<bool, Error> {
+        let query = sqlx::query_as::<_, FinishResult>(FINISH_CRON_SQL)
+            .bind(attempt.id)
+            .bind(result)
+            .bind(error)
+            .bind(attempt.attempts)
+            .bind(attempt.worker_id)
+            .bind(&self.name)
+            .bind(SWEPT)
+            .bind(swept_marker())
+            .bind(&self.done_channel)
+            .bind(deadline.own_bound());
+        let row = self.fetch_one_write(query, deadline, None).await?;
+        if row.finished {
+            self.counters.record_complete();
+            tracing::debug!(job.id = %attempt.id, status = "complete", queue = %self.name, "finished");
+        }
+        Ok(row.finished)
     }
 
     /// See [`Database::finish`] for the lock policy.
@@ -5580,7 +5578,7 @@ impl Database {
     {
         match deadline {
             FinalizeMode::Consumer => Ok(query.fetch_one(&self.pool).await?),
-            FinalizeMode::First => Ok(self.worker_query(async move |conn| query.fetch_one(conn).await).await?),
+            FinalizeMode::First { .. } => Ok(self.worker_query(async move |conn| query.fetch_one(conn).await).await?),
             FinalizeMode::Bounded { deadline, lock_limit, .. } => {
                 let write = async move |conn: &mut PgConnection| query.fetch_one(conn).await;
                 if let Some(own) = own {
@@ -5796,6 +5794,14 @@ pub(crate) const FINISH_GUARDED_SQL: &str = finish_rows_sql!(
            "#,
         stopping_commit_bound!("$12")
     )
+);
+
+/// The statement [`Database::finish_cron`] binds, under the bounds of [`FINISH_GUARDED_SQL`].
+const FINISH_CRON_SQL: &str = concat!(
+    "SELECT pgqueue.finish_cron($1, $2, $3, $4, $5, $6, $7, $8, $9) AS finished, ",
+    stopping_commit_bound!("$10"),
+    " WHERE true",
+    first_write_lock_bound!("$10")
 );
 
 /// The guarded requeue of one attempt, which [`Database::requeue_guarded`] and
