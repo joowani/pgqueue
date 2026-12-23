@@ -178,7 +178,8 @@ async fn collect_hourly_metrics(ctx: JobContext) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL")?;
-    let queue = Queue::connect(&database_url).await?;
+    // A queue of its own: every worker on a queue must register every job.
+    let queue = Queue::builder(&database_url).name("cron").connect().await?;
 
     Worker::builder(queue)
         .register_cron(collect_hourly_metrics)
@@ -203,7 +204,8 @@ async fn cleanup(_: ()) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL")?;
-    let queue = Queue::connect(&database_url).await?;
+    // A queue of its own: every worker on a queue must register every job.
+    let queue = Queue::builder(&database_url).name("maintenance").connect().await?;
 
     Worker::builder(queue)
         .schedule_cron("0 3 * * *", cleanup::job(()))
@@ -230,9 +232,10 @@ use pgqueue::{Dashboard, Queue};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL")?;
-    let queue = Queue::connect(&database_url).await?;
+    let default = Queue::connect(&database_url).await?;
+    let cron = Queue::builder(&database_url).name("cron").connect().await?;
 
-    Dashboard::new([queue])
+    Dashboard::new([default, cron])
         .basic_auth("admin", std::env::var("PGQUEUE_DASHBOARD_PASSWORD")?)
         .allowed_hosts(["queues.example.com"]) // the name clients reach the proxy by
         .trusted_proxy_hops(1) // one proxy in front, appending each client's address to X-Forwarded-For
@@ -268,13 +271,13 @@ more restricted role, apply migrations as the owner of the `pgqueue` schema with
 same release, since the command applies every migration it carries:
 
 ```sh
-cargo install pgqueue --version =0.4.0 --locked
+cargo install pgqueue --version 0.4.0 --locked
 DATABASE_URL=postgres://schema_owner@localhost/app pgqueue-migrate
 ```
 
 0.4 adds migration 3 with single-round-trip `SECURITY INVOKER` PL/pgSQL routines (`enqueue_keyed`, `enqueue_keyless`,
-`lock_and_read_dedupe_holders`, `finish_batch`, and `job_outcome`) for keyed enqueues, batched worker finalization, and
-waiter outcome reads.
+`lock_and_read_dedupe_holders`, `finish_batch`, and `job_outcome`) for enqueues, batched worker finalization, and waiter
+outcome reads.
 
 0.3 narrows what PostgreSQL's built-in `pg_monitor` role can read: still queue depth, worker leases and cron schedules,
 but no longer job payloads, results, errors, metadata or dedupe keys. It also repairs, on connect, a database that 0.1

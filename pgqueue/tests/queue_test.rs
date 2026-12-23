@@ -8,8 +8,9 @@ use crate::{
     DEQUEUE_CLAIM, DEQUEUE_PROBE, Stats, hold_gate, install_statement_gate, leased_consumer, wait_for_lock_waiter,
 };
 use crate::{
-    EnqueueResultTestExt, QueueProtocolTestExt, TestDb, backdate_job_liveness, list_workers, new_job, wait_for_some,
-    wait_until, with_config,
+    EnqueueResultTestExt, QueueProtocolTestExt, RecordedEvents, TestDb, backdate_job_liveness, expect_notification,
+    expect_silence, hold_row_lock, hold_row_locks, list_workers, listen, new_job, wait_for_some, wait_until,
+    with_config,
 };
 use jiff::{SignedDuration, Timestamp};
 use pgqueue::{
@@ -214,9 +215,8 @@ async fn test_migrations_install_the_cron_occurrence_ledger_and_expiry_index(poo
     assert!(expiry_index.contains("(queue, expires_at)"));
 }
 
-/// The baseline installs one function per shape of the listing's `?name=` filter,
-/// so the name is an unconditional equality and reaches its index under a generic
-/// plan. No obsolete overload should leak into a fresh schema.
+/// The functions behind the dashboard listing of earlier releases, which may still run against this schema during an
+/// upgrade. No obsolete overload should leak into a fresh one.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_migrations_install_only_the_current_job_page_keys_functions(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
@@ -237,29 +237,7 @@ async fn test_migrations_install_only_the_current_job_page_keys_functions(pool: 
     .fetch_all(db.queue.pool())
     .await
     .unwrap();
-    assert_eq!(
-        by_name,
-        [7],
-        "the name-filtered page has a function of its own so the name is an \
-         equality rather than a parameter the planner cannot fold"
-    );
-}
-
-/// No name-leading dequeue index, deliberately: workers claim without a name
-/// filter (a worker handles every name enqueued on its queue), so a name index
-/// would only give the planner a second claim plan to defect to — the
-/// read-everything-and-sort shape the plan test below pins the claim against.
-#[sqlx::test(migrations = "./migrations")]
-async fn test_migrations_install_no_name_filtered_dequeue_index(pool: PgPool) {
-    let db = TestDb::new(pool.clone()).await;
-    let definitions = sqlx::query_scalar::<_, String>(
-        "SELECT indexdef FROM pg_indexes
-         WHERE schemaname = 'pgqueue' AND indexname = 'jobs_dequeue_name_idx'",
-    )
-    .fetch_all(db.queue.pool())
-    .await
-    .unwrap();
-    assert!(definitions.is_empty(), "the name-filtered dequeue index must stay deleted: {definitions:?}");
+    assert_eq!(by_name, [7], "a fresh schema contains only the current name-filtered-page function");
 }
 
 /// The claim keeps its ordered walk under the generic plan — the only plan
@@ -269,15 +247,13 @@ async fn test_migrations_install_no_name_filtered_dequeue_index(pool: PgPool) {
 /// algorithm from "walk the ordered index, stop at `LIMIT`" to "materialize
 /// and sort every ready row" — measured at 117 ms and a 7 MB disk spill per
 /// claim against 0.5 ms for the walk, with nothing but the plan itself able
-/// to prove the switch absent. `jobs_dequeue_idx` is the only *index-ordered*
-/// path (a sequential scan plus sort always exists in principle), so this
-/// test is the enforcement, run over deliberately unfriendly statistics:
-/// mixed priorities, a majority of rows scheduled in the future, and high
-/// name cardinality, each of which nudges the cost model toward a
-/// materializing plan.
+/// to prove the switch absent. The claim's transaction plans afresh and rules
+/// out a sort, so this pins the statement itself, without either safeguard,
+/// over deliberately unfriendly statistics: mixed priorities, a majority of
+/// rows scheduled in the future, and high name cardinality, each of which
+/// nudges the cost model toward a materializing plan.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_the_dequeue_claim_walks_the_dequeue_index_under_the_generic_plan(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     // 20,000 rows: five priorities, three quarters scheduled in the future
     // (in the partial index but failing the `scheduled_at` predicate), high
     // name cardinality.
@@ -328,7 +304,6 @@ async fn test_the_dequeue_claim_walks_the_dequeue_index_under_the_generic_plan(p
 /// statistics never sampled took the same plan through a different index.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_the_dequeue_claim_updates_its_batch_by_primary_key_under_stale_statistics(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     seed_a_backlog_behind_stale_statistics(&pool).await;
 
     for queue in ["default", "other"] {
@@ -366,7 +341,6 @@ async fn test_the_dequeue_claim_updates_its_batch_by_primary_key_under_stale_sta
 /// queue paid it again.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_purge_queued_jobs_deletes_its_batch_by_primary_key_under_stale_statistics(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     seed_a_backlog_behind_stale_statistics(&pool).await;
 
     for (queue, name) in [
@@ -418,7 +392,6 @@ async fn test_purge_queued_jobs_deletes_its_batch_by_primary_key_under_stale_sta
 /// `pgqueue.jobs` through anything but the primary key.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     seed_attempts_in_flight_behind_stale_statistics(&pool).await;
 
     // Extract the deployed `RETURN QUERY` SQL directly from `pg_proc` so the plan-shape check pins the live
@@ -461,10 +434,7 @@ async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics
         .await
         .unwrap();
         // The placeholder types are the ones sqlx binds, and the arguments are
-        // the row's own, so each statement really finds the row it guards. The
-        // abort poll alone takes its ids as an array, which is also why the plan
-        // cache never trades its custom plan for the generic one: the generic
-        // plan is costed for an array of ten.
+        // the row's own, so each statement really finds the row it guards.
         #[derive(Clone, Copy)]
         enum KeyProbe {
             Single,
@@ -551,6 +521,210 @@ async fn test_attempt_outcomes_are_written_by_primary_key_under_stale_statistics
             }
         }
     }
+}
+
+#[pgqueue::job]
+async fn in_a_batch(_: ()) -> anyhow::Result<()> {
+    Ok(())
+}
+
+async fn insert_a_keyed_burst(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO pgqueue.jobs (queue, name, status, dedupe_key, scheduled_at, enqueued_at)
+         SELECT 'default', 'burst', 'queued', 'burst-' || g, now() - interval '1 minute', now()
+         FROM generate_series(1, 5000) AS g",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// How many rows of `pgqueue.jobs` every scan so far has read, through an index or not.
+async fn rows_read(connection: &PgPool) -> i64 {
+    sqlx::query("SELECT pg_stat_force_next_flush()").execute(connection).await.unwrap();
+    sqlx::query_scalar(
+        "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables WHERE relid = 'pgqueue.jobs'::regclass",
+    )
+    .fetch_one(connection)
+    .await
+    .unwrap()
+}
+
+/// A table of a page or two is cheapest to scan, and a connection's cached plans kept doing so while a burst filled it:
+/// only the next `ANALYZE` replaced them. Until then every claim, every batch of finished jobs, every keyed enqueue,
+/// every read by a waiter and every step of the walk behind [`Queue::counts`] read the whole table.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_burst_into_an_idle_queue_is_not_scanned_by_plans_cached_before_it(pool: PgPool) {
+    async fn finish_batch(connection: &PgPool, queue: &Queue, worker_id: Uuid, ids: &[Uuid]) -> u64 {
+        sqlx::query(
+            "SELECT * FROM pgqueue.finish_batch($1, array_fill('complete'::text, ARRAY[$2]),
+                 array_fill('{}'::text, ARRAY[$2]), array_fill(NULL::text, ARRAY[$2]), array_fill(1, ARRAY[$2]),
+                 $3, $4, 'swept', '\"swept\"', 'done', NULL)",
+        )
+        .bind(ids)
+        .bind(i32::try_from(ids.len()).unwrap())
+        .bind(worker_id)
+        .bind(queue.name())
+        .execute(connection)
+        .await
+        .unwrap()
+        .rows_affected()
+    }
+
+    // What a waiter reads with until its last second, when it bounds the read some other way (see the wait below).
+    async fn job_outcome(connection: &PgPool, queue: &Queue, id: Uuid) -> String {
+        sqlx::query_scalar("SELECT status FROM pgqueue.job_outcome($1, $2, true, NULL)")
+            .bind(id)
+            .bind(queue.name())
+            .fetch_one(connection)
+            .await
+            .unwrap()
+    }
+
+    // One connection, so the statements of the idle spell and of the burst share its cached plans.
+    let connection = crate::pool_with_max(&pool, 1).await;
+    let queue = connect_queue(connection.clone()).await.unwrap();
+    let worker_id = Uuid::now_v7();
+    // Vacuumed, so the statistics say the table is empty rather than unknown; and kept so for the whole test.
+    sqlx::raw_sql("ALTER TABLE pgqueue.jobs SET (autovacuum_enabled = false)").execute(&connection).await.unwrap();
+    sqlx::raw_sql("VACUUM ANALYZE pgqueue.jobs").execute(&connection).await.unwrap();
+
+    // PostgreSQL settles on a cached plan, or against one, after five runs.
+    for _ in 0..8 {
+        assert!(queue.dequeue(10, worker_id).await.unwrap().is_empty());
+        assert_eq!(finish_batch(&connection, &queue, worker_id, &[Uuid::now_v7()]).await, 0);
+    }
+    let waited = queue.enqueue(in_a_batch::job(())).await.unwrap().unwrap();
+    for _ in 0..8 {
+        queue.enqueue_raw(new_job("held", |job| job.dedupe_key = Some("held".into()))).await.unwrap();
+        queue.enqueue_batch([in_a_batch::job(()).dedupe_key("batch")]).await.unwrap();
+        assert!(matches!(waited.wait(Some(Duration::from_millis(20))).await, Err(Error::WaitTimeout)));
+        assert_eq!(job_outcome(&connection, &queue, waited.id()).await, "queued");
+        queue.counts().await.unwrap();
+    }
+    insert_a_keyed_burst(&connection).await;
+
+    // Only the counts have more than a few dozen rows of their own to read.
+    let mut before = rows_read(&connection).await;
+    let mut assert_read_under = async |limit: i64, what: &str| {
+        let read = rows_read(&connection).await;
+        assert!(read - before < limit, "{what} read {} rows", read - before);
+        before = read;
+    };
+    let claimed = queue.dequeue(10, worker_id).await.unwrap().iter().map(|job| job.id).collect::<Vec<_>>();
+    assert_eq!(claimed.len(), 10);
+    assert_read_under(100, "the claim").await;
+    assert_eq!(finish_batch(&connection, &queue, worker_id, &claimed).await, 10);
+    assert_read_under(100, "the batch finish").await;
+    queue.enqueue_raw(new_job("late", |job| job.dedupe_key = Some("late".into()))).await.unwrap();
+    assert_read_under(100, "the keyed enqueue").await;
+    queue.enqueue_batch([in_a_batch::job(()).dedupe_key("late-batch")]).await.unwrap();
+    assert_read_under(100, "the keyed batch enqueue").await;
+    assert!(matches!(waited.wait(Some(Duration::from_millis(20))).await, Err(Error::WaitTimeout)));
+    assert_read_under(100, "the end of a wait").await;
+    assert_eq!(job_outcome(&connection, &queue, waited.id()).await, "queued");
+    assert_read_under(100, "the outcome read").await;
+    // This one counts the burst, once.
+    assert!(queue.counts().await.unwrap().queued > 4_900);
+    assert_read_under(10_000, "the counts").await;
+}
+
+/// A worker that finds nothing to claim asks whether ready work is left. Current statistics can promise plenty of it
+/// where there is none, and with no order to keep, that question then read the whole table for its first match on
+/// every poll of an idle worker.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_an_empty_poll_does_not_read_a_table_expected_to_hold_ready_work(pool: PgPool) {
+    let connection = crate::pool_with_max(&pool, 1).await;
+    let queue = Queue::builder("postgres://unused").pool(connection.clone()).priorities(0, 10).connect().await.unwrap();
+    let worker_id = Uuid::now_v7();
+    queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(60)).await.unwrap();
+    for (backlog, queue_name, priority, days_ahead) in [
+        ("another queue's", "other", 0_i16, 0),
+        ("a later", "default", 0, 1),
+        ("a lower priority", "default", 20, 0),
+    ] {
+        sqlx::raw_sql("TRUNCATE pgqueue.jobs").execute(&connection).await.unwrap();
+        sqlx::query(
+            "INSERT INTO pgqueue.jobs (queue, name, status, priority, scheduled_at, enqueued_at, completed_at)
+             SELECT 'default', 'done', 'complete', 0, now(), now(), now() FROM generate_series(1, 5000)
+             UNION ALL
+             SELECT $1, 'waiting', 'queued', $2, now() + make_interval(days => $3), now(), NULL
+             FROM generate_series(1, 5000)",
+        )
+        .bind(queue_name)
+        .bind(priority)
+        .bind(days_ahead)
+        .execute(&connection)
+        .await
+        .unwrap();
+        sqlx::raw_sql("VACUUM ANALYZE pgqueue.jobs").execute(&connection).await.unwrap();
+
+        let before = rows_read(&connection).await;
+        assert!(!pgqueue::__test_support::dequeue_worker_probe(&queue, 8, worker_id).await.unwrap(), "{backlog}");
+        let read = rows_read(&connection).await - before;
+        assert!(read < 100, "an empty poll read {read} rows beside {backlog} backlog");
+    }
+}
+
+/// The more distinct priorities the queued rows have, the more PostgreSQL charges for the claim's ordered walk. For a
+/// queue the statistics missed, it then preferred to read the whole backlog through another index and sort it, on every
+/// claim and every probe.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_claim_does_not_sort_a_backlog_the_statistics_miss(pool: PgPool) {
+    let insert_jobs = async |queue: &str, count: i32, priorities: i32| {
+        sqlx::query(
+            "INSERT INTO pgqueue.jobs (queue, name, status, priority, scheduled_at, enqueued_at)
+             SELECT $1, 'waiting', 'queued', g % $3, now(), now() FROM generate_series(1, $2) AS g",
+        )
+        .bind(queue)
+        .bind(count)
+        .bind(priorities)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    insert_jobs("other", 20_000, 100).await;
+    sqlx::raw_sql("ALTER TABLE pgqueue.jobs SET (autovacuum_enabled = false)").execute(&pool).await.unwrap();
+    sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(&pool).await.unwrap();
+    insert_jobs("default", 5_000, 1).await;
+
+    let connection = crate::pool_with_max(&pool, 1).await;
+    let worker_id = Uuid::now_v7();
+    let queue = connect_queue(connection.clone()).await.unwrap();
+    queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(60)).await.unwrap();
+    let before = rows_read(&connection).await;
+    assert_eq!(queue.dequeue(10, worker_id).await.unwrap().len(), 10);
+    let claimed = rows_read(&connection).await;
+    assert!(claimed - before < 100, "a claim of 10 read {} rows", claimed - before);
+
+    // One job of this queue is in this handle's range: the first claim takes it and asks what is left once it has
+    // committed, and the second finds nothing and asks before it does.
+    insert_jobs("default", 1, 2).await;
+    let idle = Queue::builder("postgres://unused").pool(connection.clone()).priorities(1, 99).connect().await.unwrap();
+    for _ in 0..2 {
+        assert!(!pgqueue::__test_support::dequeue_worker_probe(&idle, 10, worker_id).await.unwrap());
+    }
+    let probed = rows_read(&connection).await;
+    assert!(probed - claimed < 100, "two short claims and their probes read {} rows", probed - claimed);
+}
+
+/// Read as one `dedupe_key = ANY(keys)`, the holders of a keyed batch came from an index on the live rows' status
+/// whenever the statistics said there were none, so the batch read the whole backlog while it held its key locks.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_keyed_batch_does_not_read_a_backlog_the_statistics_miss(pool: PgPool) {
+    analyze_a_history_with_nothing_live(&pool).await;
+    insert_a_keyed_burst(&pool).await;
+    let connection = crate::pool_with_max(&pool, 1).await;
+    let queue = connect_queue(connection.clone()).await.unwrap();
+    let keyed = |key: &str| in_a_batch::job(()).dedupe_key(key);
+    let held = queue.enqueue(keyed("held")).await.unwrap().unwrap();
+
+    let before = rows_read(&connection).await;
+    let results = queue.enqueue_batch([keyed("held"), keyed("free")]).await.unwrap();
+    assert!(matches!(&results[0], EnqueueResult::Deduplicated(handle) if handle.id() == held.id()), "{results:?}");
+    assert!(results[1].is_some());
+    let read = rows_read(&connection).await - before;
+    assert!(read < 100, "the batch read {read} rows for its two keys");
 }
 
 /// Retained history analyzed while nothing was queued, then a backlog in two
@@ -659,7 +833,9 @@ async fn analyzed_plan(pool: &PgPool, plan_cache_mode: &str, types: &str, sql: &
 /// Every index on `jobs` is paid for by every enqueue and by every attempt
 /// state change — which already rewrites five entries — so the set is pinned
 /// here and adding one has to be a deliberate decision. `jobs_name_status_idx`
-/// was unused. Filtered pages now reuse the dashboard's kind-qualified indexes.
+/// was unused. Filtered pages now reuse the dashboard's kind-qualified indexes. No index for dequeuing starts with a
+/// name either: workers claim without a name filter, so one would only give the planner a second plan for the claim to
+/// defect to, the read-everything-and-sort shape the plan test above pins it against.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_migrations_install_only_the_job_indexes_the_crate_reads(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
@@ -739,11 +915,7 @@ async fn test_migrations_use_an_isolated_history_table(pool: PgPool) {
         .unwrap();
     assert!(pgqueue_history.is_some());
     assert!(public_history.is_none());
-    let versions = sqlx::query_scalar::<_, i64>("SELECT version FROM pgqueue.migrations ORDER BY version")
-        .fetch_all(db.queue.pool())
-        .await
-        .unwrap();
-    assert_eq!(versions, crate::migration_versions());
+    assert_eq!(applied_migrations(db.queue.pool()).await, crate::migration_versions());
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -778,10 +950,8 @@ async fn test_failed_migration_check_returns_the_shared_pool_connection(pool: Pg
 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_cancelled_migration_closes_the_lock_bearing_connection(pool: PgPool) {
-    install_empty_migration_history(&pool).await;
+    let blocker = block_the_first_migration(&pool).await;
     let shared = crate::pool_with_max(&pool, 1).await;
-    let mut blocker = pool.begin().await.unwrap();
-    sqlx::query("CREATE TABLE pgqueue.jobs (id integer)").execute(&mut *blocker).await.unwrap();
 
     let applying_pool = shared.clone();
     let applying = tokio::spawn(async move { Queue::builder("postgres://unused").pool(applying_pool).connect().await });
@@ -824,11 +994,9 @@ async fn test_cancelled_migration_closes_the_lock_bearing_connection(pool: PgPoo
 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_migration_ddl_lock_timeout_is_bounded_and_restored(pool: PgPool) {
-    install_empty_migration_history(&pool).await;
+    let blocker = block_the_first_migration(&pool).await;
     let shared = crate::pool_with_max(&pool, 1).await;
     sqlx::query("SET lock_timeout = '7s'").execute(&shared).await.unwrap();
-    let mut blocker = pool.begin().await.unwrap();
-    sqlx::query("CREATE TABLE pgqueue.jobs (id integer)").execute(&mut *blocker).await.unwrap();
 
     let started = tokio::time::Instant::now();
     let error = Queue::builder("postgres://unused")
@@ -843,14 +1011,7 @@ async fn test_migration_ddl_lock_timeout_is_bounded_and_restored(pool: PgPool) {
     let restored =
         sqlx::query_scalar::<_, String>("SELECT current_setting('lock_timeout')").fetch_one(&shared).await.unwrap();
     assert_eq!(restored, "7s");
-    let held_advisory_locks = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM pg_locks
-         WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(held_advisory_locks, 0);
+    assert_eq!(advisory_locks(&pool).await, 0);
     blocker.rollback().await.unwrap();
 
     Queue::builder("postgres://unused").pool(shared).connect().await.unwrap();
@@ -902,6 +1063,18 @@ fn test_every_migration_runs_in_a_transaction() {
     }
 }
 
+/// How many advisory locks the backends of this test's database hold or wait for.
+async fn advisory_locks(pool: &PgPool) -> i64 {
+    //noinspection SpellCheckingInspection
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+         WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 /// Leaves a migrated test database with an empty history and, in a transaction held open until the returned guard
 /// ends, an uncommitted `pgqueue.jobs` of its own. Migration 1 starts by creating that table, so a connect applying it
 /// waits on the open transaction for as long as each attempt allows — as a migration waits behind any long
@@ -946,14 +1119,7 @@ async fn test_a_migration_blocked_for_its_whole_budget_fails_cleanly(pool: PgPoo
     let restored =
         sqlx::query_scalar::<_, String>("SELECT current_setting('lock_timeout')").fetch_one(&shared).await.unwrap();
     assert_eq!(restored, "7s");
-    let held_advisory_locks = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM pg_locks
-         WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(held_advisory_locks, 0);
+    assert_eq!(advisory_locks(&pool).await, 0);
     let applied = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.migrations WHERE version = 1")
         .fetch_one(&pool)
         .await
@@ -1022,11 +1188,7 @@ async fn test_a_migration_attempt_outlives_its_sessions_deadlock_check(pool: PgP
         .expect("the migration did not land once the table was free")
         .unwrap()
         .unwrap();
-    let versions = sqlx::query_scalar::<_, i64>("SELECT version FROM pgqueue.migrations ORDER BY version")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(versions, crate::migration_versions());
+    assert_eq!(applied_migrations(&pool).await, crate::migration_versions());
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1082,18 +1244,7 @@ async fn test_restricted_connection_rechecks_history_after_waiting_for_migration
         Duration::from_secs(5),
         Duration::from_millis(10),
         "restricted connection did not wait for the migration lock",
-        || async {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_locks
-                     WHERE locktype = 'advisory' AND NOT granted
-                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-                 )",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        },
+        || async { crate::advisory_lock_waiters(&pool).await > 0 },
     )
     .await;
 
@@ -1205,7 +1356,7 @@ fn test_readme_installs_the_current_release() {
     let installs: Vec<&str> = readme.lines().filter(|line| line.starts_with("cargo install pgqueue")).collect();
     assert!(!installs.is_empty(), "the README shows how to install pgqueue-migrate");
     for line in installs {
-        assert!(line.contains(&format!("--version ={version} ")), "{line:?} must name version ={version}");
+        assert!(line.contains(&format!("--version {version} ")), "{line:?} must name version {version}");
     }
 }
 
@@ -1214,9 +1365,11 @@ fn test_readme_installs_the_current_release() {
 /// schemas, which is how a least-privilege deployment runs its migrations.
 #[sqlx::test(migrations = false)]
 async fn test_connect_migrates_an_existing_schema_without_the_database_create_privilege(pool: PgPool) {
-    let role = format!("schema_owner_{}", Uuid::now_v7().simple());
+    // Roles belong to the server and outlive the test's database, so the name is fixed and a role left by a failed run
+    // is replaced.
+    let role = "pgqueue_test_schema_owner";
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE ROLE {role} NOLOGIN; CREATE SCHEMA pgqueue AUTHORIZATION {role}"
+        "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} NOLOGIN; CREATE SCHEMA pgqueue AUTHORIZATION {role}"
     )))
     .execute(&pool)
     .await
@@ -1259,13 +1412,22 @@ async fn test_connect_causes_no_error_on_a_fresh_database(pool: PgPool) {
     let queue = Queue::builder("postgres://unused").pool(shared.clone()).connect().await.unwrap();
     let after = rollbacks(&shared).await;
     assert_eq!(after - before, 0, "connecting to a fresh database must not run a failing statement");
-    let versions = sqlx::query_scalar::<_, i64>("SELECT version FROM pgqueue.migrations ORDER BY version")
-        .fetch_all(&shared)
-        .await
-        .unwrap();
-    assert_eq!(versions, crate::migration_versions());
+    assert_eq!(applied_migrations(&shared).await, crate::migration_versions());
     drop(queue);
     shared.close().await;
+}
+
+/// The versions the database's history table holds, oldest first.
+async fn applied_migrations(pool: &PgPool) -> Vec<i64> {
+    sqlx::query_scalar("SELECT version FROM pgqueue.migrations ORDER BY version").fetch_all(pool).await.unwrap()
+}
+
+/// The only migration release 0.2.0 had.
+fn migration_1() -> sqlx::migrate::Migrator {
+    let all = sqlx::migrate!("./migrations");
+    let mut first = sqlx::migrate::Migrator::with_migrations(all.iter().filter(|m| m.version == 1).cloned().collect());
+    first.dangerous_set_table_name("pgqueue.migrations");
+    first
 }
 
 /// GRANT and REVOKE by a role that holds privileges on the tables but cannot act as their owner only warn, so a
@@ -1274,14 +1436,13 @@ async fn test_connect_causes_no_error_on_a_fresh_database(pool: PgPool) {
 /// outcome, so such a role is refused and the database left as it was, for the owner to migrate.
 #[sqlx::test(migrations = false)]
 async fn test_migration_2_refuses_a_role_that_cannot_act_as_the_tables_owner(pool: PgPool) {
-    let all = sqlx::migrate!("./migrations");
-    let mut first = sqlx::migrate::Migrator::with_migrations(all.iter().filter(|m| m.version == 1).cloned().collect());
-    first.dangerous_set_table_name("pgqueue.migrations");
+    let mut first = migration_1();
     first.create_schema("pgqueue");
     first.run(&pool).await.unwrap();
-    let role = format!("app_{}", Uuid::now_v7().simple());
+    let role = "pgqueue_test_app";
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE ROLE {role} NOLOGIN;
+        "DROP ROLE IF EXISTS {role};
+         CREATE ROLE {role} NOLOGIN;
          GRANT ALL ON SCHEMA pgqueue TO {role};
          GRANT ALL ON ALL TABLES IN SCHEMA pgqueue TO {role};"
     )))
@@ -1294,11 +1455,7 @@ async fn test_migration_2_refuses_a_role_that_cannot_act_as_the_tables_owner(poo
     let error = Queue::builder("postgres://unused").pool(application.clone()).connect().await.unwrap_err();
     assert!(error.to_string().contains("must be applied as pgqueue or a role with its privileges"), "{error}");
     application.close().await;
-    let versions = sqlx::query_scalar::<_, i64>("SELECT version FROM pgqueue.migrations ORDER BY version")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(versions, [1], "the refused migration must not be recorded");
+    assert_eq!(applied_migrations(&pool).await, [1], "the refused migration must not be recorded");
 
     // The owner then applies it.
     connect_queue(pool.clone()).await.unwrap();
@@ -1315,10 +1472,10 @@ async fn test_migration_2_refuses_a_role_that_cannot_act_as_the_tables_owner(poo
 /// PUBLIC can read, is not its to manage, and checking either refused even the schema owner it tells to apply it.
 #[sqlx::test(migrations = false)]
 async fn test_migration_2_applies_as_the_owner_whatever_grants_it_does_not_manage(pool: PgPool) {
-    let suffix = Uuid::now_v7().simple();
-    let (owner, dba, reporting) = (format!("owner_{suffix}"), format!("dba_{suffix}"), format!("reporting_{suffix}"));
+    let (owner, dba, reporting) = ("pgqueue_test_owner", "pgqueue_test_dba", "pgqueue_test_reporting");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE ROLE {owner} NOLOGIN; CREATE ROLE {dba} NOLOGIN; CREATE ROLE {reporting} NOLOGIN;
+        "DROP ROLE IF EXISTS {owner}, {dba}, {reporting};
+         CREATE ROLE {owner} NOLOGIN; CREATE ROLE {dba} NOLOGIN; CREATE ROLE {reporting} NOLOGIN;
          CREATE SCHEMA pgqueue AUTHORIZATION {owner};
          ALTER DEFAULT PRIVILEGES FOR ROLE {dba} IN SCHEMA pgqueue GRANT SELECT ON TABLES TO {reporting};"
     )))
@@ -1328,20 +1485,12 @@ async fn test_migration_2_applies_as_the_owner_whatever_grants_it_does_not_manag
     let as_owner = crate::pool_with_max(&pool, 1).await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {owner}"))).execute(&as_owner).await.unwrap();
     // A 0.2.0 database, migrated by its owner, whose jobs table PUBLIC can read.
-    let all = sqlx::migrate!("./migrations");
-    let mut first = sqlx::migrate::Migrator::with_migrations(all.iter().filter(|m| m.version == 1).cloned().collect());
-    first.dangerous_set_table_name("pgqueue.migrations");
-    first.run(&as_owner).await.unwrap();
+    migration_1().run(&as_owner).await.unwrap();
     sqlx::query("GRANT SELECT ON pgqueue.jobs TO PUBLIC").execute(&as_owner).await.unwrap();
 
     Queue::builder("postgres://unused").pool(as_owner.clone()).connect().await.unwrap();
     as_owner.close().await;
-    let versions = sqlx::query_scalar::<_, i64>("SELECT version FROM pgqueue.migrations ORDER BY version")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    let expected = all.iter().map(|m| m.version).collect::<Vec<_>>();
-    assert_eq!(versions, expected);
+    assert_eq!(applied_migrations(&pool).await, crate::migration_versions());
     let metadata = sqlx::query_scalar::<_, bool>(
         "SELECT has_column_privilege('pg_monitor', 'pgqueue.workers', 'metadata', 'SELECT')",
     )
@@ -1456,15 +1605,7 @@ async fn test_connect_releases_the_migration_lock_after_applying_a_missing_histo
     let error = connect_queue(pool.clone()).await.unwrap_err();
     assert!(matches!(error, Error::Migration(_)), "{error}");
 
-    //noinspection SpellCheckingInspection
-    let held_migration_locks = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM pg_locks
-         WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(held_migration_locks, 0);
+    assert_eq!(advisory_locks(&pool).await, 0);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2063,7 +2204,7 @@ async fn test_retry_job_occurrence_uses_wall_clock_after_dedupe_lock_contention(
 
     let queue = db.queue.clone();
     let mut retrying = tokio::spawn(async move { queue.retry_job_occurrence(id, "manual retry").await });
-    crate::wait_for_dequeue_lock_waiter(&db.queue, true).await;
+    crate::wait_for_dedupe_lock_waiter(&pool).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut retrying).await.is_err(),
         "retry did not wait for the dedupe-key lock"
@@ -2123,6 +2264,20 @@ async fn test_dequeue_orders_by_priority_then_schedule(pool: PgPool) {
     let jobs = db.queue.dequeue(10, Uuid::now_v7()).await.unwrap();
     let got: Vec<i16> = jobs.iter().map(|j| j.priority).collect();
     assert_eq!(got, vec![-1, 0, 1]);
+
+    // Of one priority, whatever is due first goes first, not whatever was enqueued first: both the jobs a claim picks
+    // and the order it hands them out in.
+    let mut due = Vec::new();
+    for seconds_overdue in [10, 20, 30] {
+        let job = new_job("due", |job| {
+            job.scheduled_at = Some(Timestamp::now() - SignedDuration::from_secs(seconds_overdue));
+        });
+        due.push(db.queue.enqueue_raw(job).await.unwrap().unwrap());
+    }
+    due.reverse();
+    let mut claimed = db.queue.dequeue(2, Uuid::now_v7()).await.unwrap();
+    claimed.extend(db.queue.dequeue(1, Uuid::now_v7()).await.unwrap());
+    assert_eq!(claimed.iter().map(|job| job.id).collect::<Vec<_>>(), due);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2381,15 +2536,6 @@ async fn test_consumer_retry_converts_a_sweeper_recovery_request_into_its_retry(
     assert_eq!(db.queue.fetch_job(id).await.unwrap().unwrap().status, JobStatus::Aborted);
 }
 
-/// A JSON document of `depth` nested objects wrapped around `null`.
-fn nested_json(depth: usize) -> serde_json::Value {
-    let mut value = serde_json::Value::Null;
-    for _ in 0..depth {
-        value = json!({ "a": value });
-    }
-    value
-}
-
 /// `json_contains_nul` guarded the one value `jsonb` cannot *hold*, but nothing
 /// guarded the values `serde_json` cannot *read back*: its deserializer stops at
 /// 128 nested containers, and every read of `payload`, `meta` and `result` goes
@@ -2409,7 +2555,7 @@ async fn test_enqueue_refuses_json_nested_deeper_than_it_can_be_read_back(pool: 
 
     // 127 is the deepest `serde_json` decodes, so it must still be accepted:
     // an off-by-one here silently narrows the documented payload space.
-    let deepest = nested_json(127);
+    let deepest = crate::nested_json(127);
     let id = db
         .queue
         .enqueue_raw(new_job("deep-ok", |job| {
@@ -2429,10 +2575,10 @@ async fn test_enqueue_refuses_json_nested_deeper_than_it_can_be_read_back(pool: 
     for (field, customize) in [
         (
             "job payload",
-            Box::new(|job: &mut pgqueue::JobRequest| job.payload = nested_json(128))
+            Box::new(|job: &mut pgqueue::JobRequest| job.payload = crate::nested_json(128))
                 as Box<dyn FnOnce(&mut pgqueue::JobRequest)>,
         ),
-        ("job meta", Box::new(|job: &mut pgqueue::JobRequest| job.meta = nested_json(200))),
+        ("job meta", Box::new(|job: &mut pgqueue::JobRequest| job.meta = crate::nested_json(200))),
     ] {
         let refused = db.queue.enqueue_raw(new_job("too-deep", customize)).await.unwrap_err();
         assert!(
@@ -2454,15 +2600,15 @@ async fn test_enqueue_refuses_json_nested_deeper_than_it_can_be_read_back(pool: 
 
     // The same limit on the finalization value, which the consumer API reaches.
     let attempt = claimed.into_iter().next().unwrap();
-    let refused = attempt.finish(JobStatus::Complete, Some(nested_json(128)), None).await.unwrap_err();
+    let refused = attempt.finish(JobStatus::Complete, Some(crate::nested_json(128)), None).await.unwrap_err();
     assert!(
         matches!(&refused, Error::Config(message)
             if message == "job result must not nest deeper than 127 levels"),
         "{refused:?}"
     );
     // Refused, not spent: the attempt is still the caller's to finalize.
-    assert!(attempt.finish(JobStatus::Complete, Some(nested_json(127)), None).await.unwrap());
-    assert_eq!(db.queue.fetch_job(id).await.unwrap().unwrap().result, Some(nested_json(127)));
+    assert!(attempt.finish(JobStatus::Complete, Some(crate::nested_json(127)), None).await.unwrap());
+    assert_eq!(db.queue.fetch_job(id).await.unwrap().unwrap().result, Some(crate::nested_json(127)));
 }
 
 /// The depth guard was added to the four writers that reach `jobs`, but
@@ -2480,8 +2626,8 @@ async fn test_consumer_heartbeat_refuses_json_nested_deeper_than_it_can_be_read_
     let consumer = db.queue.consumer(worker_id);
 
     for (field, stats, metadata) in [
-        ("worker stats", nested_json(128), None),
-        ("worker metadata", json!({}), Some(nested_json(200))),
+        ("worker stats", crate::nested_json(128), None),
+        ("worker metadata", json!({}), Some(crate::nested_json(200))),
     ] {
         let refused = consumer.heartbeat(stats, metadata, Duration::from_secs(30)).await.unwrap_err();
         assert!(
@@ -2504,7 +2650,7 @@ async fn test_consumer_heartbeat_refuses_json_nested_deeper_than_it_can_be_read_
 
     // 127 is the deepest `serde_json` decodes, so it must still be accepted, and
     // the read that a deeper one broke must still answer.
-    let deepest = nested_json(127);
+    let deepest = crate::nested_json(127);
     consumer.heartbeat(deepest.clone(), Some(deepest.clone()), Duration::from_secs(30)).await.unwrap();
     let workers = list_workers(&db.queue).await;
     let worker = workers.iter().find(|worker| worker.id == worker_id).expect("the accepted lease is listed");
@@ -2600,18 +2746,14 @@ async fn test_consumer_attempt_refuses_a_nul_in_a_finalization_value(pool: PgPoo
     assert_eq!(db.queue.fetch_job(id).await.unwrap().unwrap().status, JobStatus::Queued);
 }
 
-/// The two requeue paths a worker takes without going through `Database::retry`
-/// have to refuse the same input it does. Both stored `error` straight into
-/// `text`, so a NUL would have been `22021` — permanent, and indistinguishable
-/// from the pool timeout that `finalize` retries once a second forever, pinning
-/// the processor slot. Today every caller launders its reason through
-/// `JobError::new`, which substitutes NULs, so the invariant held only as long
-/// as three `worker.rs` call sites each remembered it.
-///
-/// The queue check is here too: these take a caller-supplied [`JobRow`], and one
-/// from another queue would otherwise be matched by id alone.
+/// The requeue paths a worker takes without going through `Database::retry`
+/// have to refuse the same input it does. A NUL in the stored reason would be
+/// `22021` — permanent, and indistinguishable from the pool timeout that
+/// `finalize` retries once a second forever, pinning the processor slot. And
+/// these take a caller-supplied [`JobRow`], so one from another queue would
+/// otherwise be matched by id alone.
 #[sqlx::test(migrations = "./migrations")]
-async fn test_sweep_and_shutdown_requeues_refuse_a_nul_reason(pool: PgPool) {
+async fn test_worker_requeues_refuse_a_nul_reason_and_another_queues_job(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     let other = db.another_queue(|builder| builder.name("other")).await;
     db.queue
@@ -2623,19 +2765,15 @@ async fn test_sweep_and_shutdown_requeues_refuse_a_nul_reason(pool: PgPool) {
         .unwrap();
     let attempt = db.queue.dequeue(1, Uuid::now_v7()).await.unwrap().remove(0);
 
-    for refused in [
-        db.queue.retry_swept(&attempt, Some("swe\0pt")).await.unwrap_err(),
-        db.queue.requeue_shutdown(&attempt, "cancel\0led").await.unwrap_err(),
-    ] {
-        assert!(
-            matches!(&refused, Error::Config(message)
-                if message == "job error must not contain NUL"),
-            "{refused:?}"
-        );
-    }
+    let refused = db.queue.requeue_shutdown(&attempt, "cancel\0led").await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Config(message)
+            if message == "job error must not contain NUL"),
+        "{refused:?}"
+    );
 
     for refused in [
-        other.retry_swept(&attempt, Some("swept")).await.unwrap_err(),
+        other.retry_swept(&attempt).await.unwrap_err(),
         other.requeue_shutdown(&attempt, "cancelled").await.unwrap_err(),
         other.requeue_unhandled(&attempt).await.unwrap_err(),
     ] {
@@ -2955,46 +3093,17 @@ async fn test_dropping_an_unsettled_consumer_attempt_off_runtime_recovers_the_jo
     assert_ne!(replacement, id, "recovery must release the terminal job's dedupe key");
 }
 
-/// Every message the events it sees carry, for asserting what a path did or did not log.
-#[derive(Clone, Default)]
-struct RecordedMessages(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-impl RecordedMessages {
-    fn recorded(&self) -> Vec<String> {
-        self.0.lock().expect("recorded messages").clone()
-    }
-}
-
-impl tracing::field::Visit for RecordedMessages {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0.lock().expect("recorded messages").push(format!("{value:?}"));
-        }
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for RecordedMessages {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        event.record(&mut self.clone());
-    }
-}
-
 /// And the recovery's guards make it a no-op once the row has moved on, so a
 /// settled attempt dropping in the ordinary way cannot disturb its successor.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_dropping_a_settled_consumer_attempt_leaves_the_row_alone(pool: PgPool) {
-    use tracing_subscriber::layer::SubscriberExt;
-
     let db = TestDb::new(pool.clone()).await;
     let id =
         db.queue.enqueue_raw(with_config("dropped-settled", |config| config.max_attempts = 3)).await.unwrap().unwrap();
     let consumer = leased_consumer(&db.queue, Uuid::now_v7()).await;
     let attempt = consumer.dequeue(1).await.unwrap().into_iter().next().unwrap();
     assert!(attempt.finish(JobStatus::Complete, Some(json!("done")), None).await.unwrap());
-    // Thread-local, and this runtime runs a spawned resolver on this thread, so whatever one logs lands here.
-    let recorded = RecordedMessages::default();
-    let guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry::Registry::default().with(recorded.clone()));
+    let (recorded, guard) = RecordedEvents::start("message");
     drop(attempt);
 
     // Nothing to race: a settled attempt spawns no resolver at all. A resolver's
@@ -3003,8 +3112,7 @@ async fn test_dropping_a_settled_consumer_attempt_leaves_the_row_alone(pool: PgP
     // check both.
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(guard);
-    let resolver_logs =
-        recorded.recorded().into_iter().filter(|message| message.contains("dropped attempt")).collect::<Vec<_>>();
+    let resolver_logs = recorded.matching("dropped attempt");
     assert!(resolver_logs.is_empty(), "a settled attempt spawned a resolver: {resolver_logs:?}");
     let row = db.queue.fetch_job(id).await.unwrap().unwrap();
     assert_eq!(row.status, JobStatus::Complete);
@@ -3020,8 +3128,6 @@ async fn test_dropping_a_settled_consumer_attempt_leaves_the_row_alone(pool: PgP
 /// protocol to that point and then dropped the attempt got a recovery that could only find the same, and two warnings.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_dropping_an_attempt_whose_abort_was_refused_spawns_no_recovery(pool: PgPool) {
-    use tracing_subscriber::layer::SubscriberExt;
-
     let db = TestDb::new(pool.clone()).await;
     let id = db
         .queue
@@ -3042,15 +3148,11 @@ async fn test_dropping_an_attempt_whose_abort_was_refused_spawns_no_recovery(poo
 
     assert!(!attempt.finish(JobStatus::Complete, Some(json!("late")), None).await.unwrap());
     assert!(!attempt.finish(JobStatus::Aborted, None, None).await.unwrap());
-    // Thread-local, and this runtime runs a spawned resolver on this thread, so whatever one logs lands here.
-    let recorded = RecordedMessages::default();
-    let guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry::Registry::default().with(recorded.clone()));
+    let (recorded, guard) = RecordedEvents::start("message");
     drop(attempt);
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(guard);
-    let resolver_logs =
-        recorded.recorded().into_iter().filter(|message| message.contains("dropped")).collect::<Vec<_>>();
+    let resolver_logs = recorded.matching("dropped");
     assert!(resolver_logs.is_empty(), "a refused abort left the attempt unsettled: {resolver_logs:?}");
     let row = db.queue.fetch_job(id).await.unwrap().unwrap();
     assert_eq!(row.status, JobStatus::Queued);
@@ -3181,12 +3283,7 @@ async fn test_finish_retention_starts_after_a_row_lock_wait(pool: PgPool) {
             .unwrap()
             .unwrap();
         let attempt = if status.is_some() { Some(consumer.dequeue(1).await.unwrap().remove(0)) } else { None };
-        let mut holder = pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *holder)
-            .await
-            .unwrap();
+        let holder = hold_row_lock(&pool, id).await;
         let queue = db.queue.clone();
         let finishing = tokio::spawn(async move {
             match (attempt, status) {
@@ -3197,7 +3294,6 @@ async fn test_finish_retention_starts_after_a_row_lock_wait(pool: PgPool) {
             }
         });
         wait_for_lock_waiter(&db, "%WITH candidate AS%", "finishing did not wait for the job lock").await;
-        tokio::time::sleep(ttl + Duration::from_millis(100)).await;
         let released_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
             .fetch_one(&pool)
             .await
@@ -3267,8 +3363,7 @@ async fn test_retry_delay_starts_after_a_row_lock_wait(pool: PgPool) {
         .unwrap()
         .unwrap();
     let attempt = consumer.dequeue(1).await.unwrap().remove(0);
-    let mut holder = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE").bind(id).fetch_one(&mut *holder).await.unwrap();
+    let mut holder = hold_row_lock(&pool, id).await;
     let retrying = tokio::spawn(async move { attempt.retry("retry after lock").await });
     wait_for_lock_waiter(&db, "%WITH requeued AS (%", "retry did not wait for the job lock").await;
     let released_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
@@ -3526,7 +3621,6 @@ async fn test_jobs_page_filters_and_paginates(pool: PgPool) {
 /// later page read — and threw away — every row newer than its cursor.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_jobs_page_cursor_bounds_the_index_scan(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     sqlx::query(
         "INSERT INTO pgqueue.jobs (queue, name, status, enqueued_at)
          SELECT 'default', 'common', 'complete', now() - (g * interval '1 second')
@@ -3622,7 +3716,6 @@ async fn test_filtered_pages_merge_kinds_and_statuses_at_tied_timestamps(pool: P
 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_worker_pages_seek_directly_to_the_cursor(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     sqlx::query(
         "INSERT INTO pgqueue.workers (id, queue, started_at, expires_at)
          SELECT uuidv7(), 'default', now() - g * interval '1 second', now() + interval '1 hour'
@@ -3703,9 +3796,9 @@ async fn test_consumer_heartbeat_lease_starts_after_a_row_lock_wait(pool: PgPool
         .await
         .unwrap();
     let renewal = consumer.clone();
-    let heartbeat = tokio::spawn(async move { renewal.heartbeat(json!({}), None, Duration::from_millis(500)).await });
+    let heartbeat = tokio::spawn(async move { renewal.heartbeat(json!({}), None, Duration::from_secs(30)).await });
     wait_for_lock_waiter(&db, "%UPDATE pgqueue.workers%", "heartbeat did not wait for the worker lock").await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let released_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
         .fetch_one(&pool)
         .await
@@ -3716,7 +3809,7 @@ async fn test_consumer_heartbeat_lease_starts_after_a_row_lock_wait(pool: PgPool
     let worker = list_workers(&db.queue).await.remove(0);
     assert!(worker.heartbeat_at >= released_at, "a successful heartbeat must describe the renewed lease");
     assert!(
-        worker.expires_at >= released_at + SignedDuration::from_millis(500),
+        worker.expires_at >= released_at + SignedDuration::from_secs(30),
         "the lock wait must not consume the renewed lease"
     );
     db.queue.enqueue_raw(new_job("after-renewal", |_| {})).await.unwrap();
@@ -4804,18 +4897,6 @@ async fn test_sweep_recovers_a_batch_with_an_unreadable_result(pool: PgPool) {
     sweeper.release().await;
 }
 
-/// Takes `ids`' row locks in a transaction of its own and leaves it open, as an operator investigating a stuck job
-/// with `BEGIN; SELECT ... FOR UPDATE` in psql does.
-async fn hold_row_locks(pool: &PgPool, ids: &[Uuid]) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut holder = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = ANY($1) FOR UPDATE")
-        .bind(ids)
-        .execute(&mut *holder)
-        .await
-        .unwrap();
-    holder
-}
-
 /// Stuck-job recovery steps over a row another transaction holds a row lock on instead of waiting for it. The scan is a
 /// plain `SELECT`, so it hands the locked row to every pass, and phase one's mark waited on it: each pass parked behind
 /// the lock until its one-minute deadline, recovering nothing on the whole queue for as long as the lock was held, and
@@ -5567,17 +5648,13 @@ async fn test_sweep_recovers_abandoned_jobs_in_one_statement_per_batch(pool: PgP
     );
 }
 
-/// The underfilled-batch probe reports availability in terms of the handler
-/// names the worker registered, so it is worthless to a consumer that has none
-/// — and paying for it would double the statements an idle consumer issues and
-/// turn a failure of that diagnostic query into a failed dequeue.
+/// Only the worker's fetch loop uses what the underfilled-batch probe reports,
+/// so a consumer must not pay for it: it would double the statements an idle one
+/// issues and turn a failure of that diagnostic query into a failed dequeue.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_consumer_dequeue_does_not_run_the_worker_only_probe(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let Some(mut stats) = Stats::new(&db.database).await else {
-        Stats::skipped("test_consumer_dequeue_does_not_run_the_worker_only_probe");
-        return;
-    };
+    let mut stats = Stats::new(&db.database).await;
     let consumer = leased_consumer(&db.queue, Uuid::now_v7()).await;
 
     let claims = stats.since_now(DEQUEUE_CLAIM).await;
@@ -6081,44 +6158,8 @@ async fn test_enqueue_rejects_invalid_input_before_taking_a_connection(pool: PgP
 }
 
 // ---------------------------------------------------------------------------
-// One unreadable `backoff` must not strand the batch it rode in on
+// The warning about an unreadable `backoff` quotes it as it is stored
 // ---------------------------------------------------------------------------
-
-/// Collects the `backoff` field of every event emitted while this is the
-/// default subscriber. The decoder's warning is the only place an unreadable
-/// value is ever named, so the warning is where the name has to be checked.
-#[derive(Clone, Default)]
-struct RecordedBackoffs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-impl RecordedBackoffs {
-    fn recorded(&self) -> Vec<String> {
-        self.0.lock().expect("recorded backoffs").clone()
-    }
-
-    fn record(&self, value: String) {
-        self.0.lock().expect("recorded backoffs").push(value);
-    }
-}
-
-impl tracing::field::Visit for RecordedBackoffs {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "backoff" {
-            self.record(value.to_string());
-        }
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "backoff" {
-            self.record(format!("{value:?}"));
-        }
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for RecordedBackoffs {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        event.record(&mut self.clone());
-    }
-}
 
 /// `PgValueRef::as_str` hands back the wire bytes verbatim, and binary-format
 /// `jsonb` — what every query in this crate uses — puts a one-byte version
@@ -6127,8 +6168,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for RecordedBac
 /// glued to its front.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_unreadable_backoff_warning_reports_the_stored_json(pool: PgPool) {
-    use tracing_subscriber::layer::SubscriberExt;
-
     let db = TestDb::new(pool.clone()).await;
     let handle = db.queue.enqueue_raw(new_job("unreadable-backoff", |_| {})).await.unwrap();
     // Accepted by the column's CHECK — the tag is one this build knows — and
@@ -6140,11 +6179,7 @@ async fn test_unreadable_backoff_warning_reports_the_stored_json(pool: PgPool) {
         .await
         .unwrap();
 
-    let recorded = RecordedBackoffs::default();
-    // Thread-local, so it takes precedence over the suite's global subscriber
-    // for the read below and nothing else.
-    let guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry::Registry::default().with(recorded.clone()));
+    let (recorded, guard) = RecordedEvents::start("backoff");
     let row = db
         .queue
         .fetch_job(handle.job_id())
@@ -6154,7 +6189,7 @@ async fn test_unreadable_backoff_warning_reports_the_stored_json(pool: PgPool) {
     drop(guard);
 
     assert_eq!(row.backoff, JobRetryBackoff::None);
-    let reported = recorded.recorded();
+    let reported = recorded.matching("");
     assert_eq!(reported.len(), 1, "the unreadable strategy must be reported exactly once: {reported:?}");
     let reported = &reported[0];
     assert!(
@@ -6210,11 +6245,12 @@ async fn test_backoff_column_refuses_an_unknown_strategy(pool: PgPool) {
 }
 
 // ---------------------------------------------------------------------------
-// `timeout_ms = 0` means unlimited everywhere else; it must here too
+// The timeout column refuses zero and negative values
 // ---------------------------------------------------------------------------
 
-/// And the column refuses one from now on, for the same reason `result_ttl_ms`
-/// refuses a negative retention.
+/// "No timeout" is stored as NULL. A zero or a negative number would read as a
+/// timeout that has already passed, so the column refuses both, as
+/// `result_ttl_ms` refuses a negative retention.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_timeout_column_refuses_a_non_positive_timeout(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
@@ -6448,7 +6484,7 @@ async fn test_the_dequeue_claim_reaches_past_any_locked_prefix(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     for n in 0..80 {
         db.queue
-            .enqueue_raw(new_job("windowed", |job| job.payload = serde_json::json!({ "n": n })))
+            .enqueue_raw(new_job("behind-locks", |job| job.payload = serde_json::json!({ "n": n })))
             .await
             .unwrap()
             .unwrap();
@@ -6479,7 +6515,6 @@ async fn test_the_dequeue_claim_reaches_past_any_locked_prefix(pool: PgPool) {
         claimed.len()
     }
 
-    // Inside the window, past it, and far past it: all claimable.
     for ahead in [0, 8, 32, 33, 40, 79] {
         assert_eq!(
             claim_behind_locks(&db, &pool, worker_id, ahead).await,
@@ -6556,26 +6591,6 @@ async fn test_simultaneous_claims_never_return_a_row_twice(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(malformed, 0, "every claimed row must be running on exactly its first attempt");
-}
-
-/// A `LISTEN` on one of this queue's channels, on its own connection.
-async fn listen(pool: &PgPool, channel: &str) -> sqlx::postgres::PgListener {
-    let mut listener = sqlx::postgres::PgListener::connect_with(pool).await.expect("listener connection");
-    listener.listen(channel).await.expect("LISTEN");
-    listener
-}
-
-/// The next notification, or a panic naming what should have sent it.
-async fn expect_notification(listener: &mut sqlx::postgres::PgListener, what: &str) -> sqlx::postgres::PgNotification {
-    tokio::time::timeout(Duration::from_secs(5), listener.recv())
-        .await
-        .unwrap_or_else(|_| panic!("{what} did not notify"))
-        .expect("listener recv")
-}
-
-/// Asserts that nothing arrives for long enough to have arrived.
-async fn expect_silence(listener: &mut sqlx::postgres::PgListener, what: &str) {
-    assert!(tokio::time::timeout(Duration::from_millis(300), listener.recv()).await.is_err(), "{what} must not notify");
 }
 
 async fn mark_awaited(db: &TestDb, id: Uuid) {
@@ -6675,6 +6690,60 @@ async fn test_retry_wakes_workers_only_when_the_retry_is_due(pool: PgPool) {
     expect_notification(&mut wakeups, "a due retry").await;
 }
 
+/// An application's foreign key to `pgqueue.jobs` can refuse the purge of a referenced job on every pass. The pass
+/// ended there, so no stuck job of the queue was recovered again.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_purge_the_database_refuses_does_not_stop_recovery(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let expired = db.queue.enqueue_raw(new_job("referenced", |_| {})).await.unwrap().unwrap();
+    let attempt = db.queue.dequeue(1, Uuid::now_v7()).await.unwrap().remove(0);
+    assert!(db.queue.finish(&attempt, JobStatus::Complete, None, None).await.unwrap());
+    sqlx::raw_sql("CREATE TABLE orders (job_id uuid REFERENCES pgqueue.jobs (id))").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO orders VALUES ($1)").bind(expired).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE pgqueue.jobs SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(expired)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stuck = db.queue.enqueue_raw(with_config("stuck", |config| config.max_attempts = 2)).await.unwrap().unwrap();
+    db.queue.dequeue(1, Uuid::now_v7()).await.unwrap();
+    backdate_job_liveness(&db, stuck).await;
+
+    let mut sweeper = db.queue.sweeper();
+    let error = sweeper.sweep().await.unwrap_err();
+    assert!(error.to_string().contains("violates foreign key constraint"), "{error}");
+    assert_eq!(db.queue.fetch_job(stuck).await.unwrap().unwrap().status, JobStatus::Queued);
+    sweeper.release().await;
+}
+
+/// So does a job the sweeper takes back from a dead worker, and one an operator runs again.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_recovery_and_manual_retries_wake_workers(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let id = db
+        .queue
+        .enqueue_raw(with_config("recovered", |config| {
+            config.max_attempts = 2;
+            config.retry_delay = Duration::ZERO;
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    // Nobody holds a lease for this claim, so one pass both marks and requeues it.
+    db.queue.dequeue(1, Uuid::now_v7()).await.unwrap();
+    backdate_job_liveness(&db, id).await;
+    let mut wakeups = listen(&pool, &pgqueue::__test_support::notify_channel(db.queue.name())).await;
+    let mut sweeper = db.queue.sweeper();
+    assert_eq!(sweeper.sweep().await.unwrap().swept, [id]);
+    expect_notification(&mut wakeups, "a job recovered from a dead worker").await;
+
+    let attempt = db.queue.dequeue(1, Uuid::now_v7()).await.unwrap().remove(0);
+    assert!(db.queue.finish(&attempt, JobStatus::Failed, None, Some("broken")).await.unwrap());
+    assert!(db.queue.retry_job(id, "operator retry").await.unwrap());
+    expect_notification(&mut wakeups, "a manual retry").await;
+    sweeper.release().await;
+}
+
 /// With a throttle, a handle asks for one notifying commit per window however
 /// many enqueues it makes; the rest are carried by the workers' poll interval.
 /// The throttle is per handle, a window that has elapsed opens a new slot, and
@@ -6704,6 +6773,13 @@ async fn test_notify_throttle_emits_one_wakeup_per_window(pool: PgPool) {
     short.enqueue_raw(new_job("short-3", |_| {})).await.unwrap();
     expect_notification(&mut wakeups, "an enqueue after the window elapsed").await;
 
+    // A keyed enqueue takes a statement of its own, and spends the window like any other.
+    let keyed = db.another_queue(|builder| builder.notify_throttle(Duration::from_secs(60))).await;
+    keyed.enqueue_raw(new_job("keyed-1", |job| job.dedupe_key = Some("keyed-1".into()))).await.unwrap();
+    expect_notification(&mut wakeups, "the first keyed enqueue in a window").await;
+    keyed.enqueue_raw(new_job("keyed-2", |job| job.dedupe_key = Some("keyed-2".into()))).await.unwrap();
+    expect_silence(&mut wakeups, "a keyed enqueue inside the window").await;
+
     let disabled = db.another_queue(|builder| builder.notify_throttle(Duration::ZERO)).await;
     disabled.enqueue_raw(new_job("disabled-1", |_| {})).await.unwrap();
     disabled.enqueue_raw(new_job("disabled-2", |_| {})).await.unwrap();
@@ -6723,7 +6799,7 @@ async fn test_deduplicated_enqueue_does_not_spend_notify_throttle_slot(pool: PgP
     let throttled = db.another_queue(|builder| builder.notify_throttle(Duration::from_secs(60))).await;
     let dup = throttled.enqueue_raw(new_job("seeded", |job| job.dedupe_key = Some("held-key".into()))).await.unwrap();
     assert!(dup.is_deduplicated(), "expected deduplication against the active row");
-    expect_silence(&mut wakeups, "a deduplicated enqueue must not notify").await;
+    expect_silence(&mut wakeups, "a deduplicated enqueue").await;
 
     // A fresh job immediately afterward must still receive the window's wakeup slot.
     throttled.enqueue_raw(new_job("fresh", |_| {})).await.unwrap();
@@ -6763,7 +6839,11 @@ async fn test_deduplicated_enqueue_does_not_spend_notify_throttle_slot(pool: PgP
 async fn test_completion_notifications_do_not_wake_fetchers(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     let mut wakeups = pgqueue::__test_support::listener_wakeups(&db.queue);
-    crate::wait_for_done_listener(&db).await;
+    // The first subscription wakes fetchers itself, for whatever was enqueued before it.
+    tokio::time::timeout(Duration::from_secs(5), wakeups.recv())
+        .await
+        .expect("the first subscription woke nobody")
+        .unwrap();
 
     let done = pgqueue::__test_support::done_channel(db.queue.name());
     for _ in 0..10 {
@@ -7102,12 +7182,7 @@ async fn test_purge_queued_jobs_deletes_only_queued_rows_of_this_queue(pool: PgP
 
     // A row a claim is locking at that instant is skipped, not waited for.
     let locked = other.enqueue_raw(new_job("b", |_| {})).await.unwrap().unwrap();
-    let mut claim = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-        .bind(locked)
-        .execute(&mut *claim)
-        .await
-        .unwrap();
+    let claim = hold_row_lock(&pool, locked).await;
     let purged = tokio::time::timeout(Duration::from_secs(5), other.purge_queued_jobs(Some("b"), 10))
         .await
         .expect("purge must not wait on a locked row")

@@ -13,9 +13,10 @@ use pgqueue::{Dashboard, Queue};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL")?;
-    let queue = Queue::connect(&database_url).await?;
+    let default = Queue::connect(&database_url).await?;
+    let cron = Queue::builder(&database_url).name("cron").connect().await?;
 
-    Dashboard::new([queue])
+    Dashboard::new([default, cron])
         .basic_auth("admin", std::env::var("PGQUEUE_DASHBOARD_PASSWORD")?)
         .secure_cookies(false) // only for direct HTTP on a trusted network
         .serve_on("localhost", 8080)

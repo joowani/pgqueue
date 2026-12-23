@@ -8,6 +8,8 @@
    rendering 39% larger than the change-password dialog it sits next to in the product. With one
    scale shared, the sizes below can be the same numbers `.app-dialog` uses in app.css. */
 html { height: 100%; font-size: 90%; letter-spacing: 0; }
+/* `--pgj-radius` in app.css. */
+:root { --pico-border-radius: 0.35rem; }
 body { min-height: 100%; letter-spacing: 0; }
 body { display: grid; margin: 0; place-items: center; background: var(--pico-background-color); }
 /* `body > main`, not `main`: Pico pads `body>main`, which outranks a bare `main`, so this padding never applied and
@@ -40,17 +42,33 @@ label { font-size: 0.8rem; }        /* `.app-dialog label` */
 /* `.app-dialog input`. The `[type]` is load-bearing, not decoration: Pico spaces fields with
    `input:not([type=checkbox],[type=radio])`, whose `:not()` argument lifts it to the same
    specificity as an attribute selector, so a bare `input` here would lose. */
-input[type] { margin-bottom: 0.8rem; }
+input[type] { height: 2.25rem; margin-bottom: 0.8rem; padding-block: 0; }
 /* `.app-dialog footer button` in app.css, but full width, since this is the page's one primary
    action. The selector has to carry `[type="submit"]`: Pico sizes buttons through a selector list
    that includes `[type=submit]`, which outranks a bare `button` and would silently win. app.css
    dodges the same collision by scoping its copy with a class. */
 button[type="submit"] {
+  display: inline-flex;
   width: 100%;
+  height: 2.25rem;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
   margin: 0.2rem 0 0;
-  padding: 0.4rem 0.8rem;
+  padding: 0 0.8rem;
   font-size: 0.78rem;
   line-height: 1.25;
+}
+/* `.icon` in app.css. */
+.icon {
+  width: 1.15em;
+  height: 1.15em;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 /* The only feedback a failed sign-in gets ("Invalid username or password.", "Too many attempts."),
    so it has to be readable in both schemes. One value cannot be, which is why app.css splits

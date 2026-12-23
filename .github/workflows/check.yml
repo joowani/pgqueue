@@ -23,7 +23,7 @@ jobs:
       - name: Read Tool Versions
         id: tools
         run: |
-          awk -v required='cargo-audit cargo-llvm-cov nodejs prek shellcheck' '
+          awk -v required='actionlint cargo-audit cargo-llvm-cov nodejs prek shellcheck zizmor' '
             BEGIN {
               nreq = split(required, req, /[[:space:]]+/)
               for (i = 1; i <= nreq; i++) req_map[req[i]] = 1
@@ -70,8 +70,26 @@ jobs:
       - name: Install dev tools
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-audit@${{ steps.tools.outputs.cargo-audit }},cargo-llvm-cov@${{ steps.tools.outputs.cargo-llvm-cov }},shellcheck@${{ steps.tools.outputs.shellcheck }}
+          tool: >-
+            cargo-audit@${{ steps.tools.outputs.cargo-audit }},cargo-llvm-cov@${{ steps.tools.outputs.cargo-llvm-cov }},
+            shellcheck@${{ steps.tools.outputs.shellcheck }},zizmor@${{ steps.tools.outputs.zizmor }}
           fallback: none
+
+      # install-action does not carry actionlint. When its version in .tool-versions changes, take the new checksum from
+      # the release's checksums.txt.
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: ${{ steps.tools.outputs.actionlint }}
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="${RUNNER_TEMP}/actionlint.tar.gz"
+          release="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "${archive}" \
+            "${release}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/actionlint"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/actionlint" actionlint
+          echo "${RUNNER_TEMP}/actionlint" >> "${GITHUB_PATH}"
 
       # The pre-push stage runs every hook, the test suites included, as the prek push hook does locally. `--all-files`
       # hands every tracked file to every hook, so each one runs whatever files it is scoped to. Keep every check in

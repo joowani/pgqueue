@@ -67,7 +67,7 @@ pub enum Error {
     /// within its hard shutdown bound, or abandoned a database operation that
     /// exceeded its deadline (a connection that will never answer — a
     /// black-holed socket after a failover — rather than one that is merely
-    /// slow; see the sweeper and worker loop docs).
+    /// slow).
     #[error("worker task failed: {0}")]
     WorkerTask(&'static str),
 
@@ -220,8 +220,8 @@ pub use pgqueue_macros::cron;
 /// `Display + 'static`: an `anyhow::Error` is stored with its whole cause chain (`{:#}`), and any other `E` as its
 /// `Display` text. A [`JobError`] — returned as `E`, or found in an `anyhow::Error`'s or a boxed error's chain — keeps
 /// its kind and message instead, so an `Aborted` one returned during a shutdown gives the attempt back rather than
-/// failing it. A handler returning anything else fails to compile with an error naming the trait that encodes this,
-/// `IntoJobResult`.
+/// failing it, and a `Decode` or `Extract` one fails the job for good, however many attempts it has left. A handler
+/// returning anything else fails to compile with an error naming the trait that encodes this, `IntoJobResult`.
 ///
 /// The annotated function must be a free function at module or block scope: the expansion writes a
 /// struct and three `impl` blocks beside it, none of which is legal inside another `impl` or a
@@ -637,8 +637,8 @@ pub mod __test_support {
 
     /// Raw access to the requeue of an attempt the sweeper marked for abort, on
     /// behalf of the worker that still owns it.
-    pub async fn retry_swept(queue: &Queue, job: &JobRow, error: Option<&str>) -> Result<bool, Error> {
-        queue.database().retry_swept(job, error, crate::database::FinalizeMode::Consumer).await
+    pub async fn retry_swept(queue: &Queue, job: &JobRow) -> Result<bool, Error> {
+        queue.database().retry_swept(job, crate::database::FinalizeMode::Consumer).await
     }
 
     /// Raw access to the requeue a worker performs for an attempt it gave up on

@@ -518,10 +518,11 @@ pub enum JobErrorKind {
     Aborted,
     /// The handler panicked.
     Panic,
-    /// A context extractor failed (e.g. missing `JobState<T>`).
+    /// A context extractor failed (e.g. missing `JobState<T>`). Never retried,
+    /// whatever the job's `max_attempts`.
     Extract,
     /// The payload could not be deserialized, or the handler result could not
-    /// be serialized.
+    /// be serialized. Never retried, whatever the job's `max_attempts`.
     Decode,
 }
 
@@ -717,7 +718,7 @@ impl From<&JobRow> for JobCursor {
 /// its own statement just wrote, so a batch can never carry an unreadable
 /// one. Most readers that can meet one — `Queue::jobs_page`, `Queue::fetch_job`,
 /// the dashboard listing — are read-only, so a new value costs an old binary a
-/// visible error on a page, not a job. `Database::aborting_of` is the exception
+/// visible error on a page, not a job. The worker's abort poll is the exception
 /// and completes the list: it decodes `status` for arbitrary in-flight ids under
 /// no status filter, so one unreadable row there fails the whole abort poll and
 /// degrades [`WorkerComponent::Abort`](crate::WorkerComponent::Abort) until it
@@ -740,7 +741,8 @@ pub enum JobStatus {
     Aborting,
     /// Finished successfully (terminal).
     Complete,
-    /// Exhausted its attempts with an error (terminal).
+    /// Ended with an error, out of attempts or with one that is never retried
+    /// (terminal).
     Failed,
     /// Aborted before completion (terminal).
     Aborted,
@@ -1245,6 +1247,11 @@ pub type JobHandlerFuture = Pin<Box<dyn Future<Output = Result<Value, JobError>>
 
 type JobHandlerFn = dyn Fn(JobContext) -> JobHandlerFuture + Send + Sync;
 
+/// The first [`JobError`] among an error and its sources.
+fn find_job_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a JobError> {
+    std::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| cause.downcast_ref())
+}
+
 /// Normalizes `#[pgqueue::job]` return types into a serializable result.
 ///
 /// Implemented for `Result<T: Serialize, E: Display + 'static>` (the
@@ -1276,7 +1283,14 @@ where
                 return JobError::new(job_error.kind, &job_error.message);
             }
             if let Some(error) = error_any.downcast_ref::<anyhow::Error>() {
-                if let Some(job_error) = error.chain().find_map(|cause| cause.downcast_ref::<JobError>()) {
+                // The chain alone misses a `JobError` attached with `.context(..)`, and a boxed error given to
+                // `anyhow!(..)` or `from_boxed`: its link there is anyhow's private wrapper, which only anyhow's own
+                // downcast looks inside.
+                let job_error = error.downcast_ref().or_else(|| find_job_error(error.as_ref())).or_else(|| {
+                    let boxed = error.downcast_ref::<Box<dyn std::error::Error + Send + Sync>>()?;
+                    find_job_error(&**boxed)
+                });
+                if let Some(job_error) = job_error {
                     return JobError::new(job_error.kind, &job_error.message);
                 }
                 return JobError::failed(format!("{error:#}"));
@@ -1293,11 +1307,7 @@ where
                         .map(|error| &**error as &(dyn std::error::Error + 'static))
                 })
                 .or_else(|| error_any.downcast_ref::<Box<dyn std::error::Error>>().map(|error| &**error));
-            let boxed_job_error = boxed.and_then(|error| {
-                std::iter::successors(Some(error), |cause| cause.source())
-                    .find_map(|cause| cause.downcast_ref::<JobError>())
-            });
-            if let Some(job_error) = boxed_job_error {
+            if let Some(job_error) = boxed.and_then(find_job_error) {
                 return JobError::new(job_error.kind, &job_error.message);
             }
             JobError::failed(error)
@@ -1418,6 +1428,36 @@ mod handler_tests {
         assert_eq!(error.message, "too slow");
     }
 
+    #[test]
+    fn test_job_result_preserves_a_job_error_attached_as_anyhow_context() {
+        use anyhow::Context;
+
+        let malformed = || JobError::new(JobErrorKind::Decode, "malformed");
+        let over_an_error = Err::<(), _>(std::io::Error::other("bad row")).context(malformed());
+        let over_nothing = || None::<()>.context(malformed());
+        for result in [
+            over_an_error,
+            over_nothing(),
+            over_nothing().context("loading the row"),
+        ] {
+            let error = result.into_job_result().unwrap_err();
+            assert_eq!((error.kind, error.message.as_str()), (JobErrorKind::Decode, "malformed"));
+        }
+    }
+
+    #[test]
+    fn test_job_result_preserves_a_job_error_boxed_before_anyhow_took_it() {
+        let boxed =
+            || Box::<dyn std::error::Error + Send + Sync>::from(JobError::new(JobErrorKind::Aborted, "stopped"));
+        for error in [
+            anyhow::anyhow!(boxed()),
+            anyhow::Error::from_boxed(boxed()).context("loading the row"),
+        ] {
+            let error = Err::<(), _>(error).into_job_result().unwrap_err();
+            assert_eq!((error.kind, error.message.as_str()), (JobErrorKind::Aborted, "stopped"));
+        }
+    }
+
     /// The boxed error types are the other common handler error, and a kind lost to `Failed` there changes what happens
     /// next: an `Aborted` returned for cooperative shutdown is refunded only while it is still `Aborted`.
     #[test]
@@ -1492,12 +1532,11 @@ const CRON_SEARCH_STEP_SECONDS: i64 = 3 * 365 * 86_400;
 
 /// The headroom [`CronSchedule::next_after`] keeps below [`Timestamp::MAX`].
 ///
-/// `Crontab::find_next` bounds its own search by computing `&zoned + 4.years()`
-/// (`cronexpr-1.6.0/src/lib.rs:853`), and `Add<Span> for &Zoned` **panics** on
-/// overflow rather than returning an error — so for an instant within four years
-/// of Jiff's maximum the call does not merely fail, it takes the calling task
-/// down. The `Err(_)` arm below is written for an *exhausted* lookup and never
-/// sees it.
+/// `Crontab::find_next` bounds its own search by computing `&zoned + 4.years()`,
+/// and `Add<Span> for &Zoned` **panics** on overflow rather than returning an
+/// error — so for an instant within four years of Jiff's maximum the call does
+/// not merely fail, it takes the calling task down. The `Err(_)` arm below is
+/// written for an *exhausted* lookup and never sees it.
 ///
 /// Every clock this crate reads comes from the database, and it is the one
 /// untrusted timestamp no CHECK constraint covers: the schema bounds every
@@ -1517,14 +1556,9 @@ const CRON_SEARCH_HEADROOM_SECONDS: i64 = 4 * 366 * 86_400;
 /// A parsed UTC, minute-resolution cron schedule.
 pub(crate) struct CronSchedule {
     cron: Crontab,
-    source: String,
 }
 
 impl CronSchedule {
-    pub(crate) fn source(&self) -> &str {
-        &self.source
-    }
-
     /// The next matching minute strictly after `after`, searching at most one
     /// Gregorian cycle so impossible schedules terminate deterministically.
     fn next_after(&self, after: Timestamp) -> Option<Timestamp> {
@@ -1575,7 +1609,6 @@ impl CronSchedule {
             CRON_CYCLE_SECONDS,
         ];
         let floor_seconds = now.as_second().saturating_sub(CRON_CYCLE_SECONDS).max(Timestamp::MIN.as_second());
-        let mut low_minute = floor_seconds.div_euclid(60);
         let mut latest = None;
         for window in WINDOWS_SECONDS {
             let start_seconds = minute_seconds.saturating_sub(window).max(floor_seconds);
@@ -1584,7 +1617,6 @@ impl CronSchedule {
                 && next <= minute
             {
                 latest = Some(next);
-                low_minute = next.as_second().div_euclid(60);
                 break;
             }
             if start_seconds.rem_euclid(60) == 0 && self.cron.matches(MakeTimestamp::from(start)).ok()? {
@@ -1596,6 +1628,7 @@ impl CronSchedule {
         }
         let mut latest = latest?;
 
+        let mut low_minute = latest.as_second().div_euclid(60);
         let mut high_minute = minute_seconds.div_euclid(60);
         while high_minute - low_minute > 1 {
             let midpoint = low_minute + (high_minute - low_minute) / 2;
@@ -1619,12 +1652,6 @@ impl CronSchedule {
     }
 }
 
-impl std::fmt::Debug for CronSchedule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.source)
-    }
-}
-
 /// Parses a standard five-field cron expression evaluated in UTC.
 pub(crate) fn parse_cron(expr: &str) -> Result<CronSchedule, Error> {
     if expr.split_ascii_whitespace().count() != 5 {
@@ -1634,7 +1661,7 @@ pub(crate) fn parse_cron(expr: &str) -> Result<CronSchedule, Error> {
     options.fallback_timezone_option = FallbackTimezoneOption::UTC;
     let cron = cronexpr::parse_crontab_with(expr, options)
         .map_err(|e| Error::Config(format!("invalid cron expression {expr:?}: {e}")))?;
-    Ok(CronSchedule { cron, source: cronexpr::normalize_crontab(expr) })
+    Ok(CronSchedule { cron })
 }
 
 impl JobCronEntry {
@@ -1744,7 +1771,7 @@ fn round_cron_timestamp(timestamp: Timestamp) -> Result<Timestamp, Error> {
 
 impl std::fmt::Debug for JobCronEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JobCronEntry").field("cron", &self.cron.source()).field("job", &self.template.name).finish()
+        f.debug_struct("JobCronEntry").field("cron", &self.expr).field("job", &self.template.name).finish()
     }
 }
 
@@ -2276,7 +2303,7 @@ pub const MAX_ENQUEUE_BATCH_JOBS: usize = 1_000;
 /// [`MAX_ENQUEUE_BATCH_JOBS`] this keeps the batch's one statement well under
 /// the gigabyte PostgreSQL accepts in a single protocol message: every other
 /// parameter of that statement is small, and a batch of the largest documents
-/// `JobRequest::validate` admits would otherwise reach twice the limit.
+/// a job may carry would otherwise reach twice the limit.
 pub const MAX_ENQUEUE_BATCH_BYTES: usize = 256 * 1_048_576;
 
 /// The most UTF-8 data stored in a job's `error` column, including its error-kind prefix.
@@ -2814,7 +2841,6 @@ impl<J: JobType> JobBuilder<J> {
                 job.name
             )));
         }
-        job.validate()?;
         Ok(job)
     }
 
@@ -2833,18 +2859,16 @@ impl<J: JobType> JobBuilder<J> {
 
 /// Result of publishing a job with an optional dedupe key.
 ///
-/// Both variants contain the new or existing job identity. Typed enqueue
-/// methods store a [`JobHandle`]; the test-only raw enqueue methods store the
-/// job's [`Uuid`]. A deduplicated publish points at the live job that already
-/// owns the key; it does not provide exactly-once execution.
+/// Both variants contain the new or existing job identity, as a [`JobHandle`].
+/// A deduplicated publish points at the live job that already owns the key; it
+/// does not provide exactly-once execution.
 ///
 /// Deliberately *not* `#[non_exhaustive]`, unlike the other output enums here.
 /// A publish either inserted a row or found a live one holding the key; the
-/// database protocol behind it (`DatabaseEnqueueResult`) has exactly those two
-/// answers because the `ON CONFLICT` that produces them has exactly two. There
-/// is no third to reserve room for, and matching both arms is how this type is
-/// meant to be read — reserving it would cost every caller a `_` arm forever
-/// for a variant that cannot arrive without `enqueue` meaning something else.
+/// database protocol behind it has exactly those two answers because the `ON CONFLICT` that produces them has exactly
+/// two. There is no third to reserve room for, and matching both arms is how this type is meant to be read — reserving
+/// it would cost every caller a `_` arm forever for a variant that cannot arrive without `enqueue` meaning something
+/// else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnqueueResult<H> {
     /// A new job row was inserted.
@@ -2889,10 +2913,11 @@ impl EnqueueResult<Uuid> {
     }
 }
 
-/// Collects and validates incrementally so a large or endless iterator cannot allocate past the batch limits.
+/// Collects and validates incrementally so a large or endless iterator cannot allocate past the batch limits. Returns
+/// the batch and its bytes of serialized payload and metadata.
 fn collect_batch<J: JobType>(
     jobs: impl IntoIterator<Item = JobBuilder<J>>,
-) -> Result<Vec<(JobRequest, Option<Duration>)>, Error> {
+) -> Result<(crate::database::EnqueueBatch, usize), Error> {
     let mut batch = Vec::new();
     let mut bytes = 0usize;
     for builder in jobs {
@@ -2910,7 +2935,7 @@ fn collect_batch<J: JobType>(
         }
         batch.push((job, delay));
     }
-    Ok(batch)
+    Ok((batch, bytes))
 }
 
 impl Queue {
@@ -2927,13 +2952,15 @@ impl Queue {
     pub async fn enqueue<J: JobType>(&self, job: JobBuilder<J>) -> Result<EnqueueResult<JobHandle<J>>, Error> {
         let (new_job, delay) = job.into_parts()?;
         let retentions = new_job.config.retentions();
-        let result = self.database().enqueue_raw_delayed_result(new_job, delay, false, None).await?;
+        let result = self.database().enqueue_raw_delayed_result(new_job, delay).await?;
         typed_enqueue_result::<J>(self, result, retentions)
     }
 
-    /// Enqueues jobs of one type as a batch: one statement, one round trip,
-    /// and at most one wakeup notification for the whole batch, where
-    /// [`Queue::enqueue`] pays for each of those per job.
+    /// Enqueues jobs of one type as a batch, with one insert and at most one
+    /// wakeup notification for all of them, where [`Queue::enqueue`] pays for
+    /// a round trip and a notification per job. A batch without dedupe keys is
+    /// one round trip; one with keys runs in a short transaction, which takes
+    /// a few.
     ///
     /// Results come back in input order. A job whose dedupe key is held by a live job, or by an earlier job in the same
     /// batch, is reported as [`EnqueueResult::Deduplicated`] with a handle to that holder, exactly as
@@ -2957,9 +2984,9 @@ impl Queue {
         &self,
         jobs: impl IntoIterator<Item = JobBuilder<J>>,
     ) -> Result<Vec<EnqueueResult<JobHandle<J>>>, Error> {
-        let batch = collect_batch(jobs)?;
+        let (batch, bytes) = collect_batch(jobs)?;
         let retentions = batch.iter().map(|(job, _)| job.config.retentions()).collect::<Vec<_>>();
-        let results = self.database().enqueue_batch_validated_result(batch).await?;
+        let results = self.database().enqueue_batch_validated_result(batch, bytes).await?;
         typed_batch_results::<J>(self, results, retentions)
     }
 
@@ -2975,9 +3002,9 @@ impl Queue {
         transaction: &mut sqlx::PgTransaction<'_>,
         jobs: impl IntoIterator<Item = JobBuilder<J>>,
     ) -> Result<Vec<EnqueueResult<JobHandle<J>>>, Error> {
-        let batch = collect_batch(jobs)?;
+        let (batch, _) = collect_batch(jobs)?;
         let retentions = batch.iter().map(|(job, _)| job.config.retentions()).collect::<Vec<_>>();
-        let results = self.database().enqueue_batch_validated_in_result(transaction, batch).await?;
+        let results = self.database().enqueue_batch_validated_in(transaction, batch).await?;
         typed_batch_results::<J>(self, results, retentions)
     }
 
@@ -3013,7 +3040,7 @@ impl Queue {
     ) -> Result<EnqueueResult<JobHandle<J>>, Error> {
         let (new_job, delay) = job.into_parts()?;
         let retentions = new_job.config.retentions();
-        let result = self.database().enqueue_raw_delayed_in_result(transaction, new_job, delay, false).await?;
+        let result = self.database().enqueue_raw_delayed_in_result(transaction, new_job, delay).await?;
         typed_enqueue_result::<J>(self, result, retentions)
     }
 
@@ -3146,6 +3173,14 @@ pub(crate) struct JobRetentions {
 }
 
 impl JobRetentions {
+    /// The policies a row's two TTL columns store.
+    pub(crate) fn from_ttl_ms(result_ttl_ms: Option<i64>, failed_ttl_ms: Option<i64>) -> Self {
+        Self {
+            result: JobRetention::from_result_ttl_ms(result_ttl_ms),
+            failed: JobRetention::from_result_ttl_ms(failed_ttl_ms),
+        }
+    }
+
     /// Whether either outcome leaves no row to read: a wait needs both to be
     /// durable, because it does not know in advance which one it will get.
     pub(crate) fn deletes_immediately(self) -> bool {
@@ -3210,15 +3245,13 @@ impl<J: JobType> JobHandle<J> {
     /// Like [`JobHandle::wait`] but returns the raw JSON result.
     pub async fn wait_value(&self, timeout: Option<Duration>) -> Result<Value, Error> {
         match timeout.and_then(|wait| tokio::time::Instant::now().checked_add(wait)) {
-            Some(deadline) => tokio::time::timeout_at(deadline, self.wait_value_inner(Some(deadline)))
-                .await
-                .map_err(|_| Error::WaitTimeout)?,
-            None => self.wait_value_inner(None).await,
+            Some(deadline) => {
+                tokio::time::timeout_at(deadline, self.wait_value_with_subscription(Some(deadline), None))
+                    .await
+                    .map_err(|_| Error::WaitTimeout)?
+            }
+            None => self.wait_value_with_subscription(None, None).await,
         }
-    }
-
-    async fn wait_value_inner(&self, deadline: Option<tokio::time::Instant>) -> Result<Value, Error> {
-        self.wait_value_with_subscription(deadline, None).await
     }
 
     async fn wait_value_with_subscription(
@@ -3616,6 +3649,38 @@ mod api_tests {
             assert!(encode_json(&Some(bad)).is_err(), "Some({bad}) must not become None");
             let nested: Vec<Option<f64>> = vec![Some(1.0), Some(bad)];
             assert!(encode_json(&nested).is_err(), "a nested {bad} must be refused");
+        }
+
+        // Serde serializes each of these through a method of its own, so each has its own way past the check.
+        #[derive(serde::Serialize)]
+        struct Named {
+            value: f64,
+        }
+        #[derive(serde::Serialize)]
+        struct Tuple(f64, f64);
+        #[derive(serde::Serialize)]
+        struct Newtype(f64);
+        #[derive(serde::Serialize)]
+        enum Variant {
+            Newtype(f64),
+            Tuple(f64, f64),
+            Struct { value: f64 },
+        }
+        type Encode = fn(f64) -> serde_json::Result<Value>;
+        let shapes: [(&str, Encode); 9] = [
+            ("struct", |value| encode_json(&Named { value })),
+            ("tuple struct", |value| encode_json(&Tuple(1.0, value))),
+            ("newtype struct", |value| encode_json(&Newtype(value))),
+            ("tuple", |value| encode_json(&(1.0, value))),
+            ("map", |value| encode_json(&std::collections::BTreeMap::from([("key", value)]))),
+            ("newtype variant", |value| encode_json(&Variant::Newtype(value))),
+            ("tuple variant", |value| encode_json(&Variant::Tuple(1.0, value))),
+            ("struct variant", |value| encode_json(&Variant::Struct { value })),
+            ("f32", |value| encode_json(&(value as f32))),
+        ];
+        for (shape, encode) in shapes {
+            encode(1.5).unwrap_or_else(|error| panic!("a finite float in a {shape}: {error}"));
+            assert!(encode(f64::NAN).is_err(), "a NaN in a {shape} must be refused");
         }
     }
 

@@ -9,7 +9,8 @@ default_install_hook_types = ["pre-commit", "pre-push"]
 
 # Hooks run in tiers by `priority`, cheapest first, and the run stops after the first tier with a failure:
 #   0-3  the fixers, which each rewrite files, so each runs alone, before anything reads them
-#   4    fast read-only checks: built-ins, parity, shellcheck, line width, migrations, dashboard tests, rustfmt, audit
+#   4    fast read-only checks: built-ins, parity, shellcheck, actionlint, zizmor, line width, migrations, dashboard
+#        tests, rustfmt, audit
 #   5    Clippy, which compiles
 #   6-7  pre-push Rust test and stress suites, run one after another since both share PostgreSQL
 fail_fast = true
@@ -77,6 +78,25 @@ language = "system"
 files = '(^\.shellcheckrc$|\.sh$|^shell/scripts/)'
 include_deleted = true
 pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "lint-workflows"
+name = "lint github actions workflows"
+entry = "actionlint"
+language = "system"
+files = '^\.github/(workflows/[^/]+\.ya?ml|actionlint\.ya?ml)$'
+include_deleted = true
+pass_filenames = false
+priority = 4
+
+# Offline audits keep local and CI runs identical, since online audits depend on a GitHub token and live API data.
+[[repos.hooks]]
+id = "audit-workflows"
+name = "audit github actions with zizmor"
+entry = "zizmor --offline --no-config --strict-collection --no-progress"
+language = "system"
+files = '^(\.github/(workflows/[^/]+|dependabot)\.ya?ml|(.*/)?action\.ya?ml)$'
 priority = 4
 
 [[repos.hooks]]

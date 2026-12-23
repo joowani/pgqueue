@@ -52,7 +52,8 @@ jobs:
     needs: validate
     permissions:
       contents: read
-    uses: ./.github/workflows/check.yml
+    # actionlint 1.7.12 rejects the `$/` form zizmor asks for. GitHub resolves this one from the same commit too.
+    uses: ./.github/workflows/check.yml # zizmor: ignore[self-repository]
 
   publish-crates:
     name: Publish Crates

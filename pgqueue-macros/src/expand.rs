@@ -1080,7 +1080,6 @@ fn is_impl_trait(ty: &Type) -> bool {
 /// diagnostic this crate defers to generated code underlined the entire
 /// `#[pgqueue::job(...)]` attribute — while every attribute error raised here
 /// underlines the offending value.
-///
 fn duration_bound_assertions(attrs: &JobAttrs, runtime: &TokenStream) -> Vec<TokenStream> {
     attrs
         .durations

@@ -156,8 +156,7 @@ export const exceedsJobNameLimit = (name) => new TextEncoder().encode(name).leng
 export const matchesNoJobName = (name) => name.includes("\0") || exceedsJobNameLimit(name);
 
 export const isSuggestionResponseCurrent = (view, requestId, prefix) =>
-  view.suggestionRequest === requestId &&
-  (prefix === undefined || view.query === prefix);
+  view.suggestionRequest === requestId && view.query === prefix;
 
 /* pgqueue dashboard — no-build-step vanilla JS SPA.
  * Routes:  /            queues overview
@@ -195,8 +194,10 @@ const startDashboard = () => {
   const announcer = document.getElementById("announcer");
   const REFRESH_MS = 5000;
   const ACCOUNT_MESSAGE_MS = 10000;
+  const SCROLL_IDLE_MS = 150;
+  const PRESS_LIMIT_MS = 1000;
 
-  // Module-level so it survives repaints: render() replaces all of #app, so no
+  // Module-level so it survives repaints: a paint can replace any part of #app, so no
   // per-table state can live in the DOM. Reset only when the queue changes.
   const queuesView = { name: "", offset: 0, limit: 25 };
   const workersView = { queue: null, ...cursorView() };
@@ -229,6 +230,22 @@ const startDashboard = () => {
 
   const esc = escapeHtml;
 
+  // The leading icon of an action button: stroked in the button's own color (see `.icon` in app.css) and hidden from
+  // screen readers, since the label beside it says the same.
+  const ICON_PATHS = {
+    abort: '<circle cx="12" cy="12" r="9"/><path d="m5.7 5.7 12.6 12.6"/>',
+    close: '<path d="M6 6l12 12M18 6 6 18"/>',
+    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+    next: '<path d="m9 18 6-6-6-6"/>',
+    password: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    previous: '<path d="m15 18-6-6 6-6"/>',
+    retry: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8M21 3v5h-5"/>',
+  };
+  const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[name]}</svg>`;
+
+  // A status as a label. The API spells them in lowercase, which is also what the class names and filters use.
+  const statusLabel = (status) => status.charAt(0).toUpperCase() + status.slice(1);
+
   // Every read a page issues shares one controller, so leaving the page cancels a render still waiting on the server.
   // Without it a stalled poll held the single render slot: a click to another page changed the URL but left the old
   // page on screen — its Retry and Abort refused, since they act only on the page that is rendered — until the stale
@@ -247,6 +264,10 @@ const startDashboard = () => {
       // challenge, which the browser would otherwise meet with its own credentials dialog in place of the redirect
       // below.
       headers: { "X-PGQueue-Request": "dashboard", ...options.headers },
+    }).catch((error) => {
+      if (error?.name === "AbortError") throw error;
+      // The browser's own words for it, "Failed to fetch" or "Load failed", say nothing an operator can act on.
+      throw new Error("The dashboard server could not be reached.");
     });
     // Without built-in authentication there is no login form to go to: the 401 came from the application's own
     // middleware, so it fails like any other request, and a reload by the user hands the page back to that middleware.
@@ -265,11 +286,18 @@ const startDashboard = () => {
       });
       // The status goes with it: render() tells a page that is gone (a 404) from a refresh that failed (see
       // `retryableFailure`).
-      throw Object.assign(new Error(body.error || `${response.status} ${response.statusText}`), {
+      throw Object.assign(new Error(body?.error || `The dashboard server answered with an error (${response.status}).`), {
         status: response.status,
       });
     }
-    return exact ? parseJsonExactly(await response.text()) : response.json();
+    try {
+      return exact ? parseJsonExactly(await response.text()) : await response.json();
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      // Not JSON, as when the application's own middleware sent an expired session on to its sign-in page. The parser's
+      // words for it say nothing an operator can act on.
+      throw new Error("The dashboard server sent an answer this page could not read. Try reloading the page.");
+    }
   };
 
   const api = (path) => requestJson(path);
@@ -293,7 +321,7 @@ const startDashboard = () => {
   // as jsonBlock does for `metadata`.
   const statCell = (worker, key, render = compact) =>
     worker.stats_truncated
-      ? '<span class="truncated" title="stats exceeded the response cap">… truncated</span>'
+      ? '<span class="truncated" title="These statistics are too large to show here.">… truncated</span>'
       : esc(render(worker.stats?.[key]));
 
   // calendar/numberingSystem are load-bearing: clockText pastes these parts into
@@ -369,7 +397,7 @@ const startDashboard = () => {
   };
 
   const statusBadge = (status) =>
-    `<span class="status ${esc(status)}"><span class="dot"></span>${esc(status)}</span>`;
+    `<span class="status ${esc(status)}"><span class="dot"></span>${esc(statusLabel(status))}</span>`;
 
   // A truncated body arrives as the leading characters of the stored JSON, as
   // a string, because the server refuses to move an unbounded payload off the
@@ -404,7 +432,7 @@ const startDashboard = () => {
 
   const url = (href) => dashboardUrl(ROOT, href);
 
-  // render() replaces all of #app, so focus survives a repaint only by id.
+  // A paint can replace any part of #app, so focus survives a repaint only by id.
   // Every focusable control emitted by this file needs one, derived from its own
   // data so it is stable across repaints and across list reordering. Parts are
   // percent-encoded because ids may not contain whitespace and queue names may.
@@ -440,19 +468,19 @@ const startDashboard = () => {
 
   // The queue page has two pagers, so each button names the list it pages: two "Next" buttons told a screen reader
   // nothing about which table either one moved.
-  const PAGED_LISTS = { queues: "queues", workers: "workers", jobs: "jobs", crons: "cron jobs" };
+  const PAGED_LISTS = { queues: "Queues", workers: "Workers", jobs: "Jobs", crons: "Cron Jobs" };
 
   const pagerMarkup = (name, first, last, hasPrevious, hasNext) => {
-    const list = PAGED_LISTS[name] ?? name;
+    const list = PAGED_LISTS[name];
     return `<div class="pager">
       <span class="pager-summary">Showing ${first}-${last}</span>
       <div class="pager-controls">
         <button type="button" class="outline" id="${esc(domId("pager", name, "prev"))}"
-                data-pager="${esc(name)}" data-page="-1" aria-label="Previous page of ${esc(list)}"
-                ${hasPrevious ? "" : "disabled"}>Previous</button>
+                data-pager="${esc(name)}" data-page="-1" aria-label="Previous Page of ${esc(list)}"
+                ${hasPrevious ? "" : "disabled"}>${icon("previous")}Previous</button>
         <button type="button" class="outline" id="${esc(domId("pager", name, "next"))}"
-                data-pager="${esc(name)}" data-page="1" aria-label="Next page of ${esc(list)}"
-                ${hasNext ? "" : "disabled"}>Next</button>
+                data-pager="${esc(name)}" data-page="1" aria-label="Next Page of ${esc(list)}"
+                ${hasNext ? "" : "disabled"}>${icon("next")}Next</button>
       </div>
     </div>`;
   };
@@ -462,8 +490,8 @@ const startDashboard = () => {
       <details class="account-menu">
         <summary id="account-summary" title="Account actions">${esc(DASHBOARD_USER)}</summary>
         <ul>
-          <li><button type="button" id="account-action-password" data-account-action="password">Change password</button></li>
-          <li><button type="button" id="account-action-logout" data-account-action="logout">Log out</button></li>
+          <li><button type="button" id="account-action-password" data-account-action="password">${icon("password")}Change Password</button></li>
+          <li><button type="button" id="account-action-logout" data-account-action="logout">${icon("logout")}Log Out</button></li>
         </ul>
       </details>`
     : `<span title="Signed-in user">${esc(DASHBOARD_USER)}</span>`;
@@ -473,7 +501,7 @@ const startDashboard = () => {
     ? `<dialog class="app-dialog" id="password-dialog" aria-labelledby="password-dialog-title">
         <article>
           <form id="password-form">
-            <header><h2 id="password-dialog-title">Change password</h2></header>
+            <header><h2 id="password-dialog-title">Change Password</h2></header>
             <label for="current-password">Current password</label>
             <input id="current-password" name="current_password" type="password"
                    autocomplete="current-password" required>
@@ -485,8 +513,8 @@ const startDashboard = () => {
                    autocomplete="new-password" minlength="8" required>
             <p class="form-error" role="alert"></p>
             <footer>
-              <button type="button" class="secondary" id="password-cancel" data-account-action="cancel-password">Cancel</button>
-              <button type="submit" id="password-submit">Change password</button>
+              <button type="button" class="secondary" id="password-cancel" data-account-action="cancel-password">${icon("close")}Cancel</button>
+              <button type="submit" id="password-submit">${icon("password")}Change Password</button>
             </footer>
           </form>
         </article>
@@ -500,12 +528,12 @@ const startDashboard = () => {
           aria-describedby="abort-dialog-text">
         <article>
           <div>
-            <header><h2 id="abort-dialog-title">Abort this ${esc(noun)}?</h2></header>
+            <header><h2 id="abort-dialog-title">Abort This ${esc(noun)}?</h2></header>
             <p id="abort-dialog-text">A queued job will not run, and a running one stops where it is. A retry starts it
               over from the beginning.</p>
             <footer>
-              <button type="button" class="secondary" id="abort-cancel" data-close-dialog>Cancel</button>
-              <button type="button" id="abort-confirm" data-confirm-abort>Abort</button>
+              <button type="button" class="secondary" id="abort-cancel" data-close-dialog>${icon("close")}Cancel</button>
+              <button type="button" id="abort-confirm" data-confirm-abort>${icon("abort")}Abort</button>
             </footer>
           </div>
         </article>
@@ -522,7 +550,7 @@ const startDashboard = () => {
       <nav class="breadcrumbs" aria-label="Breadcrumb">
         <ol>${crumbs.join("")}</ol>
       </nav>
-      <div class="nav-context" aria-label="Dashboard context">
+      <div class="nav-context">
         <span class="refresh-error" hidden></span>
         ${accountControls()}
       </div>
@@ -551,7 +579,7 @@ const startDashboard = () => {
         (q) => `<tr ${rowNavAttrs(`/queues/${encodeURIComponent(q.name)}`, domId("row-queue", q.name))}>
           <td>${link(`/queues/${encodeURIComponent(q.name)}`, esc(q.name), domId("link-queue", q.name))}</td>
           <td>${q.oldest_ready_at ? when(q.oldest_ready_at) : signalBadge("Idle")}</td>
-          <td class="queue-state">${signalBadge(q.execution, executionTone(q.execution))}</td>
+          <td class="queue-state">${signalBadge(statusLabel(q.execution), executionTone(q.execution))}</td>
           <td>${q.next_scheduled_at ? when(q.next_scheduled_at) : "–"}</td>
           <td class="queue-state">${signalBadge(q.has_live_workers ? "Online" : "None", q.has_live_workers ? "complete" : "failed")}</td>
           <td>${q.latest_failure_or_abort_at ? when(q.latest_failure_or_abort_at) : "–"}</td>
@@ -595,9 +623,11 @@ const startDashboard = () => {
     // Captured, not re-read after the await: a Cron tab click landing mid-flight
     // would otherwise paint job rows under the cron header and pager.
     const kind = entryKind;
-    if (entryView.queue !== name) {
-      resetEntryView(entryView);
-      entryView.queue = name;
+    // Both kinds at once: the switch shows the other kind's filters before queueView runs for it.
+    for (const { view } of Object.values(entries)) {
+      if (view.queue === name) continue;
+      resetEntryView(view);
+      view.queue = name;
     }
     const params = new URLSearchParams();
     if (entryView.statuses.size) params.set("status", [...entryView.statuses].join(","));
@@ -626,10 +656,12 @@ const startDashboard = () => {
     ]);
     // The whole response is dropped, not just its cursor, or rows and pager get
     // built from state that has already moved — including a kind switch that
-    // left this tab's own view untouched. `null` is a contract with render():
-    // discard this paint and reissue.
+    // left this tab's own view untouched. The same goes for an answer render()
+    // would hold back: Next would page on from rows nobody saw. `null` is a
+    // contract with render(): discard this paint and reissue.
     if (
-      entryKind !== kind
+      repaintDeferred()
+      || entryKind !== kind
       || entryRequestKey(entryView, kind) !== issuedEntryRequest
       || workersView.cursor !== issuedWorkerCursor
     ) {
@@ -665,16 +697,15 @@ const startDashboard = () => {
       )
       .join("");
 
-    // data-entry-kind, not activeEntry(): the kind tab flips the active kind
-    // before the render lands, so for one round trip the markup on screen
-    // belongs to the previous kind. Handlers resolve the view from the target.
+    // The filters and the name search are the same controls for both kinds, ids included. The kind tab flips the active
+    // kind before its listing lands, and until then they already belong to the new kind, focus with them.
     const tabs = STATUSES.map((status) => {
       const selected = entryView.statuses.has(status);
-      return `<button type="button" id="${esc(domId("status-filter", kind, status))}" data-entry-kind="${esc(kind)}" data-status="${status}" aria-pressed="${selected}"><span class="status ${esc(status)}"><span class="dot"></span>${esc(status)}</span></button>`;
+      return `<button type="button" id="${esc(domId("status-filter", status))}" data-status="${status}" aria-pressed="${selected}">${statusBadge(status)}</button>`;
     }).join("");
 
     const suggestionsOpen = entryView.suggestionsOpen && entryView.suggestions.length > 0;
-    const suggestionId = (index) => `${entryKey.slice(0, -1)}-name-suggestion-${index}`;
+    const suggestionId = (index) => `job-name-suggestion-${index}`;
     // role="presentation" on the <li> because a listbox may only own options,
     // and tabindex="-1" because an aria-activedescendant combobox keeps focus on
     // the input — the arrows listen there and nowhere else. The <ul> carries one
@@ -682,8 +713,8 @@ const startDashboard = () => {
     // overflows a tab stop, where a Tab out of the input landed and the arrows
     // scrolled the list instead of moving through it.
     const suggestions = suggestionsOpen
-      ? `<ul class="name-suggestions" id="job-name-suggestions" role="listbox" tabindex="-1">${entryView.suggestions.map((suggestion, index) =>
-        `<li role="presentation"><button type="button" role="option" id="${esc(suggestionId(index))}" data-entry-kind="${esc(kind)}" data-job-name="${esc(suggestion)}" tabindex="-1" aria-selected="${index === entryView.suggestionIndex}">${esc(suggestion)}</button></li>`,
+      ? `<ul class="name-suggestions" id="job-name-suggestions" role="listbox" aria-label="Matching Job Names" tabindex="-1">${entryView.suggestions.map((suggestion, index) =>
+        `<li role="presentation"><button type="button" role="option" id="${suggestionId(index)}" data-job-name="${esc(suggestion)}" tabindex="-1" aria-selected="${index === entryView.suggestionIndex}">${esc(suggestion)}</button></li>`,
       ).join("")}</ul>`
       : "";
     // aria-controls and aria-activedescendant are emitted only alongside the
@@ -692,7 +723,7 @@ const startDashboard = () => {
     const activeSuggestion = suggestionsOpen
       && entryView.suggestionIndex >= 0
       && entryView.suggestionIndex < entryView.suggestions.length
-      ? ` aria-activedescendant="${esc(suggestionId(entryView.suggestionIndex))}"`
+      ? ` aria-activedescendant="${suggestionId(entryView.suggestionIndex)}"`
       : "";
 
     const rows = jobs
@@ -704,8 +735,8 @@ const startDashboard = () => {
             domId("link-entry", j.id),
           )}</td>
           <td class="job-name"><span title="${esc(j.name)}">${esc(j.name)}</span></td>
-          ${kind === "cron" ? `<td class="mono cron-expression">${esc(j.cron_expr ?? "–")}</td>` : ""}
-          <td><button type="button" class="status status-chip ${esc(j.status)}" id="${esc(domId("status-chip", j.id))}" data-entry-kind="${esc(kind)}" data-status="${esc(j.status)}" title="Filter by ${esc(j.status)}" aria-label="Filter by ${esc(j.status)}"><span class="dot"></span>${esc(j.status)}</button></td>
+          ${kind === "cron" ? `<td class="mono">${esc(j.cron_expr ?? "–")}</td>` : ""}
+          <td><button type="button" class="status status-chip ${esc(j.status)}" id="${esc(domId("status-chip", j.id))}" data-status="${esc(j.status)}" title="Filter by ${esc(statusLabel(j.status))}" aria-label="Filter by ${esc(statusLabel(j.status))}"><span class="dot"></span>${esc(statusLabel(j.status))}</button></td>
           <td class="num">${j.attempts}/${j.max_attempts}</td>
           <td>${when(j.scheduled_at)}</td>
           <td>${when(j.completed_at)}</td>
@@ -746,9 +777,9 @@ const startDashboard = () => {
           <div class="filter-group">
             <div class="segmented" role="group" aria-label="Filter jobs by status">${tabs}</div>
           </div>
-          <form class="search-filter job-name-search" data-entry-kind="${esc(kind)}" aria-label="Search by job name">
+          <form class="search-filter job-name-search" aria-label="Search by job name">
             <div class="search-field">
-              <input type="search" id="${entryKey.slice(0, -1)}-name-filter" placeholder="Search by job name"
+              <input type="search" id="job-name-filter" placeholder="Search by job name"
                      aria-label="Search by job name" autocomplete="off" spellcheck="false"
                      role="combobox" aria-expanded="${suggestionsOpen}"
                      ${suggestionsOpen ? 'aria-controls="job-name-suggestions"' : ""}${activeSuggestion}
@@ -823,19 +854,19 @@ const startDashboard = () => {
       [`<div class="detail-heading">
         <h2>${detailLabel} ${esc(job.id)}</h2>
         <div class="actions">
-          <button type="button" id="action-retry" data-action="retry" ${retryable ? "" : "disabled"}>Retry</button>
-          <button type="button" class="secondary" id="action-abort" data-action="abort" ${abortable ? "" : "disabled"}>Abort</button>
+          <button type="button" id="action-retry" data-action="retry" ${retryable ? "" : "disabled"}>${icon("retry")}Retry</button>
+          <button type="button" class="secondary" id="action-abort" data-action="abort" ${abortable ? "" : "disabled"}>${icon("abort")}Abort</button>
         </div>
       </div>`,
       `<div class="action-message" hidden>
         <span class="action-message-text"></span>
         <button type="button" class="secondary" id="action-message-dismiss"
-                data-dismiss-action-message aria-label="Dismiss message">Dismiss</button>
+                data-dismiss-action-message aria-label="Dismiss Message">${icon("close")}Dismiss</button>
       </div>`,
       `<div class="table-frame"><div class="table-scroll" data-scroll-key="job-details"><table class="data-table">
         ${detailRow("ID", `<span class="mono">${esc(job.id)}</span>`)}
         ${detailRow("Name", esc(job.name))}
-        ${isCron ? detailRow("Schedule (UTC)", `<span class="mono cron-expression">${esc(job.cron_expr ?? "–")}</span>`) : ""}
+        ${isCron ? detailRow("Schedule (UTC)", `<span class="mono">${esc(job.cron_expr ?? "–")}</span>`) : ""}
         ${detailRow("Status", statusBadge(job.status))}
         ${detailRow("Attempts", `${job.attempts}/${job.max_attempts}`)}
         ${detailRow("Priority", job.priority)}
@@ -852,7 +883,7 @@ const startDashboard = () => {
         ${detailRow("Result", jsonBlock(job.result, job.result_truncated, "job-result"))}
         ${detailRow("Metadata", jsonBlock(job.meta, job.meta_truncated, "job-meta"))}
       </table></div></div>`,
-      abortDialog(isCron ? "cron job" : "job")],
+      abortDialog(isCron ? "Cron Job" : "Job")],
       "detail-page",
     );
   };
@@ -908,11 +939,28 @@ const startDashboard = () => {
   // lost the selection mid-drag. Only a repaint of the page already shown waits — a navigation never does — and it
   // lands as soon as the selection collapses (the `selectionchange` listener below).
   const selectingText = () => {
-    if (location.pathname !== renderedPath) return false;
+    if (location.pathname !== paintedPath) return false;
     const selection = document.getSelection?.();
     return Boolean(selection && !selection.isCollapsed && app.contains?.(selection.anchorNode));
   };
-  const repaintDeferred = () => composing || app.querySelector(".app-dialog[open]") || selectingText();
+  // The gestures under way on the page, each the timer that takes it to have ended. A repaint replaces a box being
+  // scrolled, which ends a wheel or touch scroll and its momentum, and it replaces a control held down, which then gets
+  // no click. Like a selection, they hold back only a repaint of the page already shown. A scroll does not hold back
+  // one an action has asked for, which clears `lastMarkup`: a filter or page turn scrolls its table back to the top
+  // itself, and the event that raised held its answer back and then fetched it a second time.
+  const gestures = { press: null, scroll: null };
+  const hold = (gesture, ms) => {
+    clearTimeout(gestures[gesture]);
+    gestures[gesture] = setTimeout(() => {
+      gestures[gesture] = null;
+      resumeRender();
+    }, ms);
+  };
+  const repaintDeferred = () =>
+    composing
+    || app.querySelector(".app-dialog[open]")
+    || selectingText()
+    || (location.pathname === paintedPath && (gestures.press || (gestures.scroll && lastMarkup !== null)));
   // An action on the page gives the selection up instead. The repaint it asks for replaces the selected text anyway,
   // and a click on a button leaves a selection standing, so a filter, a page turn or an applied Abort otherwise waited
   // for the operator to click on some text and a poll to come round, while its state had already moved: a second
@@ -963,7 +1011,7 @@ const startDashboard = () => {
   // poll that got the same answer — every poll, on a purged job's or a stopped worker's page left open — and each
   // rebuild closed the account menu, dropped focus and wiped an account message.
   const paint = (nextMarkup, issuedPath) => {
-    if (nextMarkup === lastMarkup) return;
+    if (nextMarkup === lastMarkup && staleParts.size === 0) return;
     const [headerMarkup, pageMarkup] = splitHeader(nextMarkup);
     const [shellMarkup, partMarkups] = splitParts(pageMarkup);
     // A header the paint would rebuild unchanged is kept as it is, with what it holds that its markup does not: the
@@ -1064,15 +1112,15 @@ const startDashboard = () => {
     }
     // focus() on a disabled element is a no-op, so finding it is not enough
     // — focus would fall to <body>. A pager reaches this by working normally
-    // (Next on the last page), and its sibling takes the paging over. An
+    // (Next on the last page), and its sibling takes the paging over, unless
+    // a poll left a single page and disabled both: then the crumb does. An
     // action reaches it once applied, or once the job moves on under a poll,
     // and hands focus to the page's crumb, which a repaint keeps (see
     // `keptHeader`): never to the other action, where after an applied Abort
     // the next Enter would run on Retry the job just aborted.
     if (nextActive?.disabled) {
-      nextActive = nextActive.matches("[data-action]")
-        ? app.querySelector(`#${CURRENT_CRUMB_ID}`)
-        : nextActive.closest(".pager-controls")?.querySelector("button:not(:disabled)") ?? null;
+      nextActive = nextActive.closest(".pager-controls")?.querySelector("button:not(:disabled)")
+        ?? app.querySelector(`#${CURRENT_CRUMB_ID}`);
     }
     // A navigation leaves nothing of the old focus behind, and focus fell to <body>, where a screen reader said nothing
     // of the page that replaced the last one. The current crumb names it instead.
@@ -1097,7 +1145,6 @@ const startDashboard = () => {
     placeSuggestionList();
     // The list is rebuilt as a fresh <ul>, so its scroll offset goes with the
     // old one and paintSuggestionSelection's scrollIntoView never re-runs.
-    // Read from the DOM: this markup may belong to the non-active kind.
     app
       .querySelector('.name-suggestions [role=option][aria-selected="true"]')
       ?.scrollIntoView({ block: "nearest" });
@@ -1110,6 +1157,8 @@ const startDashboard = () => {
       return;
     }
     rendering = true;
+    // This render answers every request made before it, a poll held back since then included.
+    renderRequested = false;
     // route() reads nothing but the path, so the path is the whole identity of
     // the requested view — a navigation mid-flight invalidates the response.
     const issuedPath = location.pathname;
@@ -1149,16 +1198,30 @@ const startDashboard = () => {
         return;
       }
       if (navigationPending) lastMarkup = null;
-      paint(errorView(error), issuedPath);
+      const errorMarkup = errorView(error);
+      const repeated = errorMarkup === lastMarkup;
+      const focused = document.activeElement;
+      paint(errorMarkup, issuedPath);
       // The error page stands in for no page: a later failure replaces it, rather than counting as a refresh of it.
       renderedPath = null;
+      // Read out when it appears, not on every poll that gets the same answer. It takes the page's controls with it, so
+      // focus that was on one of them goes to the crumb, or it fell to <body>.
+      if (!repeated) {
+        if (focused !== document.body && document.activeElement === document.body) {
+          app.querySelector(`#${CURRENT_CRUMB_ID}`)?.focus({ preventScroll: true });
+        }
+        announce(error.message || String(error));
+      }
     } finally {
       rendering = false;
-      if (renderRequested) {
-        renderRequested = false;
-        void render();
-      }
+      if (renderRequested) void render();
     }
+  };
+
+  // Runs a repaint that was held back, once nothing holds it back any more. A caret move calls this too, so it acts
+  // only when a repaint is waiting.
+  const resumeRender = () => {
+    if (renderRequested) void render();
   };
 
   const resetEntryView = (view) => {
@@ -1210,10 +1273,7 @@ const startDashboard = () => {
     if (!navigationPending) return;
     navigationPending = false;
     app.querySelector(".page-content")?.removeAttribute("aria-busy");
-    // An action posted meanwhile keeps them disabled, as its own repaint would (see paint).
-    if (!actionInFlight) {
-      for (const button of navigationDisabled) button.disabled = false;
-    }
+    for (const button of navigationDisabled) button.disabled = false;
     navigationDisabled = [];
   };
 
@@ -1222,11 +1282,13 @@ const startDashboard = () => {
   // control shows its new state at once, and the table it changes is marked busy, which app.css dims after a beat; the
   // paint that lands replaces both. That paint is forced, and rebuilds the part of the page they sit in, or a second
   // click that brings the listing back to the state on screen would match `lastMarkup`, or that part's last markup, be
-  // skipped, and leave the table busy.
+  // skipped, and leave the table busy. A poll still waiting on the server was for the listing being replaced, so it is
+  // cancelled rather than waited out.
   const markListingPending = (frame) => {
     frame?.setAttribute("aria-busy", "true");
     markStale(frame);
     lastMarkup = null;
+    abandonPageReads();
   };
 
   const resetTableScroll = (name) => {
@@ -1248,7 +1310,8 @@ const startDashboard = () => {
 
   // `name` is committed exactly as given: the listing's filter is an exact match and a job name may carry edge
   // whitespace, so both typed queries and picked suggestions must preserve it.
-  const chooseJobName = (view, key, name) => {
+  const chooseJobName = (name) => {
+    const { view, key } = activeEntry();
     dropSelection();
     cancelSuggestionFetch(view);
     view.name = name;
@@ -1259,9 +1322,14 @@ const startDashboard = () => {
     resetCursor(view);
     resetTableScroll(key);
     markListingPending(app.querySelector(".jobs-section .table-frame"));
-    // The clicked option's list is gone by the next paint, so focus needs an id
-    // that still exists for render() to restore it to.
-    suggestionCombobox()?.focus();
+    // At once, like the rest of the control: the listing can take a while. Focus moves first, since the clicked option
+    // may hold it and goes with the list.
+    const input = suggestionCombobox();
+    if (input) {
+      input.value = name;
+      input.focus();
+    }
+    removeSuggestionList();
     void render();
   };
 
@@ -1275,11 +1343,10 @@ const startDashboard = () => {
   // paint marks it, and Enter commits from it.
   const suggestionOptions = () => app.querySelectorAll(".name-suggestions [role=option]");
 
-  // lastMarkup goes with the list, and the part it was in is marked stale: the DOM
-  // no longer matches what render() last painted, so identical next markup would
-  // compare equal and be skipped, or that part kept. Only
-  // when something was removed — this runs on every click, and every move of
-  // focus, outside the search.
+  // The part the list was in is marked stale: the DOM no longer matches what
+  // render() last painted, so identical next markup would be skipped. Only when
+  // something was removed: this runs on every click, and every move of focus,
+  // outside the search.
   const removeSuggestionList = () => {
     const list = app.querySelector(".name-suggestions");
     if (!list) return;
@@ -1291,7 +1358,6 @@ const startDashboard = () => {
       input.removeAttribute("aria-controls");
       input.removeAttribute("aria-activedescendant");
     }
-    lastMarkup = null;
   };
 
   // Closes the list of either kind and cancels whatever would open it again: the
@@ -1393,19 +1459,14 @@ const startDashboard = () => {
     notice.title = "";
   };
 
-  const loadJobNameSuggestions = async (view, kind) => {
+  const loadJobNameSuggestions = async () => {
+    const { view } = activeEntry();
     const prefix = view.query;
     const requestId = view.suggestionRequest + 1;
     view.suggestionRequest = requestId;
-    if (!prefix) {
-      view.suggestions = [];
-      view.suggestionsOpen = false;
-      void render();
-      return;
-    }
     const { queue } = route();
     if (!queue) return;
-    const params = new URLSearchParams({ kind, prefix });
+    const params = new URLSearchParams({ kind: entryKind, prefix });
     // The same status filter the listing sends, so a suggestion can never name
     // a job the listing beside it then filters away.
     if (view.statuses.size) params.set("status", [...view.statuses].join(","));
@@ -1416,19 +1477,18 @@ const startDashboard = () => {
       if (!isSuggestionResponseCurrent(view, requestId, prefix)) return;
       view.suggestions = names;
       view.suggestionIndex = -1;
+      // Nothing to open, and Escape stays with the search box's own clear.
+      if (names.length === 0) return;
       // Shown only to someone still in this search box. Focus that moves on to
       // something else cancels the request (the `focusin` listener below), but
       // focus can also leave for nowhere, as when a phone's keyboard is put
       // away, and the list then opened over the rows with no input to dismiss it
       // from. The names stay, for the arrows.
-      if (document.activeElement?.id !== `${kind}-name-filter`) return;
+      if (document.activeElement?.id !== "job-name-filter") return;
       view.suggestionsOpen = true;
       void render();
     } catch {
-      if (!isSuggestionResponseCurrent(view, requestId)) return;
-      view.suggestions = [];
-      view.suggestionsOpen = false;
-      void render();
+      // No suggestions, then: the list closed with the keystroke that asked for them.
     }
   };
 
@@ -1444,18 +1504,9 @@ const startDashboard = () => {
   };
 
   // Posts the Retry or Abort `action` names for the job on screen, and reports the outcome. A click on Retry comes
-  // here directly, and one on Abort once its confirmation is answered, past the same guards either way.
+  // here directly, and one on Abort once its confirmation is answered; the click handler has checked both.
   const runAction = async (action) => {
-    // actionInFlight, not action.disabled alone: `disabled` lives on the node
-    // and is not in the markup, so a repaint during the POST installs a fresh
-    // enabled button. Running jobs repaint on every heartbeat, so this window
-    // is normal.
-    if (action.disabled || actionInFlight) return;
-    // Navigation changes the URL before its response replaces the previous job's buttons, and Back can change it
-    // under an open confirmation too.
-    if (location.pathname !== renderedPath) return;
     const { queue, id } = route();
-    if (!queue || !id) return;
     // Now, not before the repaint below: the post is awaited, and a selection made meanwhile is a newer one.
     dropSelection();
     clearActionMessage();
@@ -1506,6 +1557,8 @@ const startDashboard = () => {
         applied = true;
         lastMarkup = null;
         markStale(action);
+        // A read already on its way predates the action, and would paint the old status beside the message below.
+        abandonPageReads();
         // An applied abort otherwise changed one status badge, and nothing was read out at all.
         if (action.dataset.action === "abort" && stillHere()) setActionMessage("Abort requested.", false);
       }
@@ -1539,6 +1592,8 @@ const startDashboard = () => {
     }
   };
 
+  const closeAccountMenu = () => app.querySelector(".account-menu[open]")?.removeAttribute("open");
+
   app.addEventListener("click", async (event) => {
     const accountAction = event.target.closest("button[data-account-action]");
     if (accountAction) {
@@ -1546,7 +1601,7 @@ const startDashboard = () => {
       clearAccountMessage();
       const dialog = app.querySelector("#password-dialog");
       if (accountAction.dataset.accountAction === "password") {
-        app.querySelector(".account-menu")?.removeAttribute("open");
+        closeAccountMenu();
         dialog?.querySelector("form")?.reset();
         const error = dialog?.querySelector(".form-error");
         if (error) error.textContent = "";
@@ -1587,14 +1642,13 @@ const startDashboard = () => {
     const nameOption = event.target.closest("button[data-job-name]");
     if (nameOption) {
       event.preventDefault();
-      const { view, key } = entries[nameOption.dataset.entryKind];
-      chooseJobName(view, key, nameOption.dataset.jobName);
+      chooseJobName(nameOption.dataset.jobName);
       return;
     }
     const tab = event.target.closest("button[data-status]");
     if (tab) {
       event.preventDefault();
-      const { view: entryView, key: entryKey } = entries[tab.dataset.entryKind];
+      const { view: entryView, key: entryKey } = activeEntry();
       const { status } = tab.dataset;
       if (entryView.statuses.has(status)) {
         entryView.statuses.delete(status);
@@ -1603,10 +1657,11 @@ const startDashboard = () => {
       }
       resetCursor(entryView);
       resetTableScroll(entryKey);
-      // A status chip in a row toggles the same filter, so the filter's own button shows it either way.
-      app
-        .querySelector(`#${domId("status-filter", tab.dataset.entryKind, status)}`)
-        ?.setAttribute("aria-pressed", String(entryView.statuses.has(status)));
+      // A status chip in a row toggles the same filter, so the filter's own button shows it either way. It takes the
+      // chip's focus too: the chip's row may not be in the new listing, and focus fell to <body> with it.
+      const filter = app.querySelector(`#${domId("status-filter", status)}`);
+      filter?.setAttribute("aria-pressed", String(entryView.statuses.has(status)));
+      if (tab !== filter && document.activeElement === tab) filter?.focus({ preventScroll: true });
       markListingPending(app.querySelector(".jobs-section .table-frame"));
       // Emptied rather than re-asked: the names answered the old filter, and the
       // arrows fall back to this array whenever no list is on screen. Re-asking
@@ -1625,6 +1680,12 @@ const startDashboard = () => {
         for (const kind of Object.keys(entries)) {
           app.querySelector(`#kind-tab-${kind}`)?.setAttribute("aria-pressed", String(kind === entryKind));
         }
+        const { statuses, query } = activeEntry().view;
+        app.querySelectorAll(".segmented button[data-status]").forEach((button) => {
+          button.setAttribute("aria-pressed", String(statuses.has(button.dataset.status)));
+        });
+        const input = suggestionCombobox();
+        if (input) input.value = query;
         markListingPending(app.querySelector(".jobs-section .table-frame"));
       }
       dropSelection();
@@ -1655,7 +1716,8 @@ const startDashboard = () => {
       if (name === "queues") {
         queuesView.offset = Math.max(0, queuesView.offset + direction * queuesView.limit);
       } else {
-        const view = { workers: workersView, jobs: entries.job.view, crons: entries.cron.view }[name];
+        // The pager of the kind just switched away from stays on screen until the other one's listing lands.
+        const view = { workers: workersView, [activeEntry().key]: activeEntry().view }[name];
         if (!view) return;
         if (direction > 0 && view.nextCursor) {
           view.history.push({ cursor: view.cursor, start: view.start });
@@ -1698,10 +1760,14 @@ const startDashboard = () => {
       closeDialog.closest("dialog")?.close();
       return;
     }
+    // actionInFlight, not action.disabled alone: `disabled` lives on the node and is not in the markup, so a repaint
+    // during the POST installs a fresh enabled button. Running jobs repaint on every heartbeat, so this window is
+    // normal.
     const action = event.target.closest("button[data-action]");
     if (action && !action.disabled && !actionInFlight) {
       event.preventDefault();
-      // Navigation changes the URL before its response replaces the previous job's buttons.
+      // Navigation changes the URL before its response replaces the previous job's buttons. One under an open
+      // confirmation closes it (see markNavigating).
       if (location.pathname !== renderedPath) return;
       if (action.dataset.action === "abort") {
         abortOpener = action;
@@ -1734,7 +1800,7 @@ const startDashboard = () => {
         });
         form.reset();
         app.querySelector("#password-dialog")?.close();
-        setAccountMessage("Password changed", false);
+        setAccountMessage("Password changed.", false);
       } catch (submitError) {
         error.textContent = submitError.message;
       } finally {
@@ -1745,21 +1811,23 @@ const startDashboard = () => {
     if (!event.target.matches(".search-filter")) return;
     event.preventDefault();
     if (!event.target.matches(".job-name-search")) return;
-    const { view, key } = entries[event.target.dataset.entryKind];
+    const { view } = activeEntry();
     // Read back out of the painted list, not view.suggestions — see
     // suggestionOptions. Escape and outside clicks remove the list entirely, so
     // there is nothing to read and the typed query stands.
     const selected = suggestionOptions()[view.suggestionIndex]?.dataset.jobName;
-    chooseJobName(view, key, selected ?? view.query);
+    chooseJobName(selected ?? view.query);
   });
 
   app.addEventListener("keydown", (event) => {
-    if (event.target.matches("#job-name-filter, #cron-name-filter")) {
+    // Space clicks a button on its release, and only the button it was pressed on.
+    if (event.key === " ") hold("press", PRESS_LIMIT_MS);
+    if (event.target.matches("#job-name-filter")) {
       // Mid-composition the keys belong to the IME: the arrows pick its
       // candidates and Escape cancels it. Safari flags some of those keydowns
       // only through keyCode 229, the code for a key the IME consumed.
       if (event.isComposing || event.keyCode === 229) return;
-      const view = entries[event.target.id === "cron-name-filter" ? "cron" : "job"].view;
+      const { view } = activeEntry();
       // Clamped to what is painted; state stands in only when nothing is, which
       // is how the arrows reopen a list Escape or an outside click removed.
       const options = suggestionOptions();
@@ -1825,9 +1893,8 @@ const startDashboard = () => {
       clearTimeout(queueSearchTimer);
       queueSearchTimer = setTimeout(render, 250);
     }
-    const kind = { "job-name-filter": "job", "cron-name-filter": "cron" }[event.target.id];
-    if (kind) {
-      const { view, key } = entries[kind];
+    if (event.target.id === "job-name-filter") {
+      const { view, key } = activeEntry();
       const committed = view.name;
       view.query = event.target.value;
       if (view.query !== view.name) view.name = "";
@@ -1844,20 +1911,28 @@ const startDashboard = () => {
       if (view.name !== committed) {
         resetCursor(view);
         resetTableScroll(key);
+        // Not left to the suggestion timer below, which focus moving on cancels.
+        markListingPending(app.querySelector(".jobs-section .table-frame"));
+        void render();
       }
-      suggestionTimer = setTimeout(() => loadJobNameSuggestions(view, kind), 250);
+      if (view.query) suggestionTimer = setTimeout(loadJobNameSuggestions, 250);
     }
   });
 
   document.addEventListener("click", (event) => {
-    const accountMenu = app.querySelector(".account-menu[open]");
-    if (accountMenu && !event.target.closest(".account-menu")) {
-      accountMenu.removeAttribute("open");
-    }
+    if (!event.target.closest(".account-menu")) closeAccountMenu();
     if (!event.target.closest(".job-name-search")) closeNameSuggestions();
   });
 
-  // Focus that moves on out of the search closes its list, as a click elsewhere
+  // Escape closes the account menu from wherever focus is: Safari leaves it on <body> when the menu is clicked open.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !app.querySelector(".account-menu[open]")) return;
+    event.preventDefault();
+    closeAccountMenu();
+    app.querySelector("#account-summary")?.focus();
+  });
+
+  // Focus that moves on out of the search or the account menu closes its list, as a click elsewhere
   // does: a Tab otherwise left the list open over the rows below, where Escape no
   // longer reached it, and an answer landing after the Tab opened it there.
   // `focusin`, not `focusout`: Safari, and Firefox on macOS, do not focus a
@@ -1865,6 +1940,7 @@ const startDashboard = () => {
   // search to nowhere, and closing on that would pull the list out from under
   // the click.
   document.addEventListener("focusin", (event) => {
+    if (!event.target.closest?.(".account-menu")) closeAccountMenu();
     if (!event.target.closest?.(".job-name-search")) closeNameSuggestions();
   });
 
@@ -1879,10 +1955,7 @@ const startDashboard = () => {
       const opener = event.target.id === "password-dialog" ? app.querySelector("#account-summary") : abortOpener;
       abortOpener = null;
       if (opener?.isConnected && !opener.disabled) opener.focus();
-      if (renderRequested) {
-        renderRequested = false;
-        void render();
-      }
+      resumeRender();
     },
     true,
   );
@@ -1894,19 +1967,23 @@ const startDashboard = () => {
   });
   app.addEventListener("compositionend", () => {
     composing = false;
-    if (renderRequested) {
-      renderRequested = false;
-      void render();
-    }
+    resumeRender();
   });
-  // A repaint selectingText() held back lands once the selection collapses, not up to a poll later. Fired on every
-  // caret move, so it acts only when a repaint is waiting and nothing else still holds it back.
-  document.addEventListener("selectionchange", () => {
-    if (renderRequested && !rendering && !repaintDeferred()) {
-      renderRequested = false;
-      void render();
-    }
-  });
+  // A repaint selectingText() held back lands once the selection collapses, not up to a poll later.
+  document.addEventListener("selectionchange", resumeRender);
+  // `scroll` does not bubble, hence the capture phase. A pause ends the scroll rather than `scrollend`, which Safari
+  // only gained in 26.2.
+  app.addEventListener("scroll", () => hold("scroll", SCROLL_IDLE_MS), { capture: true, passive: true });
+  // A press on a scroll bar may never report its release, hence the limit. The click follows the release, so the hold
+  // ends just after it.
+  app.addEventListener("pointerdown", () => hold("press", PRESS_LIMIT_MS));
+  // Only the release of what is held down ends the hold: another key let go of during a press ended it early, and with
+  // nothing held it started one, which threw away an answer landing at that moment and fetched it again.
+  for (const release of ["pointerup", "pointercancel", "keyup"]) {
+    document.addEventListener(release, (event) => {
+      if (gestures.press && (event.type !== "keyup" || event.key === " ")) hold("press", 0);
+    });
+  }
 
   // Back and Forward leave the page just as navigate() does, with no click for
   // the document handler to catch.
@@ -1917,8 +1994,15 @@ const startDashboard = () => {
     markNavigating();
     void render();
   });
+  // A page left for the sign-in page is never repainted (see requestJson), and a browser that kept it for Back shows it
+  // as it was, signed out or not. WebKit keeps one served over plain HTTP, `no-store` or not.
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) window.location.reload();
+  });
+  // A poll that comes due while the last render is still waiting on the server is skipped. Queued, it started the
+  // moment that one ended, so every open tab queried a slow server without a pause.
   setInterval(() => {
-    if (document.visibilityState === "visible") void render();
+    if (document.visibilityState === "visible" && !rendering) void render();
   }, REFRESH_MS);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void render();

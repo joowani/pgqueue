@@ -35,9 +35,12 @@ pub struct QueueCounts {
     pub running: i64,
     /// Jobs queued for a future execution time.
     pub scheduled: i64,
-    /// Retained jobs whose handler reported an error on their last allowed
-    /// attempt, and jobs a claim failed because their stored JSON could not be
-    /// read, which no handler can run.
+    /// Retained jobs that reported an error on their last allowed attempt or
+    /// one that is never retried
+    /// ([`JobErrorKind::Decode`](crate::JobErrorKind::Decode) and
+    /// [`JobErrorKind::Extract`](crate::JobErrorKind::Extract)), and jobs a
+    /// claim failed because their stored JSON could not be read, which no
+    /// handler can run.
     ///
     /// Not every exhausted job: an attempt the [`Sweeper`]
     /// recovers never reports a handler error, so when it was the last one the
@@ -70,8 +73,9 @@ pub struct QueueCounts {
 pub struct QueueStats {
     /// Jobs finished successfully.
     pub complete: u64,
-    /// Jobs whose handler reported an error on their last allowed attempt, and
-    /// jobs a claim failed because their stored JSON could not be read.
+    /// Jobs that reported an error on their last allowed attempt or one that is
+    /// never retried, and jobs a claim failed because their stored JSON could
+    /// not be read.
     /// Exhausting the attempts by way of the [`Sweeper`] counts
     /// under [`QueueStats::aborted`] instead — see [`QueueCounts::failed`].
     pub failed: u64,
@@ -355,6 +359,9 @@ impl QueueNotifyListener {
             {
                 Ok(listener) => {
                     connected_flag.store(true, Ordering::Release);
+                    // As after a reconnect: a job enqueued before the subscription notified nobody, so a fetcher that
+                    // polled just before it would leave the job until its next poll.
+                    let _ = wakeup_tx.send(());
                     Some(listener)
                 }
                 Err(error) => {
@@ -368,9 +375,8 @@ impl QueueNotifyListener {
             };
             let mut reconnect_delay = LISTENER_RECONNECT_INITIAL_DELAY;
             loop {
-                // PgListener absorbs simple drops itself. A surfaced error
-                // requires a fresh subscription; polling fallbacks cover
-                // notifications lost while that subscription is rebuilt.
+                // Every lost session ends up here for a fresh subscription, one that merely disconnected included.
+                // Polling covers the notifications lost while it is rebuilt.
                 let Some(active_listener) = listener.as_mut() else {
                     tokio::time::sleep(reconnect_delay).await;
                     match connect_notify_listener(&pool, &notify_channel, &done_channel, probe.timeout).await {
@@ -418,8 +424,6 @@ impl QueueNotifyListener {
                 };
                 match received {
                     Ok(Some(notification)) => {
-                        // Only a change wakes the health subscribers, not every notification.
-                        health_tx.send_if_modified(|health| health.take().is_some());
                         if notification.channel() == done_channel {
                             match parse_done_event(notification.payload()) {
                                 Ok(event) => {
@@ -755,8 +759,12 @@ impl QueueBuilder {
     /// started notification listener opens one additional connection, plus one
     /// replacement if cleanup stalls, without occupying a slot in this pool.
     /// Each worker also opens one connection for the lease it
-    /// renews (see [`QueueBuilder::connections`]); both are opened from the
-    /// pool's connect options, without its `after_connect` hook.
+    /// renews and, if this pool fails it while it shuts down, up to two to give
+    /// back its unfinished jobs (see [`QueueBuilder::connections`]). All of them
+    /// are opened from the pool's connect options, without its `after_connect`
+    /// hook. So the role in those options needs the privileges itself: where the
+    /// hook grants them, as with `SET ROLE`, a worker does both through this pool
+    /// instead.
     ///
     /// The pool must connect directly to PostgreSQL or through a session-mode
     /// proxy. Transaction and statement pooling are unsupported because the
@@ -768,7 +776,7 @@ impl QueueBuilder {
 
     /// Pool sizing (ignored when [`QueueBuilder::pool`] is used). Defaults:
     /// 2..=10. Connections outside this pool count against the server's own
-    /// `max_connections` too, so a process running one worker peaks at
+    /// `max_connections` too, so a process running one worker normally peaks at
     /// `max + 4`: a lazily started notification listener and one replacement
     /// while a silent listener's cleanup finishes; while this process
     /// holds sweep leadership, the connection carrying the session-scoped
@@ -777,6 +785,8 @@ impl QueueBuilder {
     /// renews its liveness lease on, kept apart so that neither a saturated pool
     /// nor a pooled connection gone dead while idle can hold a heartbeat until
     /// the lease lapses. A worker refused that one renews through the pool.
+    /// If the pool's connections fail a worker while it shuts down, as after a
+    /// failover, it opens up to two more to give back its unfinished jobs.
     ///
     /// Sizing this past what the server will grant fails late and opaquely.
     /// PostgreSQL answers a refused connection with `53300 too_many_connections`,
@@ -785,7 +795,7 @@ impl QueueBuilder {
     /// `CONNECTION LIMIT` (or the server's `max_connections`) makes
     /// [`QueueBuilder::connect`] block for that long and then return
     /// `Error::Db(sqlx::Error::PoolTimedOut)`, which names neither the role nor
-    /// the limit. Size `max + 3` per process, plus one per worker, against the
+    /// the limit. Size `max + 3` per process, plus three per worker, against the
     /// limit rather than diagnosing it from that error.
     pub fn connections(mut self, min: u32, max: u32) -> Self {
         self.min_connections = min;
@@ -1024,7 +1034,7 @@ impl Queue {
     /// A dedupe-key collision returns the existing live job's id.
     #[cfg(feature = "_test")]
     pub async fn enqueue_raw(&self, job: JobRequest) -> Result<EnqueueResult<Uuid>, Error> {
-        raw_enqueue_result(self.database.enqueue_raw_delayed_result(job, None, false, None).await?)
+        raw_enqueue_result(self.database.enqueue_raw_delayed_result(job, None).await?)
     }
 
     /// Enqueues an untyped job inside a caller-owned transaction. Test-only,
@@ -1046,7 +1056,7 @@ impl Queue {
         transaction: &mut sqlx::PgTransaction<'_>,
         job: JobRequest,
     ) -> Result<EnqueueResult<Uuid>, Error> {
-        raw_enqueue_result(self.database.enqueue_raw_delayed_in_result(transaction, job, None, false).await?)
+        raw_enqueue_result(self.database.enqueue_raw_delayed_in_result(transaction, job, None).await?)
     }
 
     /// Requests an abort. Queued jobs finish as `aborted` immediately; running

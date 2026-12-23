@@ -209,7 +209,7 @@ pub(crate) fn swept_marker() -> &'static Value {
 /// healthy, and a leader that cannot sweep must not lock its peers out. A pass
 /// that stays in flight past a one-minute deadline is abandoned and releases
 /// leadership the same way, so a pooled connection that will never answer
-/// cannot stall sweeping cluster-wide (see `SWEEP_PASS_TIMEOUT`). Call
+/// cannot stall sweeping cluster-wide. Call
 /// [`Sweeper::release`] on graceful shutdown; dropping without releasing closes
 /// the connection in the background, which also frees the session-scoped
 /// advisory lock.
@@ -219,7 +219,7 @@ pub(crate) fn swept_marker() -> &'static Value {
 /// released or dropped. A leader that cannot release at all — its host lost,
 /// its network cut, the leadership connection itself no longer answering —
 /// holds the lock until the server gives up on the session, which it is told to
-/// do within about 30 seconds (see `ACQUIRE_LEADERSHIP_SQL`). A leader process
+/// do within about 30 seconds. A leader process
 /// that is frozen rather than gone keeps it until it resumes.
 ///
 /// [`Sweeper::sweep`] is cancellation-safe: dropping the future — which is what
@@ -340,17 +340,28 @@ impl Sweeper {
         let batch_size = self.database.sweep_batch_size();
         let grace_ms = duration_to_ms(self.database.sweep_grace());
         let mut report = SweeperReport { leader: true, ..SweeperReport::default() };
+        // A purge the server refuses is reported once the rest of the pass is done. An application's foreign key to
+        // `pgqueue.jobs` can refuse one on every pass, and returning there left the queue's stuck jobs unrecovered. An
+        // error that is not the server's answer still ends the pass: each step would wait it out again.
+        let mut refused = None;
+        let mut unless_refused = |purged: Result<u64, Error>| match purged {
+            Err(error @ Error::Db(sqlx::Error::Database(_))) => {
+                refused.get_or_insert(error);
+                Ok(0)
+            }
+            purged => purged,
+        };
 
         if operations.expired_jobs {
-            report.purged_jobs = self.purge_expired_jobs(batch_size).await?;
+            report.purged_jobs = unless_refused(self.purge_expired_jobs(batch_size).await)?;
             report.unfinished.expired_jobs = report.purged_jobs == batch_size as u64;
         }
         if operations.cron_occurrences {
-            let purged = self.purge_cron_occurrences(batch_size).await?;
+            let purged = unless_refused(self.purge_cron_occurrences(batch_size).await)?;
             report.unfinished.cron_occurrences = purged == batch_size as u64;
         }
         if operations.workers {
-            let purged = self.purge_worker_leases(batch_size, grace_ms).await?;
+            let purged = unless_refused(self.purge_worker_leases(batch_size, grace_ms).await)?;
             report.unfinished.workers = purged == batch_size as u64;
         }
         if operations.stuck_jobs {
@@ -361,7 +372,7 @@ impl Sweeper {
             report.unfinished.stuck_jobs = stuck == batch_size as usize && progressed;
         }
 
-        Ok(report)
+        refused.map_or(Ok(report), Err)
     }
 
     /// Deletes one batch of expired terminal job rows.
@@ -532,7 +543,7 @@ impl Sweeper {
                 -- Nor is it the lease's *age*. Reading "expired a further
                 -- `sweep_grace` ago" off this join is still reading the lease
                 -- clock, and that clock stops for a stall confined to
-                -- `pgqueue.workers`: `write_worker_info` is an
+                -- `pgqueue.workers`: `renew_worker_lease` is an
                 -- `INSERT ... ON CONFLICT DO UPDATE` on that table, while
                 -- `Database::aborting_of` is a plain `SELECT` on
                 -- `pgqueue.jobs`. An operator holding
@@ -552,7 +563,7 @@ impl Sweeper {
                 -- still reaches the same-pass path are the stalls that take the
                 -- owner's pool or process with them, and those block
                 -- `Database::aborting_of` exactly as they block
-                -- `write_worker_info` — that owner could not have read the mark
+                -- `renew_worker_lease` — that owner could not have read the mark
                 -- during the interval anyway, and at-least-once delivery is what
                 -- makes the remaining overlap legal.
                 --

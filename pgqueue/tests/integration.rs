@@ -7,6 +7,7 @@
 #![cfg(test)]
 
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pgqueue::{
@@ -15,6 +16,8 @@ use pgqueue::{
 };
 use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[path = "cron_test.rs"]
@@ -90,7 +93,7 @@ pub trait QueueProtocolTestExt {
         error: Option<&str>,
     ) -> Result<bool, Error>;
     async fn retry(&self, job: &JobRow, error: &str) -> Result<bool, Error>;
-    async fn retry_swept(&self, job: &JobRow, error: Option<&str>) -> Result<bool, Error>;
+    async fn retry_swept(&self, job: &JobRow) -> Result<bool, Error>;
     async fn requeue_shutdown(&self, job: &JobRow, error: &str) -> Result<bool, Error>;
     async fn requeue_unhandled(&self, job: &JobRow) -> Result<bool, Error>;
     async fn write_worker_info(
@@ -131,8 +134,8 @@ impl QueueProtocolTestExt for Queue {
         pgqueue::__test_support::retry(self, job, error).await
     }
 
-    async fn retry_swept(&self, job: &JobRow, error: Option<&str>) -> Result<bool, Error> {
-        pgqueue::__test_support::retry_swept(self, job, error).await
+    async fn retry_swept(&self, job: &JobRow) -> Result<bool, Error> {
+        pgqueue::__test_support::retry_swept(self, job).await
     }
 
     async fn requeue_shutdown(&self, job: &JobRow, error: &str) -> Result<bool, Error> {
@@ -176,6 +179,53 @@ pub fn init_tracing() {
     });
 }
 
+/// One field of every warning and error logged while it records, for asserting what a path did or did not report.
+#[derive(Clone)]
+pub struct RecordedEvents {
+    field: &'static str,
+    values: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordedEvents {
+    /// Starts recording `field` — `message` is an event's text — and returns the recorder with the guard that stops it.
+    ///
+    /// The recorder is this thread's default subscriber, ahead of the suite's global one. It still sees what spawned
+    /// tasks log, because `#[sqlx::test]` runs a current-thread runtime that polls them on this thread.
+    pub fn start(field: &'static str) -> (Self, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let recorded = Self { field, values: Arc::default() };
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry::Registry::default().with(recorded.clone()));
+        (recorded, guard)
+    }
+
+    /// The recorded values that contain `needle`.
+    pub fn matching(&self, needle: &str) -> Vec<String> {
+        self.values.lock().expect("recorded events").iter().filter(|value| value.contains(needle)).cloned().collect()
+    }
+}
+
+impl tracing::field::Visit for RecordedEvents {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == self.field {
+            self.values.lock().expect("recorded events").push(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.record_str(field, &format!("{value:?}"));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for RecordedEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if *event.metadata().level() <= tracing::Level::WARN {
+            event.record(&mut self.clone());
+        }
+    }
+}
+
 impl TestDb {
     pub async fn new(pool: PgPool) -> Self {
         Self::with(pool, |builder| builder).await
@@ -213,9 +263,7 @@ impl TestDb {
 /// database is dropped first, so repeated runs reuse one database per test
 /// instead of accumulating them (a panicking test cannot leak one either).
 pub async fn fresh_database(tag: &str) -> String {
-    use sqlx::Connection;
-    let base = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://pgqueue:pgqueue@localhost:3532/pgqueue".to_string());
+    let base = admin_url();
     let name = format!("it_{tag}");
     let mut conn = PgConnection::connect(&base).await.expect("connect for database creation");
     // One statement per call: `raw_sql` batches into an implicit transaction,
@@ -241,9 +289,7 @@ pub async fn fresh_database(tag: &str) -> String {
 /// `db_url` and recreated rather than randomized; repeated runs reuse one role
 /// per test instead of accumulating them.
 pub async fn limited_role_url(db_url: &str, limit: i32) -> String {
-    use sqlx::Connection;
-    let base = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://pgqueue:pgqueue@localhost:3532/pgqueue".to_string());
+    let base = admin_url();
     let (prefix, db_name) = db_url.rsplit_once('/').expect("database url has a path");
     let role = format!("{db_name}_role");
     let mut conn = PgConnection::connect(&base).await.expect("connect for role creation");
@@ -273,44 +319,43 @@ pub async fn limited_role_url(db_url: &str, limit: i32) -> String {
     format!("postgres://{role}:test@{host}/{db_name}")
 }
 
-/// Waits until `pool` actually holds `size` connections.
-///
-/// `PgPoolOptions::connect` returns as soon as *one* connection is established;
-/// `min_connections` is filled by a background task afterwards. So a test that
-/// builds a pool and immediately calls [`revoke_connect`] is racing that task,
-/// and when it wins the pool is stuck at whatever it had warmed — sometimes a
-/// single connection, which the sweeper then detaches for its session-scoped
-/// leadership lock, leaving the worker with none and no way to open more. That
-/// is a test starving itself, not a queue failing, and it looked like a rare
-/// hang in the polling-fallback tests.
-pub async fn warm_pool(pool: &PgPool, size: u32) {
-    wait_until(Duration::from_secs(30), Duration::from_millis(5), "pool never reached its minimum size", || async {
-        pool.size() >= size
-    })
-    .await;
-}
-
 /// Revokes the right to open new connections for the role in `client_url`.
 /// Connections already established keep working, so a warm pool survives while
 /// anything needing a fresh connection is refused.
 pub async fn revoke_connect(admin_url: &str, client_url: &str) {
-    use sqlx::Connection;
-    let (_, db_name) = admin_url.rsplit_once('/').expect("database url has a path");
-    let role = client_url
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split_once(':'))
-        .expect("client url carries a role")
-        .0
-        .to_string();
-    let mut conn = PgConnection::connect(admin_url).await.expect("connect to revoke");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        r#"REVOKE CONNECT ON DATABASE "{db_name}" FROM "{role}";
-           REVOKE CONNECT ON DATABASE "{db_name}" FROM PUBLIC;"#
-    )))
-    .execute(&mut conn)
-    .await
-    .expect("revoke connect");
-    conn.close().await.expect("close revoke connection");
+    let role = role_of(client_url);
+    alter_database(admin_url, |database| {
+        format!(
+            r#"REVOKE CONNECT ON DATABASE "{database}" FROM "{role}";
+               REVOKE CONNECT ON DATABASE "{database}" FROM PUBLIC;"#
+        )
+    })
+    .await;
+}
+
+/// Undoes [`revoke_connect`].
+pub async fn grant_connect(admin_url: &str, client_url: &str) {
+    let role = role_of(client_url);
+    alter_database(admin_url, |database| {
+        format!(
+            r#"GRANT CONNECT ON DATABASE "{database}" TO "{role}";
+               GRANT CONNECT ON DATABASE "{database}" TO PUBLIC;"#
+        )
+    })
+    .await;
+}
+
+/// Runs the statements `sql` writes for the database `admin_url` names, as its owner.
+async fn alter_database(admin_url: &str, sql: impl FnOnce(&str) -> String) {
+    let (_, database) = admin_url.rsplit_once('/').expect("database url has a path");
+    let mut conn = PgConnection::connect(admin_url).await.expect("connect as the owner");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql(database))).execute(&mut conn).await.expect("alter the database");
+    conn.close().await.expect("close the owner's connection");
+}
+
+/// The role a client URL signs in as.
+pub fn role_of(client_url: &str) -> &str {
+    client_url.split_once("://").and_then(|(_, rest)| rest.split_once(':')).expect("client url carries a role").0
 }
 
 /// A consumer holding the live lease that [`pgqueue::Consumer::dequeue`]
@@ -345,6 +390,13 @@ pub async fn pool_with_max(pool: &PgPool, max_connections: u32) -> PgPool {
         .expect("connect test pool")
 }
 
+/// Stops a worker or a dashboard that `run` is running. One whose shutdown is broken fails the test instead of hanging
+/// it.
+pub async fn stop_run(shutdown: &CancellationToken, run: tokio::task::JoinHandle<Result<(), pgqueue::Error>>) {
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the shutdown did not finish").unwrap().unwrap();
+}
+
 /// Fast loop intervals for worker tests; override single fields with struct
 /// update syntax: `WorkerTimers { abort: ..., ..test_timers() }`.
 pub fn test_timers() -> WorkerTimers {
@@ -353,6 +405,48 @@ pub fn test_timers() -> WorkerTimers {
         schedule: Duration::from_millis(100),
         sweep: Duration::from_secs(60),
         worker_info: Duration::from_millis(100),
+    }
+}
+
+/// Holds a job's handlers where a test wants them: each handler parks itself, and the test waits for that and releases
+/// it. Both sides are counted, so handlers that start together are each seen, and each released.
+#[derive(Clone)]
+pub struct HandlerGate {
+    started: Arc<Semaphore>,
+    released: Arc<Semaphore>,
+}
+
+impl Default for HandlerGate {
+    fn default() -> Self {
+        Self { started: Arc::new(Semaphore::new(0)), released: Arc::new(Semaphore::new(0)) }
+    }
+}
+
+impl HandlerGate {
+    /// The handler's side: reports that it started, then waits for the test to release it.
+    pub async fn park(&self) {
+        self.report_started();
+        self.released.acquire().await.unwrap().forget();
+    }
+
+    /// For a handler that ends some other way than being released.
+    pub fn report_started(&self) {
+        self.started.add_permits(1);
+    }
+
+    /// Waits until one more handler has started. Bounded, so a handler that never runs fails its test rather than
+    /// hanging it.
+    pub async fn started(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.started.acquire())
+            .await
+            .expect("the handler never started")
+            .unwrap()
+            .forget();
+    }
+
+    /// Releases one parked handler.
+    pub fn release(&self) {
+        self.released.add_permits(1);
     }
 }
 
@@ -584,44 +678,88 @@ where
     .await;
 }
 
+/// Takes the row locks of the jobs `ids` in a transaction of its own and leaves it open, as an operator investigating a
+/// stuck job with `BEGIN; SELECT ... FOR UPDATE` in psql does.
+pub async fn hold_row_locks(pool: &PgPool, ids: &[Uuid]) -> sqlx::PgTransaction<'static> {
+    let mut holder = pool.begin().await.unwrap();
+    let locked = sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = ANY($1) FOR UPDATE")
+        .bind(ids)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    assert_eq!(locked.rows_affected(), ids.len() as u64, "every row to lock must exist");
+    holder
+}
+
+/// [`hold_row_locks`] for one job.
+pub async fn hold_row_lock(pool: &PgPool, id: Uuid) -> sqlx::PgTransaction<'static> {
+    hold_row_locks(pool, &[id]).await
+}
+
+/// How many backends of this test's database wait on a lock of any kind, a row's included, counting only those whose
+/// statement is `LIKE` the `pattern` when one is given. PostgreSQL reports a statement's first 1,024 bytes.
+pub async fn lock_waiters(pool: &PgPool, pattern: Option<&str>) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock' AND ($1::text IS NULL OR query LIKE $1)",
+    )
+    .bind(pattern)
+    .fetch_one(pool)
+    .await
+    .expect("inspect lock waiters")
+}
+
 /// Polls until some backend in the test database blocks on a lock while
 /// running a query matching `pattern`.
 pub async fn wait_for_lock_waiter(db: &TestDb, pattern: &str, message: &str) {
-    wait_until(Duration::from_secs(5), Duration::from_millis(10), message, || async {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                     SELECT 1 FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'
-                       AND query LIKE $1
-                 )",
-        )
-        .bind(pattern)
-        .fetch_one(db.queue.pool())
-        .await
-        .expect("inspect lock waiters")
+    wait_until(Duration::from_secs(15), Duration::from_millis(10), message, || async {
+        lock_waiters(db.queue.pool(), Some(pattern)).await > 0
     })
     .await;
 }
 
-pub async fn wait_for_dequeue_lock_waiter(queue: &Queue, waiting: bool) {
+/// A `LISTEN` on one channel of a queue, on its own connection.
+pub async fn listen(pool: &PgPool, channel: &str) -> sqlx::postgres::PgListener {
+    let mut listener = sqlx::postgres::PgListener::connect_with(pool).await.expect("listener connection");
+    listener.listen(channel).await.unwrap_or_else(|error| panic!("LISTEN refused {channel:?}: {error}"));
+    listener
+}
+
+/// The next notification, or a panic naming what should have sent it.
+pub async fn expect_notification(
+    listener: &mut sqlx::postgres::PgListener,
+    what: &str,
+) -> sqlx::postgres::PgNotification {
+    tokio::time::timeout(Duration::from_secs(30), listener.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not notify"))
+        .expect("listener recv")
+}
+
+/// Asserts that nothing arrives for long enough to have arrived.
+pub async fn expect_silence(listener: &mut sqlx::postgres::PgListener, what: &str) {
+    assert!(tokio::time::timeout(Duration::from_millis(300), listener.recv()).await.is_err(), "{what} must not notify");
+}
+
+/// How many backends of this test's database are queued for an advisory lock.
+pub async fn advisory_lock_waiters(pool: &PgPool) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_locks
+         WHERE locktype = 'advisory' AND NOT granted
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect advisory lock waiters")
+}
+
+/// Polls until some backend in the test database queues for a dedupe key's advisory lock.
+pub async fn wait_for_dedupe_lock_waiter(pool: &PgPool) {
     wait_until(
         Duration::from_secs(5),
         Duration::from_millis(10),
-        &format!("dequeue lock waiter did not become {waiting}"),
-        || async {
-            let found = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_locks locks
-                     JOIN pg_stat_activity activity USING (pid)
-                     WHERE locks.locktype = 'advisory' AND NOT locks.granted
-                       AND activity.datname = current_database()
-                 )",
-            )
-            .fetch_one(queue.pool())
-            .await
-            .expect("inspect dequeue lock waiter");
-            found == waiting
-        },
+        "nothing queued for the dedupe key's advisory lock",
+        || async { advisory_lock_waiters(pool).await > 0 },
     )
     .await;
 }
@@ -661,52 +799,34 @@ pub async fn wait_for_done_listeners(pool: &PgPool, count: i64) {
     .await;
 }
 
-/// Statement counters for the tests that assert how many round trips a
-/// path costs. They use `pg_stat_statements`, which `compose.yaml` preloads;
-/// each such test skips itself when the extension is unavailable, so the
-/// suite still runs against a plain Postgres.
+/// The database the suite connects to, to create databases and roles and to read cluster-wide statistics.
 pub fn admin_url() -> String {
     std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://pgqueue:pgqueue@localhost:3532/pgqueue".to_string())
 }
 
+/// Statement counters for the tests that assert how many round trips a
+/// path costs. They use `pg_stat_statements`, which `compose.yaml` preloads.
 pub struct Stats {
     conn: PgConnection,
     dbname: String,
 }
 
 impl Stats {
-    /// `None` when `pg_stat_statements` is not usable, so the suite still runs
-    /// against a plain `docker compose up`. Callers must say so — see
-    /// [`Stats::skipped`].
+    /// Fails on a server without `pg_stat_statements`. Skipping there read as a
+    /// pass, and nothing else covers the statement counts these tests assert.
     ///
-    /// Reading the view is the only answer, for two reasons. Creating the
-    /// extension is not enough to tell: its objects survive in a database that
-    /// was set up while the overlay was running, and only reading the view
-    /// reports that the library is no longer preloaded. And `CREATE EXTENSION
-    /// IF NOT EXISTS` is not concurrency-safe — the extension is cluster-wide
-    /// and the tests that want it run in parallel, so two of them racing fail
-    /// one on `pg_extension_name_index` (or on `tuple concurrently updated`)
-    /// rather than agreeing the extension is there. Taken as the answer, that
-    /// error silently disabled a test whose only problem was a sibling asking
-    /// for the same thing at the same time. It is a single autocommit
-    /// statement, so a failed one leaves the connection usable for the read.
-    pub async fn new(dbname: &str) -> Option<Self> {
+    /// `CREATE EXTENSION IF NOT EXISTS` is not concurrency-safe — the extension
+    /// is cluster-wide and the tests that want it run in parallel, so two of
+    /// them racing fail one on `pg_extension_name_index` (or on `tuple
+    /// concurrently updated`). So its error is ignored, and reading the view
+    /// decides.
+    pub async fn new(dbname: &str) -> Self {
         let mut conn = PgConnection::connect(&admin_url()).await.unwrap();
         let _ = sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").execute(&mut conn).await;
-        sqlx::query_scalar::<_, i64>("SELECT count(*)::bigint FROM pg_stat_statements")
-            .fetch_one(&mut conn)
-            .await
-            .ok()?;
-        Some(Self { conn, dbname: dbname.to_string() })
-    }
-
-    /// Reports that a test measured nothing because the extension is missing.
-    ///
-    /// A bare `return` reads as a pass, and these tests are the only cover for
-    /// the statement counts they assert; a silent one is a green run that
-    /// checked nothing.
-    pub fn skipped(test: &str) {
-        eprintln!("skipping {test}: pg_stat_statements is unavailable");
+        sqlx::query("SELECT count(*) FROM pg_stat_statements").execute(&mut conn).await.expect(
+            "these tests count statements with pg_stat_statements, which the server must preload as compose.yaml does",
+        );
+        Self { conn, dbname: dbname.to_string() }
     }
 
     /// Counts executions from `pattern` onwards. `pg_stat_statements_reset` is
@@ -779,5 +899,11 @@ pub const FINISH_STATEMENT: &str = "WITH candidate AS%";
 /// `has_live_workers` signal, which nothing else selects.
 pub const QUEUE_SIGNALS_STATEMENT: &str = "%AS has_live_workers%";
 
-/// The `/health` probe, distinctive on the alias its subquery carries.
-pub const HEALTH_PROBE_STATEMENT: &str = "%) AS probe%";
+/// A JSON document of `depth` nested objects wrapped around `null`.
+pub fn nested_json(depth: usize) -> serde_json::Value {
+    let mut value = serde_json::Value::Null;
+    for _ in 0..depth {
+        value = serde_json::json!({ "a": value });
+    }
+    value
+}

@@ -13,7 +13,7 @@ checks=(parity migrations width fmt audit clippy)
 # while still catching missing tools, incompatible versions, and untracked files CI would not see.
 parity() {
     local line tool pinned extra installed pinned_major pinned_minor expected seen=' ' untracked status=0
-    local required_tools=(cargo-audit cargo-llvm-cov nodejs prek shellcheck)
+    local required_tools=(actionlint cargo-audit cargo-llvm-cov nodejs prek shellcheck zizmor)
     while IFS= read -r line || [[ -n "${line}" ]]; do
         line="${line%$'\r'}"
         [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# ]] && continue
@@ -35,6 +35,7 @@ parity() {
         fi
         seen+="${tool} "
         case "${tool}" in
+            actionlint) installed="$(actionlint --version 2> /dev/null | awk 'NR == 1 { print $1 }' || true)" ;;
             cargo-audit) installed="$(cargo audit --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
             cargo-llvm-cov) installed="$(cargo llvm-cov --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
             cargo-nextest) installed="$(cargo nextest --version 2> /dev/null | awk 'NR == 1 { print $2 }' || true)" ;;
@@ -43,6 +44,7 @@ parity() {
             prek) installed="$(prek --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
             shellcheck) installed="$(shellcheck --version 2> /dev/null | awk '$1 == "version:" { print $2 }' || true)" ;;
             wasm-pack) installed="$(wasm-pack --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            zizmor) installed="$(zizmor --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
             *)
                 printf '%s\n' ".tool-versions pins ${tool}, which this check does not know how to read." >&2
                 status=1

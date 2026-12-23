@@ -50,7 +50,8 @@ async fn cleanup(_: ()) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL")?;
-    let queue = Queue::connect(&database_url).await?;
+    // A queue of its own: every worker on a queue must register every job.
+    let queue = Queue::builder(&database_url).name("cron").connect().await?;
 
     Worker::builder(queue)
         .register_cron(collect_hourly_metrics)

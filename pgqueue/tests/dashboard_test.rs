@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::cron_test::{set_cron_due, wait_for_schedule};
 use crate::{
-    EnqueueResultTestExt, QUEUE_SIGNALS_STATEMENT, QueueProtocolTestExt, Stats, TestDb, new_job, test_timers,
-    wait_for_some, wait_for_worker_intake_closed, wait_until,
+    EnqueueResultTestExt, HandlerGate, QUEUE_SIGNALS_STATEMENT, QueueProtocolTestExt, Stats, TestDb, hold_row_lock,
+    lock_waiters, new_job, stop_run, test_timers, wait_for_some, wait_for_worker_intake_closed, wait_until,
 };
 use axum::Router;
 use axum::body::Body;
@@ -16,13 +17,12 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use pgqueue::{
-    CronMisfirePolicy, CronOptions, Dashboard, Error, JobRequest, JobState, JobStatus, Queue, Worker,
+    CronMisfirePolicy, CronOptions, Dashboard, DashboardServer, Error, JobRequest, JobState, JobStatus, Queue, Worker,
     WorkerHealthStatus, WorkerTimers,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -31,15 +31,8 @@ use uuid::Uuid;
 async fn dashboard_probe(_: ()) {}
 
 #[pgqueue::job]
-async fn dashboard_slow(_: (), state: JobState<DashboardDrain>) {
-    state.0.started.notify_one();
-    state.0.release.notified().await;
-}
-
-#[derive(Clone)]
-struct DashboardDrain {
-    started: Arc<Notify>,
-    release: Arc<Notify>,
+async fn dashboard_slow(_: (), state: JobState<HandlerGate>) {
+    state.0.park().await;
 }
 
 fn dashboard(queues: impl IntoIterator<Item = Queue>) -> Dashboard {
@@ -69,21 +62,44 @@ pub(crate) async fn request(router: &Router, method: &str, path: &str, auth: Opt
     (status, value)
 }
 
-async fn login_cookie(router: &Router) -> String {
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+/// A login form post, for a test to add the headers or the peer address it is about.
+fn login_request() -> axum::http::request::Builder {
+    Request::builder().method("POST").uri("/login").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+}
+
+/// Sends the login form post `request` with `password`.
+async fn send_login(router: &Router, request: axum::http::request::Builder, password: &str) -> Response {
+    let form = Body::from(format!("username=admin&password={password}"));
+    router.clone().oneshot(request.body(form).unwrap()).await.unwrap()
+}
+
+/// The `name=value` pair of the session cookie `response` sets.
+fn session_cookie(response: &Response) -> String {
     response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+}
+
+async fn login_cookie(router: &Router) -> String {
+    let response = dashboard_login(router, "s3cretpw").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    session_cookie(&response)
+}
+
+/// The status the queue listing answers a browser with that sends `cookie`.
+async fn queues_status(router: &Router, cookie: impl AsRef<[u8]>) -> StatusCode {
+    let cookie = axum::http::HeaderValue::from_bytes(cookie.as_ref()).unwrap();
+    let request = Request::builder().uri("/api/queues").header(header::COOKIE, cookie).body(Body::empty()).unwrap();
+    router.clone().oneshot(request).await.unwrap().status()
+}
+
+/// Runs `server`, once it accepts connections on the returned address, until the returned token is cancelled.
+async fn run_dashboard(
+    server: DashboardServer,
+) -> (SocketAddr, CancellationToken, tokio::task::JoinHandle<Result<(), Error>>) {
+    let mut handle = server.server_handle();
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(server.run_until(shutdown.clone()));
+    let address = tokio::time::timeout(Duration::from_secs(5), handle.wait_until_ready()).await.unwrap().unwrap();
+    (address, shutdown, run)
 }
 
 async fn http_get(address: SocketAddr, path: &str, auth: Option<&str>) -> String {
@@ -207,8 +223,7 @@ async fn test_worker_hosted_health_reports_degraded_worker_components(pool: PgPo
         },
     )
     .await;
-    authority_shutdown.cancel();
-    authority_run.await.unwrap().unwrap();
+    stop_run(&authority_shutdown, authority_run).await;
 
     let dashboard = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0);
     let mut dashboard_handle = dashboard.server_handle();
@@ -246,8 +261,7 @@ async fn test_worker_hosted_health_reports_degraded_worker_components(pool: PgPo
     let response = http_get(address, "/health", None).await;
     assert!(response.starts_with("HTTP/1.1 500"), "{response}");
     assert!(response.contains("unhealthy"), "{response}");
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -478,11 +492,10 @@ async fn test_jobs_listing_filters_by_status_and_name(pool: PgPool) {
 }
 
 /// The listing pages by keyset cursor, and the `?name=` filter swaps in a
-/// separate statement — `JOB_PAGE_BY_NAME_SQL` over the seven-argument
-/// `pgqueue.job_page_keys_by_name` — with its own cursor binds. A single-page
-/// request keeps both green through a swapped cursor bind or a reversed
-/// `ORDER BY`, so both paths follow their cursors to exhaustion here and the
-/// exact newest-first id sequence is asserted.
+/// separate statement, `JOB_PAGE_BY_NAME_SQL`, with its own cursor binds. A
+/// single-page request keeps both green through a swapped cursor bind or a
+/// reversed `ORDER BY`, so both paths follow their cursors to exhaustion here
+/// and the exact newest-first id sequence is asserted.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_jobs_listing_pages_newest_first_with_and_without_name_filter(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
@@ -579,40 +592,14 @@ async fn test_dashboard_separates_jobs_and_crons(pool: PgPool) {
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
     let router = dashboard([db.queue.clone()]).router().unwrap();
 
-    wait_until(Duration::from_secs(5), Duration::from_millis(20), "cron schedule was not reconciled", || async {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                    SELECT 1 FROM pgqueue.cron_schedules
-                    WHERE queue = $1 AND dedupe_key = $2
-                )",
-        )
-        .bind(db.queue.name())
-        .bind("custom-dashboard-cron")
-        .fetch_one(&pool)
-        .await
-        .unwrap()
+    wait_for_schedule(&pool, db.queue.name(), "custom-dashboard-cron").await;
+    set_cron_due(&pool, db.queue.name(), "custom-dashboard-cron", None).await;
+
+    let cron = wait_for_some(Duration::from_secs(15), Duration::from_millis(20), "cron row did not appear", || async {
+        let (_, body) = get_json(&router, "/api/queues/default/jobs?kind=cron").await;
+        body["jobs"].as_array().and_then(|jobs| jobs.first()).cloned()
     })
     .await;
-    sqlx::query(
-        "UPDATE pgqueue.cron_schedules
-         SET next_run_at = clock_timestamp()
-         WHERE queue = $1 AND dedupe_key = $2",
-    )
-    .bind(db.queue.name())
-    .bind("custom-dashboard-cron")
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let cron = loop {
-        let (_, body) = get_json(&router, "/api/queues/default/jobs?kind=cron").await;
-        if let Some(cron) = body["jobs"].as_array().and_then(|jobs| jobs.first()) {
-            break cron.clone();
-        }
-        assert!(tokio::time::Instant::now() < deadline, "cron row did not appear");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
 
     assert_eq!(cron["kind"], "cron");
     assert_eq!(cron["cron_expr"], "0 * * * *");
@@ -629,8 +616,7 @@ async fn test_dashboard_separates_jobs_and_crons(pool: PgPool) {
     // The detail is `{"job": ...}`, so the field would sit on the job.
     assert!(body["job"].get("cron_description").is_none());
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -983,68 +969,29 @@ async fn test_browser_auth_supports_password_changes_and_logout(pool: PgPool) {
     assert!(body.as_str().unwrap().contains("<span>PGQueue</span>"));
     assert!(!body.as_str().unwrap().contains("value=\"admin\""));
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = dashboard_login(&router, "s3cretpw").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()[header::LOCATION], "/");
     assert!(response.headers()[header::SET_COOKIE].to_str().unwrap().contains("; Secure;"));
-    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let cookie = session_cookie(&response);
     let other_cookie = login_cookie(&router).await;
 
-    let response = router
-        .clone()
-        .oneshot(Request::builder().uri("/api/queues").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(queues_status(&router, &cookie).await, StatusCode::OK);
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/account/password")
-                .header(header::COOKIE, &cookie)
-                .header("x-pgqueue-request", "dashboard")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"current_password":"s3cretpw","new_password":"newsecret"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    // A wrong current password changes nothing: the right one is still accepted, in the same session.
+    let response = dashboard_change_password(&router, &cookie, "wrong", "newsecret").await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = dashboard_change_password(&router, &cookie, "s3cretpw", "newsecret").await;
     assert_eq!(response.status(), StatusCode::OK);
     // The caller keeps a session, but not the *same* token: a password change
     // is how an admin evicts a leaked cookie, so the one token that survives is
     // re-minted and re-issued.
-    let rotated_cookie =
-        response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let rotated_cookie = session_cookie(&response);
     assert_ne!(rotated_cookie, cookie);
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder().uri("/api/queues").header(header::COOKIE, &rotated_cookie).body(Body::empty()).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(queues_status(&router, &rotated_cookie).await, StatusCode::OK);
     for stale in [&cookie, &other_cookie] {
-        let response = router
-            .clone()
-            .oneshot(Request::builder().uri("/api/queues").header(header::COOKIE, stale).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{stale}");
+        assert_eq!(queues_status(&router, stale).await, StatusCode::UNAUTHORIZED, "{stale}");
     }
 
     let (status, _) = request(&router, "GET", "/api/queues", Some("Basic YWRtaW46czNjcmV0cHc=")).await;
@@ -1069,13 +1016,7 @@ async fn test_browser_auth_supports_password_changes_and_logout(pool: PgPool) {
     assert!(response.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
     assert!(response.headers()[header::SET_COOKIE].to_str().unwrap().contains("; Secure;"));
 
-    let response = router
-        .oneshot(
-            Request::builder().uri("/api/queues").header(header::COOKIE, rotated_cookie).body(Body::empty()).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(queues_status(&router, rotated_cookie).await, StatusCode::UNAUTHORIZED);
 }
 
 /// `HeaderMap::get` yields the first `Cookie` field line only. RFC 9113 §8.2.3
@@ -1114,11 +1055,11 @@ async fn test_browser_auth_reads_a_session_cookie_from_any_cookie_header(pool: P
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let response = router
-        .oneshot(Request::builder().uri("/api/queues").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "the logout found and removed the session");
+    assert_eq!(
+        queues_status(&router, &cookie).await,
+        StatusCode::UNAUTHORIZED,
+        "the logout found and removed the session"
+    );
 }
 
 /// A browser sends every cookie for the host on one line, including those of other applications on it, and nothing
@@ -1135,13 +1076,7 @@ async fn test_browser_auth_reads_a_session_cookie_beside_a_non_ascii_cookie(pool
     ];
 
     for line in &lines {
-        let line = axum::http::HeaderValue::from_bytes(line.as_bytes()).unwrap();
-        let response = router
-            .clone()
-            .oneshot(Request::builder().uri("/api/queues").header(header::COOKIE, line).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "a neighbouring cookie hid the session");
+        assert_eq!(queues_status(&router, line).await, StatusCode::OK, "a neighbouring cookie hid the session");
     }
 
     // The action endpoints resolve the same token, so logout has to find it too.
@@ -1159,56 +1094,18 @@ async fn test_browser_auth_reads_a_session_cookie_beside_a_non_ascii_cookie(pool
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let response = router
-        .oneshot(Request::builder().uri("/api/queues").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "the logout found and removed the session");
+    assert_eq!(
+        queues_status(&router, &cookie).await,
+        StatusCode::UNAUTHORIZED,
+        "the logout found and removed the session"
+    );
 }
 
-/// A password change is how an admin evicts a session token that may have
-/// leaked — under `secure_cookies(false)` on plain HTTP it crossed the network
-/// in cleartext. Keeping the caller's session *by key* and only re-stamping its
-/// credential revision left exactly that token valid for the rest of its 12h
-/// TTL, and issued no `Set-Cookie`. A caller authenticated by HTTP Basic has no
-/// session to re-issue.
+/// A session's own password change replaces its cookie. A caller authenticated by HTTP Basic has none to replace.
 #[sqlx::test(migrations = "./migrations")]
-async fn test_password_change_rotates_the_callers_session_token(pool: PgPool) {
+async fn test_a_password_change_over_basic_auth_sets_no_cookie(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
-    let cookie = login_cookie(&router).await;
-
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/account/password")
-                .header(header::COOKIE, &cookie)
-                .header("x-pgqueue-request", "dashboard")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"current_password":"s3cretpw","new_password":"newsecret"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let rotated = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
-    assert_ne!(rotated, cookie, "the surviving token is a fresh one");
-
-    for (stale, expected) in [
-        (&cookie, StatusCode::UNAUTHORIZED),
-        (&rotated, StatusCode::OK),
-    ] {
-        let response = router
-            .clone()
-            .oneshot(Request::builder().uri("/api/queues").header(header::COOKIE, stale).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected, "{stale}");
-    }
-
-    // Basic auth carries no session, so there is nothing to re-issue.
+    let router = dashboard([db.queue.clone()]).basic_auth("admin", "newsecret").router().unwrap();
     let response = router
         .oneshot(
             Request::builder()
@@ -1231,17 +1128,7 @@ async fn test_browser_auth_can_opt_out_of_secure_cookies_for_direct_http(pool: P
     let db = TestDb::new(pool.clone()).await;
     let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").secure_cookies(false).router().unwrap();
 
-    let response = router
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = dashboard_login(&router, "s3cretpw").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(!cookie.contains("; Secure;"));
@@ -1253,18 +1140,7 @@ async fn test_authentication_failure_rejects_supplied_credentials_on_both_channe
     let db = TestDb::new(pool.clone()).await;
     let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("username=admin&password=wrong"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = dashboard_login(&router, "wrong").await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     let (status, _) = request(&router, "GET", "/api/queues", Some("Basic d3Jvbmc6Y3JlZHM=")).await;
@@ -1384,44 +1260,6 @@ async fn test_password_change_throttles_guessing_the_current_password(pool: PgPo
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn test_password_change_refuses_a_wrong_current_password_and_accepts_the_correct_one(pool: PgPool) {
-    let db = TestDb::new(pool.clone()).await;
-    let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
-    let cookie = login_cookie(&router).await;
-
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/account/password")
-                .header(header::COOKIE, &cookie)
-                .header("x-pgqueue-request", "dashboard")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"current_password":"wrong","new_password":"newsecret"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-    let response = router
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/account/password")
-                .header(header::COOKIE, cookie)
-                .header("x-pgqueue-request", "dashboard")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"current_password":"s3cretpw","new_password":"newsecret"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
-#[sqlx::test(migrations = "./migrations")]
 async fn test_browser_auth_namespaces_session_cookies_per_dashboard(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     let first = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
@@ -1453,18 +1291,7 @@ async fn test_browser_auth_scopes_session_cookie_to_mount_path(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     let router = dashboard([db.queue.clone()]).mount_path("/admin").basic_auth("admin", "s3cretpw").router().unwrap();
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = dashboard_login(&router, "s3cretpw").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(set_cookie.contains("; Path=/admin;"));
@@ -1636,16 +1463,6 @@ async fn test_nested_static_files_keep_their_cache_policy(pool: PgPool) {
     assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "max-age=3600");
 }
 
-/// The href the shipped script renders for `breadcrumb("/", ...)`.
-///
-/// The home view is served at the mount path itself, never at
-/// `mount_path + "/"`: axum collapses the nested `"/"` route to exactly the
-/// mount path, so `/admin/` is a URL the router does not answer. The Node tests pin the frontend's matching URL
-/// helper; these assertions pin the server half of the same contract.
-fn home_breadcrumb_href(root: &str) -> String {
-    if root.is_empty() { "/".to_string() } else { root.to_string() }
-}
-
 /// Under a non-root `mount_path` the home breadcrumb — rendered on every queue,
 /// worker, job and error page — was built as `ROOT + "/"`, i.e. `/admin/`. Axum
 /// collapses the nested `"/"` route to exactly `/admin` and matchit has no
@@ -1667,10 +1484,9 @@ async fn test_nested_home_breadcrumb_points_at_a_url_the_router_serves(pool: PgP
         "the shell must publish the mount path the script builds hrefs from"
     );
 
-    let home = home_breadcrumb_href("/admin");
-    assert_eq!(home, "/admin", "the breadcrumb must not append a slash");
-    let (status, _) = get_json(&router, &home).await;
-    assert_eq!(status, StatusCode::OK, "the home breadcrumb must name a URL the nested router answers: {home}");
+    // The Node tests pin the URL the script builds from that root; this pins that the router answers it.
+    let (status, _) = get_json(&router, "/admin").await;
+    assert_eq!(status, StatusCode::OK, "the nested router must answer the URL the home breadcrumb names");
 
     // And the URL the old rule produced really is unroutable, which is why the
     // script cannot simply concatenate.
@@ -1764,7 +1580,7 @@ async fn test_broken_database_yields_500s(pool: PgPool) {
 
     let (status, body) = get_json(&router, "/api/queues").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(body["error"], "internal server error");
+    assert_eq!(body["error"], "Something went wrong on the dashboard server. Its log has the details.");
 
     let (status, _) = get_json(&router, "/health").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -1787,8 +1603,7 @@ async fn test_standalone_dashboard_runs_until_cancelled(pool: PgPool) {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("\"name\":\"default\""), "{response}");
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, run).await;
     assert!(dashboard_stopped_serving(address).await, "the dashboard kept serving after its run returned");
 }
 
@@ -1824,12 +1639,8 @@ async fn test_standalone_dashboard_accepts_a_connection_cap_below_the_request_ca
 #[sqlx::test(migrations = "./migrations")]
 async fn test_standalone_dashboard_times_out_partial_headers(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let dashboard =
-        dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0).header_read_timeout(Duration::from_millis(50));
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let address = handle.wait_until_ready().await.unwrap();
+    let server = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0).header_read_timeout(Duration::from_millis(50));
+    let (address, shutdown, run) = run_dashboard(server).await;
 
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
     stream.write_all(b"GET /health HTTP/1.1\r\nHost:").await.unwrap();
@@ -1839,22 +1650,18 @@ async fn test_standalone_dashboard_times_out_partial_headers(pool: PgPool) {
         .expect("partial header connection outlived its configured timeout")
         .unwrap();
 
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_standalone_dashboard_caps_accepted_connections(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let dashboard = dashboard([db.queue.clone()])
+    let server = dashboard([db.queue.clone()])
         .serve_on("127.0.0.1", 0)
         .header_read_timeout(Duration::from_secs(5))
         .max_connections(1)
         .max_concurrent_requests(1);
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let address = handle.wait_until_ready().await.unwrap();
+    let (address, shutdown, run) = run_dashboard(server).await;
 
     let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
     first.write_all(b"GET /health HTTP/1.1\r\nHost:").await.unwrap();
@@ -1879,8 +1686,7 @@ async fn test_standalone_dashboard_caps_accepted_connections(pool: PgPool) {
         .unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// A client that slowly reads its response must lose the connection by a fixed deadline. A permit is acquired before
@@ -1895,16 +1701,13 @@ async fn test_served_dashboard_drops_a_slow_reader_that_keeps_making_progress(po
     // finish all the responses before the assertion.
     const REQUESTS: usize = 64;
     let db = TestDb::new(pool.clone()).await;
-    let dashboard = dashboard([db.queue.clone()])
+    let server = dashboard([db.queue.clone()])
         .serve_on("127.0.0.1", 0)
         .max_connections(CONNECTIONS)
         // Longer than the connection deadline, so Hyper's keep-alive header timer cannot free these slots first.
         .header_read_timeout(Duration::from_secs(30))
         .request_timeout(CONNECTION_DEADLINE);
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let address = handle.wait_until_ready().await.unwrap();
+    let (address, shutdown, run) = run_dashboard(server).await;
 
     let stop_reading = CancellationToken::new();
     let readers_ready = Arc::new(tokio::sync::Barrier::new(CONNECTIONS + 1));
@@ -1969,8 +1772,7 @@ async fn test_served_dashboard_drops_a_slow_reader_that_keeps_making_progress(po
     for slow_reader in slow_readers {
         slow_reader.await.unwrap();
     }
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// Reads one HTTP/1.1 response with a `Content-Length` body off a keep-alive connection, or `None` at EOF.
@@ -2004,11 +1806,8 @@ async fn test_served_dashboard_answers_a_request_running_when_its_connection_exp
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
     let db = TestDb::new(pool.clone()).await;
     let job = db.queue.enqueue_raw(new_job("dashboard_lifetime", |_| {})).await.unwrap().job_id();
-    let dashboard = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0).request_timeout(REQUEST_TIMEOUT);
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let address = handle.wait_until_ready().await.unwrap();
+    let server = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0).request_timeout(REQUEST_TIMEOUT);
+    let (address, shutdown, run) = run_dashboard(server).await;
 
     // The first response starts the connection's lifetime.
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -2019,12 +1818,7 @@ async fn test_served_dashboard_answers_a_request_running_when_its_connection_exp
 
     // The abort is sent late in that lifetime and parks on the job's row lock until after the lifetime has ended, but
     // well inside its own request deadline, which started when it was sent.
-    let mut row_lock = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-        .bind(job)
-        .execute(&mut *row_lock)
-        .await
-        .unwrap();
+    let row_lock = hold_row_lock(&pool, job).await;
     tokio::time::sleep_until(lifetime_started + REQUEST_TIMEOUT * 4 / 5).await;
     let abort = format!(
         "POST /api/queues/{}/jobs/{job}/abort HTTP/1.1\r\nHost: {address}\r\nx-pgqueue-request: dashboard\r\n\
@@ -2043,8 +1837,7 @@ async fn test_served_dashboard_answers_a_request_running_when_its_connection_exp
     assert!(response.ends_with(r#"{"aborted":true}"#), "{response}");
     assert_eq!(db.queue.fetch_job(job).await.unwrap().unwrap().status, JobStatus::Aborted);
 
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// `max_concurrent_requests` and `request_timeout` only reach a router that a
@@ -2058,14 +1851,11 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
     // Room for every request to reach the database at once, which is exactly what the permit prevents.
     let db = TestDb::new(crate::pool_with_max(&pool, REQUESTS as u32).await).await;
-    let dashboard = dashboard([db.queue.clone()])
+    let server = dashboard([db.queue.clone()])
         .serve_on("127.0.0.1", 0)
         .max_concurrent_requests(1)
         .request_timeout(REQUEST_TIMEOUT);
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let address = handle.wait_until_ready().await.unwrap();
+    let (address, shutdown, run) = run_dashboard(server).await;
 
     // `ACCESS EXCLUSIVE` blocks even a plain SELECT until this transaction ends,
     // standing in for any stalled database.
@@ -2080,7 +1870,7 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
         Duration::from_secs(5),
         Duration::from_millis(10),
         "no dashboard request ever reached the database",
-        || async { blocked_backends(&pool, None).await >= 1 },
+        || async { lock_waiters(&pool, None).await >= 1 },
     )
     .await;
     // Sampled across a window rather than read once at a fixed offset: the invariant is that only one request is ever
@@ -2090,7 +1880,7 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
     let window = spawned + REQUEST_TIMEOUT / 2;
     loop {
         assert!(
-            blocked_backends(&pool, None).await <= 1,
+            lock_waiters(&pool, None).await <= 1,
             "a single request permit must let only one request at a time reach the database"
         );
         if tokio::time::Instant::now() >= window {
@@ -2104,19 +1894,18 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
         .expect("dashboard requests outlived the configured request timeout");
     for response in responses {
         assert!(response.starts_with("HTTP/1.1 504"), "{response}");
-        assert!(response.contains("dashboard request timed out"), "{response}");
+        assert!(response.contains("The request took too long"), "{response}");
     }
 
     wait_until(
         Duration::from_secs(2),
         Duration::from_millis(20),
         "a timed-out dashboard request was still waiting for the table lock",
-        || async { blocked_backends(&pool, None).await == 0 },
+        || async { lock_waiters(&pool, None).await == 0 },
     )
     .await;
     lock.rollback().await.unwrap();
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// Clicks `action` on `job` six times, one click after another as an operator re-clicking the re-armed button does,
@@ -2126,11 +1915,8 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
 /// while the lock is held, and nothing may be waiting for the lock once the last click has been answered.
 async fn click_against_a_held_lock(db: &TestDb, pool: &PgPool, job: Uuid, action: &str) {
     const CLICKS: usize = 6;
-    let dashboard = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0).request_timeout(Duration::from_millis(500));
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let address = handle.wait_until_ready().await.unwrap();
+    let server = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0).request_timeout(Duration::from_millis(500));
+    let (address, shutdown, run) = run_dashboard(server).await;
 
     let click = format!(
         "POST /api/queues/{}/jobs/{job}/{action} HTTP/1.1\r\nHost: {address}\r\nx-pgqueue-request: dashboard\r\n\
@@ -2155,12 +1941,11 @@ async fn click_against_a_held_lock(db: &TestDb, pool: &PgPool, job: Uuid, action
         Duration::from_secs(5),
         Duration::from_millis(10),
         "a dashboard action answered at its deadline kept waiting for the lock on the server",
-        || async { blocked_backends(pool, None).await == 0 },
+        || async { lock_waiters(pool, None).await == 0 },
     )
     .await;
 
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// An abort cut off at the request deadline must not stay queued behind the job's row lock. It waited there with no
@@ -2173,12 +1958,7 @@ async fn click_against_a_held_lock(db: &TestDb, pool: &PgPool, job: Uuid, action
 async fn test_served_dashboard_abort_gives_up_a_held_row_lock_at_its_deadline(pool: PgPool) {
     let db = TestDb::new(crate::pool_with_max(&pool, 3).await).await;
     let job = db.queue.enqueue_raw(new_job("dashboard_locked_abort", |_| {})).await.unwrap().job_id();
-    let mut row_lock = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-        .bind(job)
-        .execute(&mut *row_lock)
-        .await
-        .unwrap();
+    let row_lock = hold_row_lock(&pool, job).await;
 
     click_against_a_held_lock(&db, &pool, job, "abort").await;
 
@@ -2227,17 +2007,12 @@ async fn test_embedded_router_actions_answer_a_held_lock_with_the_job_unchanged(
     let job = db.queue.enqueue_raw(keyed()).await.unwrap().job_id();
     let action = |name: &str| format!("/api/queues/{}/jobs/{job}/{name}", db.queue.name());
 
-    let mut row_lock = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-        .bind(job)
-        .execute(&mut *row_lock)
-        .await
-        .unwrap();
+    let row_lock = hold_row_lock(&pool, job).await;
     let (status, body) = tokio::time::timeout(Duration::from_secs(10), post_json(&router, &action("abort")))
         .await
         .expect("the abort waited for the row lock past its bound");
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body, json!({ "error": "the job is locked by another transaction; try again" }));
+    assert_eq!(body, json!({ "error": "The job is locked by another transaction. Try again in a moment." }));
     row_lock.rollback().await.unwrap();
     assert_eq!(db.queue.fetch_job(job).await.unwrap().unwrap().status, JobStatus::Queued);
 
@@ -2248,7 +2023,10 @@ async fn test_embedded_router_actions_answer_a_held_lock_with_the_job_unchanged(
         .await
         .expect("the retry waited for the dedupe key's lock past its bound");
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body, json!({ "error": "the job or its dedupe key is locked by another transaction; try again" }));
+    assert_eq!(
+        body,
+        json!({ "error": "The job or its dedupe key is locked by another transaction. Try again in a moment." })
+    );
     caller.rollback().await.unwrap();
     assert_eq!(db.queue.fetch_job(job).await.unwrap().unwrap().retried_at, None);
 
@@ -2266,16 +2044,13 @@ async fn test_embedded_router_actions_answer_a_held_lock_with_the_job_unchanged(
 async fn test_health_answers_while_every_request_permit_is_held(pool: PgPool) {
     // One connection for the request holding the permit and one for the probe.
     let db = TestDb::new(crate::pool_with_max(&pool, 2).await).await;
-    let dashboard = dashboard([db.queue.clone()])
+    let server = dashboard([db.queue.clone()])
         .serve_on("127.0.0.1", 0)
         .max_concurrent_requests(1)
         // Past the probe's own bounded wait, so the permit is still held when the assertion below
         // gives up and a 504 there could only have come from the limiter.
         .request_timeout(round_wait_timeout() * 3);
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let address = handle.wait_until_ready().await.unwrap();
+    let (address, shutdown, run) = run_dashboard(server).await;
 
     let mut lock = pool.begin().await.unwrap();
     sqlx::raw_sql("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
@@ -2284,7 +2059,7 @@ async fn test_health_answers_while_every_request_permit_is_held(pool: PgPool) {
         Duration::from_secs(5),
         Duration::from_millis(10),
         "no dashboard request ever took the only request permit",
-        || async { blocked_backends(&pool, None).await >= 1 },
+        || async { lock_waiters(&pool, None).await >= 1 },
     )
     .await;
 
@@ -2296,8 +2071,7 @@ async fn test_health_answers_while_every_request_permit_is_held(pool: PgPool) {
 
     lock.rollback().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), parked).await.expect("the parked request never answered").unwrap();
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// A host name is served on every address it resolves to. Bound on the first one only, `localhost` was `[::1]` alone on
@@ -2328,8 +2102,7 @@ async fn test_standalone_dashboard_serves_every_address_its_host_resolves_to(poo
         let response = http_get(SocketAddr::new(*family, port), "/health", None).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{family} was not served: {response}");
     }
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 
     // A fixed port taken on any one of the families is a conflict, not an invitation to take the other.
     let occupied = tokio::net::TcpListener::bind((families[1], 0)).await.unwrap();
@@ -2378,15 +2151,14 @@ async fn test_worker_hosts_authenticated_dashboard_and_stops_it_on_shutdown(pool
     let response = http_get(address, "/api/queues/default/workers", Some("Basic YWRtaW46czNjcmV0cHc=")).await;
     assert!(response.contains(&worker_id.to_string()), "{response}");
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, run).await;
     assert!(dashboard_stopped_serving(address).await, "the dashboard kept serving after its run returned");
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_dashboard_remains_available_while_worker_drains(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let drain = DashboardDrain { started: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+    let drain = HandlerGate::default();
     let job = db.queue.enqueue(dashboard_slow::job(())).await.unwrap().unwrap();
     let dashboard = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0);
     let mut dashboard_handle = dashboard.server_handle();
@@ -2403,7 +2175,7 @@ async fn test_dashboard_remains_available_while_worker_drains(pool: PgPool) {
     let address =
         tokio::time::timeout(Duration::from_secs(5), dashboard_handle.wait_until_ready()).await.unwrap().unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), drain.started.notified()).await.expect("job did not start");
+    drain.started().await;
     assert_eq!(job.fetch_job().await.unwrap().status, JobStatus::Running);
 
     shutdown.cancel();
@@ -2411,7 +2183,7 @@ async fn test_dashboard_remains_available_while_worker_drains(pool: PgPool) {
     let response = http_get(address, "/health", None).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
-    drain.release.notify_one();
+    drain.release();
     tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap().unwrap();
 }
 
@@ -2651,28 +2423,13 @@ fn round_wait_timeout() -> Duration {
     pgqueue::__test_support::dashboard_round_wait_timeout()
 }
 
-/// How many backends are parked on a lock in this test's own database, counting
-/// only those running `query` when one is given.
-async fn blocked_backends(pool: &PgPool, query: Option<&str>) -> i64 {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)::bigint FROM pg_stat_activity
-         WHERE datname = current_database()
-           AND wait_event_type = 'Lock'
-           AND ($1::text IS NULL OR query = $1)",
-    )
-    .bind(query)
-    .fetch_one(pool)
-    .await
-    .unwrap()
-}
-
 /// How many backends are parked on a lock while running the `/health` probe.
 ///
 /// Matched against the shipped statement itself rather than a copy of its text,
 /// so tuning the probe's plan cannot silently turn this into a matcher that
 /// counts nothing.
 async fn blocked_health_probes(pool: &PgPool) -> i64 {
-    blocked_backends(pool, Some(pgqueue::__test_support::health_probe_sql())).await
+    lock_waiters(pool, Some(pgqueue::__test_support::health_probe_sql())).await
 }
 
 /// `/health` is merged outside `require_auth`, so an anonymous client sets its
@@ -2744,8 +2501,8 @@ async fn test_concurrent_health_requests_run_one_probe_when_the_probe_is_slow(po
 }
 
 // ---------------------------------------------------------------------------
-// The unauthenticated probe and the 5s signal poll must stay O(1) under the
-// generic plan sqlx's prepared statements settle into
+// The unauthenticated probe and the 5s signal poll must stay O(1) even under a
+// generic plan, where the planner knows none of the values
 // ---------------------------------------------------------------------------
 
 /// Retained history for a queue *other* than the one these plans are taken for,
@@ -2767,15 +2524,73 @@ async fn seed_history_for_another_queue(pool: &PgPool) {
     sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(pool).await.unwrap();
 }
 
-/// The plan PostgreSQL runs `sql` under once it is prepared, which sqlx always
-/// does. `force_generic_plan` is the sixth-and-later execution of any prepared
-/// statement, reached deterministically: the generic plan is the one that costs
-/// `queue = $1` against the table-wide average instead of this queue's real
-/// count, and it is where an early-exit sequential scan looks cheap — and the
-/// one that cannot fold a parameter into a constant, which is what a prefix
-/// range needs. `types` declares the placeholders and `args` supplies them as
-/// literals, because a generic plan is by definition independent of their
-/// values.
+/// A queue the last `ANALYZE` never sampled looks empty to the planner, so any index that starts with `queue` looked as
+/// good as the primary key: the page of one job, and its Abort and Retry, read the queue's whole index to find it.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_jobs_page_and_actions_find_it_by_id_in_a_queue_the_statistics_miss(pool: PgPool) {
+    let insert_jobs = async |queue: &str, count: i32| {
+        sqlx::query(
+            "INSERT INTO pgqueue.jobs (queue, name, status, enqueued_at, completed_at)
+             SELECT $1, 'job-' || g, CASE WHEN g % 2 = 0 THEN 'queued' ELSE 'complete' END,
+                    now() - g * interval '1 second', CASE WHEN g % 2 = 1 THEN now() END
+             FROM generate_series(1, $2) AS g",
+        )
+        .bind(queue)
+        .bind(count)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    sqlx::raw_sql("ALTER TABLE pgqueue.jobs SET (autovacuum_enabled = false)").execute(&pool).await.unwrap();
+    insert_jobs("sampled", 1_000).await;
+    sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(&pool).await.unwrap();
+    insert_jobs("default", 20_000).await;
+    let id_of = async |name: &str| {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM pgqueue.jobs WHERE queue = 'default' AND name = $1")
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let (queued, complete) = (id_of("job-10000").await, id_of("job-10001").await);
+    let connection = crate::pool_with_max(&pool, 1).await;
+    let db = TestDb::new(connection.clone()).await;
+    let router = dashboard([db.queue.clone()]).router().unwrap();
+    let index_blocks_read = async || {
+        sqlx::query("SELECT pg_stat_force_next_flush()").execute(&connection).await.unwrap();
+        sqlx::query_scalar::<_, i64>(
+            "SELECT idx_blks_read + idx_blks_hit FROM pg_statio_user_tables WHERE relid = 'pgqueue.jobs'::regclass",
+        )
+        .fetch_one(&connection)
+        .await
+        .unwrap()
+    };
+
+    for (method, path, expected) in [
+        ("GET", format!("{queued}"), None),
+        ("POST", format!("{queued}/abort"), Some(json!({"aborted": true}))),
+        // Declined, so it also looks up whether the job is still there.
+        ("POST", format!("{complete}/abort"), Some(json!({"aborted": false}))),
+        ("POST", format!("{complete}/retry"), None),
+    ] {
+        let before = index_blocks_read().await;
+        let (status, body) = request(&router, method, &format!("/api/queues/default/jobs/{path}"), None).await;
+        let read = index_blocks_read().await - before;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(expected.is_none_or(|expected| expected == body), "{method} {path} answered {body}");
+        // Some 20 as it is, writes to every index included, and over 200 through an index on the queue.
+        assert!(read < 60, "{method} {path} read {read} index blocks");
+    }
+}
+
+/// The generic plan of `sql`, the hardest one to keep on an index. Production
+/// asks for custom plans, so this pins the statement's shape rather than the
+/// plan it runs under. A generic plan costs `queue = $1` against the table-wide
+/// average instead of this queue's real count, which is where an early-exit
+/// sequential scan looks cheap, and it cannot fold a parameter into a constant,
+/// which is what a prefix range needs. `types` declares the placeholders and
+/// `args` supplies them as literals, because a generic plan is by definition
+/// independent of their values.
 pub(crate) async fn generic_plan_for(pool: &PgPool, sql: &str, types: &str, args: &str) -> String {
     let mut connection = pool.acquire().await.unwrap();
     sqlx::raw_sql("SET plan_cache_mode = force_generic_plan").execute(&mut *connection).await.unwrap();
@@ -2796,9 +2611,7 @@ pub(crate) async fn generic_plan_for(pool: &PgPool, sql: &str, types: &str, args
     // sqlx runs no reset when a connection goes back to the pool, so a second
     // plan taken on the same connection would fail on `42P05 prepared statement
     // "plan_under_test" already exists` and every later user of it would inherit
-    // `force_generic_plan`. No test here asks for two plans today, which is the
-    // only reason it has not bitten; the sibling helper in `queue_test` does, and
-    // it did.
+    // `force_generic_plan`.
     sqlx::raw_sql("DEALLOCATE plan_under_test").execute(&mut *connection).await.unwrap();
     sqlx::raw_sql("RESET plan_cache_mode").execute(&mut *connection).await.unwrap();
     plan
@@ -2869,7 +2682,6 @@ async fn test_queue_signals_use_an_index_when_running_jobs_belong_to_another_que
 /// parameter, and walks one distinct name per index descent.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_job_name_typeahead_reaches_the_index_built_for_it(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     // Enough retained history — and few enough rows under the prefix — that
     // walking the queue's own pages is the cheaper plan unless the prefix
     // itself can be a range.
@@ -2925,7 +2737,6 @@ async fn test_job_name_typeahead_reaches_the_index_built_for_it(pool: PgPool) {
 /// — got that plan every time.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_the_name_filtered_listing_reaches_the_name_index(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     // Enough rows per status that reading a status partition to filter one name
     // out of it is measurably the wrong plan.
     sqlx::query(
@@ -2960,13 +2771,55 @@ async fn test_the_name_filtered_listing_reaches_the_name_index(pool: PgPool) {
     // The name as an index condition, not as a filter applied to rows the scan
     // had to read anyway — which is the whole difference.
     assert!(
-        plan.contains("(name >= $4)") && plan.contains("(name <= $4)"),
+        plan.contains("(name = ANY (ARRAY[$4]))"),
         "the name must be an index condition under the generic plan: {plan}"
     );
     assert!(
         !plan.contains("jobs_dashboard_status_page_idx") && !plan.contains("Seq Scan on jobs"),
         "a name-filtered page must not read a whole status partition: {plan}"
     );
+}
+
+/// The same filter on a server with many queues and many job names. As a one-value range, the name was assumed to match
+/// 0.5% of rows however many names there were, so with a thousand of them the generic plan preferred an index that
+/// reads the queue's whole history for each status: 182,087 buffers and 67 ms per page over 200,000 rows, against 170
+/// and 0.2 ms. The public listing's filter is the same expression.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_name_filter_reaches_the_name_index_among_many_queues_and_names(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO pgqueue.jobs (queue, name, status, kind, enqueued_at, started_at)
+         SELECT CASE WHEN g % 10 = 0 THEN 'queue_' || (g / 10 % 300) ELSE 'default' END, 'job_' || (g % 1000),
+                (ARRAY['queued','running','aborting','complete','failed','aborted'])[1 + (g % 6)],
+                'job', now() - (g * interval '1 second'),
+                CASE WHEN g % 6 IN (1, 2) THEN now() END
+         FROM generate_series(1, 20000) AS g",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(&pool).await.unwrap();
+
+    let statuses = "ARRAY['queued', 'running', 'complete', 'failed', 'aborting', 'aborted']";
+    for (label, sql, types, args) in [
+        (
+            "the dashboard's page",
+            pgqueue::__test_support::job_page_by_name_sql(),
+            "text, text[], text, text, timestamptz, uuid, bigint",
+            format!("'default', {statuses}, 'job', 'job_7', NULL, NULL, 50"),
+        ),
+        (
+            "the public page",
+            pgqueue::__test_support::JOBS_BY_NAME_SQL,
+            "text, timestamptz, uuid, bigint, text[], text",
+            format!("'default', NULL, NULL, 50, {statuses}, 'job_7'"),
+        ),
+    ] {
+        let plan = generic_plan_for(&pool, sql, types, &args).await;
+        assert!(
+            plan.contains("Index Only Scan using jobs_dashboard_name_page_idx"),
+            "{label} must read only the rows its name matches: {plan}"
+        );
+    }
 }
 
 /// And the fifth: the same page with *no* `?name=`, which is the dashboard's
@@ -2992,7 +2845,6 @@ async fn test_the_name_filtered_listing_reaches_the_name_index(pool: PgPool) {
 /// queue that keeps its payloads small and its history forever ends up in.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_the_unfiltered_listing_looks_its_rows_up_by_primary_key(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     sqlx::query(
         // `started_at` for the two active statuses, as in the sibling test
         // above: `jobs_active_started_at_check`.
@@ -3043,7 +2895,6 @@ async fn test_the_unfiltered_listing_looks_its_rows_up_by_primary_key(pool: PgPo
 /// and 0.1 ms at any depth.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_later_listing_page_seeks_to_its_cursor(pool: PgPool) {
-    let _db = TestDb::new(pool.clone()).await;
     sqlx::query(
         // `started_at` for the two active statuses, as in the sibling tests
         // above: `jobs_active_started_at_check`.
@@ -3099,16 +2950,8 @@ async fn test_a_later_listing_page_seeks_to_its_cursor(pool: PgPool) {
 /// statement is longer than that, so its full text can never compare equal. The
 /// prefix is still taken from the shipped statement rather than a copy of it.
 async fn blocked_queue_signals(pool: &PgPool) -> i64 {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)::bigint FROM pg_stat_activity
-         WHERE datname = current_database()
-           AND wait_event_type = 'Lock'
-           AND left(query, 200) = left($1, 200)",
-    )
-    .bind(pgqueue::__test_support::dashboard_signals_sql())
-    .fetch_one(pool)
-    .await
-    .unwrap()
+    let prefix = pgqueue::__test_support::dashboard_signals_sql().chars().take(200).collect::<String>();
+    lock_waiters(pool, Some(&format!("{prefix}%"))).await
 }
 
 /// `/health` is unauthenticated, so a client this process does not control sets
@@ -3121,20 +2964,6 @@ async fn blocked_queue_signals(pool: &PgPool) -> i64 {
 #[sqlx::test(migrations = "./migrations")]
 async fn test_health_probe_round_outlives_the_request_that_started_it(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    // Counted, not merely observed parked. `blocked_health_probes` reports
-    // *backends* waiting on the lock, and aborting the Rust task does not stop
-    // the backend — sqlx sends no `CancelRequest`, and a backend in `ProcSleep`
-    // never notices a closed client socket — so that count is 1 whether the round
-    // was detached or ran inline in the request. It cannot tell the two worlds
-    // apart, and this test's whole subject is which world it is in. Executions
-    // can: a detached round completes and fills the cache, so the probe runs
-    // once for the whole test; an inline one is dropped with its request, leaves
-    // the cache empty, and the `/health` below opens a second round.
-    let Some(mut stats) = Stats::new(&db.database).await else {
-        Stats::skipped("test_health_probe_round_outlives_the_request_that_started_it");
-        return;
-    };
-    let probes = stats.since_now(crate::HEALTH_PROBE_STATEMENT).await;
     // The shipped 500ms probe TTL is a budget this test cannot hold to: between
     // observing that the round finished and asking the question that depends on
     // its result, it runs a `pg_stat_activity` query, opens a transaction, takes
@@ -3180,12 +3009,8 @@ async fn test_health_probe_round_outlives_the_request_that_started_it(pool: PgPo
     // No intervening request before the check below, deliberately. One that finds
     // the cache empty *fills* it, so a `/health` here would leave the next
     // request answered from cache whether the abandoned round survived or died
-    // with its request — which is exactly how this test used to pass in both
-    // worlds. Statement counts cannot separate them either: an inline round
-    // dropped mid-query leaves a backend PostgreSQL never finishes delivering to,
-    // so it is not recorded, and the refill that replaces it is. The only thing
-    // that distinguishes them is whether a value reaches the cache with nobody
-    // asking for one.
+    // with its request. The only thing that distinguishes them is whether a value
+    // reaches the cache with nobody asking for one.
     //
     // The round's backend leaving the lock wait is its statement finishing; the
     // publish is the next thing that task does.
@@ -3213,11 +3038,6 @@ async fn test_health_probe_round_outlives_the_request_that_started_it(pool: PgPo
         "the next request must be served from the cache the completed round wrote"
     );
     lock.rollback().await.unwrap();
-
-    // One probe for the whole test: the round the abandoned request started is
-    // the one that filled the cache, so neither `/health` above needed a round of
-    // its own. Two would mean the abandoned round died with its request.
-    assert_eq!(stats.delta(&probes).await, 1, "the abandoned request's round must be the one that fills the cache");
 }
 
 /// The CSRF guard is a per-handler call, not a layer, so it is only as good as
@@ -3363,10 +3183,7 @@ async fn test_queue_overview_shares_one_round_and_a_cached_result(pool: PgPool) 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_failed_queue_signal_cancels_the_siblings_still_waiting(pool: PgPool) {
     let db = TestDb::new(crate::pool_with_max(&pool, 1).await).await;
-    let Some(mut stats) = Stats::new(&db.database).await else {
-        Stats::skipped("test_a_failed_queue_signal_cancels_the_siblings_still_waiting");
-        return;
-    };
+    let mut stats = Stats::new(&db.database).await;
     // A queue whose pool is closed, so its signal query fails immediately.
     let doomed_pool = crate::pool_with_max(&pool, 1).await;
     let doomed = Queue::builder("postgres://unused").pool(doomed_pool.clone()).name("doomed").connect().await.unwrap();
@@ -3407,13 +3224,40 @@ async fn test_dashboard_read_reports_a_lock_outlasting_the_server_limit(pool: Pg
     assert_eq!(get_json(&router, "/api/queues/default/jobs").await.0, StatusCode::OK);
 }
 
+/// The overview's reads run in a shared round, which used to answer any error of theirs as a fault of the dashboard
+/// server's. The session's own short `lock_timeout` ends the read while its caller is still waiting for the round.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_the_queues_overview_names_a_locked_table_as_the_cause(pool: PgPool) {
+    let options = pool.connect_options().as_ref().clone().options([("lock_timeout", "100ms")]);
+    let db =
+        TestDb::new(sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap()).await;
+    let router = dashboard([db.queue]).router().unwrap();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
+    let request = Request::builder().uri("/api/queues").body(Body::empty()).unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({ "error": "The database is locked by another transaction. Try again in a moment." })
+    );
+    lock.rollback().await.unwrap();
+}
+
 /// Waiters used to queue on the gate with no bound at all, so a wedged database
 /// parked every unauthenticated `/health` — and every overview poll — forever.
 /// An orchestrator learns nothing from a probe that never returns.
+///
+/// The rounds fail soon after those requests gave up on them, which concerns nobody once the lock is gone: the overview
+/// used to hand that failure to whoever asked next.
 #[sqlx::test(migrations = "./migrations")]
-async fn test_a_wedged_probe_answers_503_instead_of_parking_the_request(pool: PgPool) {
+async fn test_a_wedged_probe_answers_503_only_while_it_is_wedged(pool: PgPool) {
     let db = TestDb::new(crate::pool_with_max(&pool, 4).await).await;
-    let router = dashboard([db.queue.clone()]).router().unwrap();
+    // Nothing is served from the cache, so an answer after the lock is gone is either a late one or a fresh one.
+    let uncached = pgqueue::__test_support::dashboard_health_probe_ttl(dashboard([db.queue.clone()]), Duration::ZERO);
+    let router = pgqueue::__test_support::dashboard_queue_signals_ttl(uncached, Duration::ZERO).router().unwrap();
 
     let mut lock = pool.begin().await.unwrap();
     sqlx::raw_sql("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
@@ -3436,9 +3280,17 @@ async fn test_a_wedged_probe_answers_503_instead_of_parking_the_request(pool: Pg
         .unwrap();
     assert_eq!(health, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(overview, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"], "queue signals unavailable");
+    assert_eq!(body["error"], "The database took too long to report on the queues.");
 
+    wait_until(Duration::from_secs(5), Duration::from_millis(20), "the rounds never gave up on the lock", || async {
+        lock_waiters(&pool, None).await == 0
+    })
+    .await;
     lock.rollback().await.unwrap();
+    // The refusals above still have to reach the cache. A request before that would wait for them, not for a new round.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(get_json(&router, "/health").await.0, StatusCode::OK);
+    assert_eq!(get_json(&router, "/api/queues").await.0, StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -3763,7 +3615,7 @@ async fn test_an_expired_worker_lease_is_not_served(pool: PgPool) {
 
     let (status, body) = get_json(&router, &format!("/api/queues/default/workers/{lapsed}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"], "worker not found");
+    assert_eq!(body["error"], "This worker is no longer running.");
 
     // And the listing agrees, so the page cannot link to what the detail refuses.
     let (status, body) = get_json(&router, "/api/queues/default/workers").await;
@@ -3802,35 +3654,12 @@ async fn test_rotated_session_cookie_expires_when_the_replaced_session_would_hav
     let db = TestDb::new(pool.clone()).await;
     let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
 
-    let login = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let login = dashboard_login(&router, "s3cretpw").await;
     assert_eq!(login.status(), StatusCode::SEE_OTHER);
     let issued_max_age = cookie_max_age(&login);
-    let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let cookie = session_cookie(&login);
 
-    let rotation = router
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/account/password")
-                .header(header::COOKIE, &cookie)
-                .header("x-pgqueue-request", "dashboard")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"current_password":"s3cretpw","new_password":"newsecret"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let rotation = dashboard_change_password(&router, &cookie, "s3cretpw", "newsecret").await;
     assert_eq!(rotation.status(), StatusCode::OK);
     let rotated_max_age = cookie_max_age(&rotation);
 
@@ -3853,7 +3682,7 @@ async fn test_rotated_session_cookie_expires_when_the_replaced_session_would_hav
 // ---------------------------------------------------------------------------
 
 async fn dashboard_login(router: &Router, password: &str) -> Response {
-    dashboard_login_from(router, None, password).await
+    send_login(router, login_request(), password).await
 }
 
 /// The peer address a served request would carry. `axum::serve` records it as a
@@ -3864,18 +3693,11 @@ fn dashboard_peer(host: u8) -> ConnectInfo<SocketAddr> {
 }
 
 async fn dashboard_login_from(router: &Router, peer: Option<ConnectInfo<SocketAddr>>, password: &str) -> Response {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/login")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    let mut request = login_request();
     if let Some(peer) = peer {
         request = request.extension(peer);
     }
-    router
-        .clone()
-        .oneshot(request.body(Body::from(format!("username=admin&password={password}"))).unwrap())
-        .await
-        .unwrap()
+    send_login(router, request, password).await
 }
 
 /// The same form post with the `Sec-Fetch-Site` a browser attaches on its own.
@@ -3886,19 +3708,11 @@ async fn dashboard_login_from_site(
     site: &str,
     password: &str,
 ) -> Response {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/login")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header("sec-fetch-site", site);
+    let mut request = login_request().header("sec-fetch-site", site);
     if let Some(peer) = peer {
         request = request.extension(peer);
     }
-    router
-        .clone()
-        .oneshot(request.body(Body::from(format!("username=admin&password={password}"))).unwrap())
-        .await
-        .unwrap()
+    send_login(router, request, password).await
 }
 
 /// `POST /login` is the one state-changing route that cannot require the action
@@ -3982,21 +3796,14 @@ async fn dashboard_login_with_origin(
     host: Option<&str>,
     password: &str,
 ) -> Response {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/login")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    let mut request = login_request();
     if let Some(origin) = origin {
         request = request.header(header::ORIGIN, origin);
     }
     if let Some(host) = host {
         request = request.header(header::HOST, host);
     }
-    router
-        .clone()
-        .oneshot(request.body(Body::from(format!("username=admin&password={password}"))).unwrap())
-        .await
-        .unwrap()
+    send_login(router, request, password).await
 }
 
 /// Without Fetch Metadata — a legacy browser, or an intermediary that stripped
@@ -4035,19 +3842,12 @@ async fn test_dashboard_login_refuses_a_mismatched_origin_without_fetch_metadata
 
     // `Sec-Fetch-Site` remains authoritative when present: a browser that says
     // `same-origin` is believed without an authority comparison.
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/login")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+    let request = login_request()
         .header("sec-fetch-site", "same-origin")
         .header(header::ORIGIN, "https://dash.example")
-        .header(header::HOST, "elsewhere.example");
-    request = request.extension(dashboard_peer(3));
-    let response = router
-        .clone()
-        .oneshot(request.body(Body::from("username=admin&password=s3cretpw".to_string())).unwrap())
-        .await
-        .unwrap();
+        .header(header::HOST, "elsewhere.example")
+        .extension(dashboard_peer(3));
+    let response = send_login(&router, request, "s3cretpw").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
 }
 
@@ -4126,14 +3926,6 @@ async fn test_dashboard_refuses_a_host_name_it_was_not_given(pool: PgPool) {
     }
 }
 
-async fn dashboard_basic_guess(router: &Router, peer: Option<ConnectInfo<SocketAddr>>) -> StatusCode {
-    let mut request = Request::builder().uri("/api/queues").header(header::AUTHORIZATION, "Basic d3Jvbmc6Y3JlZHM=");
-    if let Some(peer) = peer {
-        request = request.extension(peer);
-    }
-    router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap().status()
-}
-
 /// The session cookie is found by name, and an empty value is not a session.
 /// Testing emptiness on the *result* of the scan let the first same-name cookie
 /// end it: a planted `name=` — the shape a cleared cookie leaves behind, and
@@ -4147,7 +3939,7 @@ async fn test_session_cookie_is_read_past_an_empty_cookie_of_the_same_name(pool:
 
     let login = dashboard_login(&router, "s3cretpw").await;
     assert_eq!(login.status(), StatusCode::SEE_OTHER);
-    let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let cookie = session_cookie(&login);
     let (name, _) = cookie.split_once('=').expect("a name=value cookie");
     let empty = format!("{name}=");
 
@@ -4178,11 +3970,11 @@ async fn test_session_cookie_is_read_past_an_empty_cookie_of_the_same_name(pool:
 ///
 /// The `__Host-` prefix stops the cookie being planted at all, but it requires
 /// `Path=/`, so it is dropped under a mount path — which is the deployment the
-/// module docs recommend, and the one this test uses.
+/// `Dashboard` docs show, and the one this test uses.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_planted_cookie_of_the_same_name_cannot_hide_the_session(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    // Nested, which is the deployment the module docs recommend and the one
+    // Nested, which is the deployment the `Dashboard` docs show and the one
     // that drops the `__Host-` cookie prefix — so it is the one where a planted
     // cookie is reachable at all.
     let router = Router::new().nest(
@@ -4190,20 +3982,9 @@ async fn test_a_planted_cookie_of_the_same_name_cannot_hide_the_session(pool: Pg
         dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").mount_path("/admin").router().unwrap(),
     );
 
-    let login = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/admin/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let login = send_login(&router, login_request().uri("/admin/login"), "s3cretpw").await;
     assert_eq!(login.status(), StatusCode::SEE_OTHER);
-    let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let cookie = session_cookie(&login);
     let (name, token) = cookie.split_once('=').expect("a name=value cookie");
     // A non-empty decoy: the shape anyone able to plant a cookie can arrange.
     let planted = format!("{name}=0000000000000000000000000000000000000000000000000000000000000000");
@@ -4307,26 +4088,10 @@ async fn test_dashboard_limits_credential_request_bodies(pool: PgPool) {
 
     let login = dashboard_login_from(&router, Some(dashboard_peer(1)), "s3cretpw").await;
     assert_eq!(login.status(), StatusCode::SEE_OTHER, "oversized bodies spent the login budget");
-    let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let cookie = session_cookie(&login);
 
-    let oversized_change = json!({
-        "current_password": "s3cretpw",
-        "new_password": "x".repeat(OVERSIZED_CREDENTIAL_BYTES),
-    });
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/account/password")
-                .header(header::COOKIE, &cookie)
-                .header("x-pgqueue-request", "dashboard")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(oversized_change.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let oversized = "x".repeat(OVERSIZED_CREDENTIAL_BYTES);
+    let response = dashboard_change_password(&router, &cookie, "s3cretpw", &oversized).await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     let response = dashboard_change_password(&router, &cookie, "s3cretpw", "replacement").await;
@@ -4341,13 +4106,7 @@ async fn test_dashboard_limits_credential_request_bodies(pool: PgPool) {
 async fn test_dashboard_password_minimum_counts_characters_not_bytes(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
-    let cookie = dashboard_login(&router, "s3cretpw").await.headers()[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let cookie = login_cookie(&router).await;
 
     let response = dashboard_change_password(&router, &cookie, "s3cretpw", "éééé").await;
     assert_eq!(
@@ -4394,10 +4153,7 @@ async fn test_dashboard_refuses_a_correct_password_while_guesses_have_the_budget
     );
     assert!(correct.headers().get(header::SET_COOKIE).is_none());
 
-    let mut refused = 0;
-    while let Some(status) = guesses.join_next().await {
-        refused += usize::from(status.unwrap() == StatusCode::TOO_MANY_REQUESTS);
-    }
+    let refused = dashboard_flood_refusals(guesses).await;
     assert!(
         refused > 0,
         "concurrent guessing must run out of budget rather than being compared as fast as it \
@@ -4450,10 +4206,7 @@ async fn test_dashboard_login_survives_a_guessing_flood_from_another_client(pool
     );
     assert!(login.headers().get(header::SET_COOKIE).is_some());
 
-    let mut refused = 0;
-    while let Some(status) = flood.join_next().await {
-        refused += usize::from(status.unwrap() == StatusCode::TOO_MANY_REQUESTS);
-    }
+    let refused = dashboard_flood_refusals(flood).await;
     assert!(refused > 0, "the flooding client must have spent its own budget");
 }
 
@@ -4471,7 +4224,10 @@ async fn test_dashboard_login_survives_a_basic_auth_flood_from_an_indistinguisha
     let mut flood = tokio::task::JoinSet::new();
     for _ in 0..64 {
         let router = router.clone();
-        flood.spawn(async move { dashboard_basic_guess(&router, None).await });
+        flood.spawn(async move {
+            let request = Request::builder().uri("/api/queues").header(header::AUTHORIZATION, "Basic d3Jvbmc6Y3JlZHM=");
+            router.oneshot(request.body(Body::empty()).unwrap()).await.unwrap().status()
+        });
     }
     for _ in 0..8 {
         tokio::task::yield_now().await;
@@ -4480,16 +4236,12 @@ async fn test_dashboard_login_survives_a_basic_auth_flood_from_an_indistinguisha
     let login = dashboard_login(&router, "s3cretpw").await;
     assert_eq!(login.status(), StatusCode::SEE_OTHER, "API guessing must not spend the login form's budget");
 
-    let mut refused = 0;
-    while let Some(status) = flood.join_next().await {
-        refused += usize::from(status.unwrap() == StatusCode::TOO_MANY_REQUESTS);
-    }
+    let refused = dashboard_flood_refusals(flood).await;
     assert!(refused > 0, "the flood must have spent the API budget");
 }
 
 /// Sends one request per connection and returns the whole response text.
 async fn http_once(address: SocketAddr, request: String) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream =
         tokio::net::TcpStream::connect(address).await.unwrap_or_else(|error| panic!("connect to {address}: {error}"));
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -4530,12 +4282,8 @@ async fn test_served_dashboard_charges_a_guess_to_the_client_that_made_it(pool: 
         return;
     };
 
-    let dashboard =
-        dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").secure_cookies(false).serve_on("::", 0);
-    let mut handle = dashboard.server_handle();
-    let shutdown = CancellationToken::new();
-    let server = tokio::spawn(dashboard.run_until(shutdown.clone()));
-    let bound = tokio::time::timeout(Duration::from_secs(5), handle.wait_until_ready()).await.unwrap().unwrap();
+    let served = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").secure_cookies(false).serve_on("::", 0);
+    let (bound, shutdown, server) = run_dashboard(served).await;
     let attacker = SocketAddr::from(([127, 0, 0, 1], bound.port()));
     let operator = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], bound.port()));
 
@@ -4579,8 +4327,7 @@ async fn test_served_dashboard_charges_a_guess_to_the_client_that_made_it(pool: 
 
     flooding.cancel();
     flood.join_all().await;
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), server).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, server).await;
 }
 
 /// `Some(())` when a listener bound to `::` accepts an IPv4 loopback connection,
@@ -4647,20 +4394,11 @@ async fn dashboard_login_forwarded_to(
     forwarded: &str,
     password: &str,
 ) -> Response {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/login")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header("x-forwarded-for", forwarded)
-        .extension(peer);
+    let mut request = login_request().header("x-forwarded-for", forwarded).extension(peer);
     if let Some(host) = host {
         request = request.header(header::HOST, host);
     }
-    router
-        .clone()
-        .oneshot(request.body(Body::from(format!("username=admin&password={password}"))).unwrap())
-        .await
-        .unwrap()
+    send_login(router, request, password).await
 }
 
 /// Starts a burst of wrong logins that all arrive through `peer`, each carrying
@@ -4836,22 +4574,15 @@ async fn test_dashboard_name_filters_reject_a_nul_byte_as_a_bad_request(pool: Pg
     db.queue.enqueue_raw(new_job("alpha", |_| {})).await.unwrap();
     let router = dashboard([db.queue.clone()]).router().unwrap();
 
-    async fn get(router: &Router, path: &str) -> (StatusCode, String) {
-        let response = router.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
-    }
-
     for (path, message) in [
         ("/api/queues/default/jobs?name=%00", "job name must not contain NUL"),
         ("/api/queues/default/jobs?name=alp%00ha", "job name must not contain NUL"),
         ("/api/queues/default/job-names?prefix=%00", "job name prefix must not contain NUL"),
         ("/api/queues/default/job-names?prefix=alp%00ha", "job name prefix must not contain NUL"),
     ] {
-        let (status, body) = get(&router, path).await;
+        let (status, body) = get_json(&router, path).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path} must be refused as malformed, not answered with {body}");
-        assert!(body.contains(message), "{path} must say why it was refused: {body}");
+        assert!(body.to_string().contains(message), "{path} must say why it was refused: {body}");
     }
 
     // And the same filters without the NUL still answer normally, so the guard
@@ -4860,9 +4591,9 @@ async fn test_dashboard_name_filters_reject_a_nul_byte_as_a_bad_request(pool: Pg
         "/api/queues/default/jobs?name=alpha",
         "/api/queues/default/job-names?prefix=alp",
     ] {
-        let (status, body) = get(&router, path).await;
+        let (status, body) = get_json(&router, path).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
-        assert!(body.contains("alpha"), "{path} must still match: {body}");
+        assert!(body.to_string().contains("alpha"), "{path} must still match: {body}");
     }
 }
 
@@ -4886,13 +4617,6 @@ async fn test_dashboard_page_cursors_reject_a_timestamp_postgres_cannot_hold(poo
     let router = dashboard([db.queue.clone()]).router().unwrap();
     let cursor_id = Uuid::now_v7();
 
-    async fn get(router: &Router, path: &str) -> (StatusCode, String) {
-        let response = router.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
-    }
-
     for (endpoint, key) in [
         ("/api/queues/default/jobs", "cursor_enqueued_at"),
         ("/api/queues/default/workers", "cursor_started_at"),
@@ -4905,14 +4629,14 @@ async fn test_dashboard_page_cursors_reject_a_timestamp_postgres_cannot_hold(poo
             "-009000-01-01T00:00:00Z",
         ] {
             let path = format!("{endpoint}?{key}={timestamp}&cursor_id={cursor_id}");
-            let (status, body) = get(&router, &path).await;
+            let (status, body) = get_json(&router, &path).await;
             assert_eq!(
                 status,
                 StatusCode::BAD_REQUEST,
                 "{path} must be refused as malformed, not answered with {body}"
             );
             assert!(
-                body.contains("page cursor timestamp is out of range"),
+                body.to_string().contains("page cursor timestamp is out of range"),
                 "{path} must say why it was refused: {body}"
             );
         }
@@ -4920,7 +4644,7 @@ async fn test_dashboard_page_cursors_reject_a_timestamp_postgres_cannot_hold(poo
         // PostgreSQL's floor exactly still pages, so the guard rejects the
         // value rather than the endpoint.
         let path = format!("{endpoint}?{key}=-004713-11-24T00:00:00Z&cursor_id={cursor_id}");
-        let (status, body) = get(&router, &path).await;
+        let (status, body) = get_json(&router, &path).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
 }
@@ -4929,44 +4653,6 @@ async fn test_dashboard_page_cursors_reject_a_timestamp_postgres_cannot_hold(poo
 // A deployment must be told when it is exposed or unthrottleable
 // ---------------------------------------------------------------------------
 
-/// Collects the rendered `message` of every event emitted while this is the
-/// default subscriber. A warning nobody can observe is not a warning, and these
-/// two have no other effect to assert on.
-#[derive(Clone, Default)]
-struct RecordedMessages(Arc<std::sync::Mutex<Vec<String>>>);
-
-impl RecordedMessages {
-    fn matching(&self, needle: &str) -> Vec<String> {
-        self.0.lock().expect("recorded messages").iter().filter(|message| message.contains(needle)).cloned().collect()
-    }
-}
-
-impl tracing::field::Visit for RecordedMessages {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0.lock().expect("recorded messages").push(format!("{value:?}"));
-        }
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for RecordedMessages {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        event.record(&mut self.clone());
-    }
-}
-
-/// Starts recording, returning the recorder and the guard that stops it.
-fn record_messages() -> (RecordedMessages, tracing::subscriber::DefaultGuard) {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let recorded = RecordedMessages::default();
-    // Thread-local, so it takes precedence over the suite's global subscriber
-    // until the guard is dropped and nothing else.
-    let guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry::Registry::default().with(recorded.clone()));
-    (recorded, guard)
-}
-
 /// Explicitly disabling authentication serves every job payload, every worker's metadata and the retry and abort
 /// actions to anyone who can reach the socket. It is a legitimate choice for an application supplying its own
 /// middleware, but the process must announce the exposure.
@@ -4974,7 +4660,7 @@ fn record_messages() -> (RecordedMessages, tracing::subscriber::DefaultGuard) {
 async fn test_building_a_dashboard_without_authentication_warns(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
 
-    let (recorded, guard) = record_messages();
+    let (recorded, guard) = crate::RecordedEvents::start("message");
     let _ = dashboard([db.queue.clone()]).router().unwrap();
     assert_eq!(
         recorded.matching("without authentication").len(),
@@ -4987,9 +4673,9 @@ async fn test_building_a_dashboard_without_authentication_warns(pool: PgPool) {
 }
 
 /// `AuthClient::of(..).unwrap_or(Self::Any)` collapses every client into one
-/// throttle bucket when requests carry no peer — which is exactly what the
-/// module header's `app.nest("/admin", ...router()?)` recipe served with a plain
-/// `axum::serve(listener, app)` produces. Sixteen wrong Basic guesses plus ten a
+/// throttle bucket when requests carry no peer — which is exactly what a router
+/// nested in an application served with a plain `axum::serve(listener, app)`,
+/// without connect info, produces. Sixteen wrong Basic guesses plus ten a
 /// second from anywhere then answer the operator's *correct* password `429` for
 /// as long as the flood runs, and `trusted_proxy_hops` cannot help. `oneshot`
 /// supplies no `ConnectInfo` either, so it stands in for that deployment.
@@ -4998,7 +4684,7 @@ async fn test_unkeyed_authentication_throttle_warns_once(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
 
-    let (recorded, guard) = record_messages();
+    let (recorded, guard) = crate::RecordedEvents::start("message");
     for _ in 0..3 {
         let (status, _) = get_json(&router, "/api/queues").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -5083,53 +4769,33 @@ async fn test_dashboard_rejects_malformed_and_duplicate_host_origin_and_fetch_si
 
     // Non-UTF-8 `Origin`, duplicate `Origin`, and duplicate `Sec-Fetch-Site` fail closed on POST /login.
     let non_utf8_origin = axum::http::HeaderValue::from_bytes(b"https://dash.example/\xff").unwrap();
-    let refused_origin = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(header::HOST, "dash.example")
-                .header(header::ORIGIN, non_utf8_origin)
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let refused_origin = send_login(
+        &router,
+        login_request().header(header::HOST, "dash.example").header(header::ORIGIN, non_utf8_origin),
+        "s3cretpw",
+    )
+    .await;
     assert_eq!(refused_origin.status(), StatusCode::FORBIDDEN);
 
-    let duplicate_origin = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(header::HOST, "dash.example")
-                .header(header::ORIGIN, "https://dash.example")
-                .header(header::ORIGIN, "https://evil.example")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let duplicate_origin = send_login(
+        &router,
+        login_request()
+            .header(header::HOST, "dash.example")
+            .header(header::ORIGIN, "https://dash.example")
+            .header(header::ORIGIN, "https://evil.example"),
+        "s3cretpw",
+    )
+    .await;
     assert_eq!(duplicate_origin.status(), StatusCode::FORBIDDEN);
 
-    let duplicate_site = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(header::HOST, "dash.example")
-                .header("sec-fetch-site", "same-origin")
-                .header("sec-fetch-site", "cross-site")
-                .body(Body::from("username=admin&password=s3cretpw"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let duplicate_site = send_login(
+        &router,
+        login_request()
+            .header(header::HOST, "dash.example")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-site", "cross-site"),
+        "s3cretpw",
+    )
+    .await;
     assert_eq!(duplicate_site.status(), StatusCode::FORBIDDEN);
 }

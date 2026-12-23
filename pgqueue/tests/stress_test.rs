@@ -20,7 +20,8 @@ use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{EnqueueResultTestExt, QueueProtocolTestExt, fresh_database, wait_until};
+use crate::cron_test::{set_cron_due, wait_for_schedule};
+use crate::{EnqueueResultTestExt, QueueProtocolTestExt, fresh_database, stop_run, wait_until};
 
 /// Records every completion so a test can tell "ran at least once" from "ran
 /// exactly once" — at-least-once delivery permits the latter to be false, and a
@@ -207,9 +208,8 @@ async fn test_stress_multi_worker_throughput_loses_no_jobs() {
         || async { complete_count(&queue).await == JOBS as i64 },
     )
     .await;
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
 
     // At-least-once: the handler may have run more than once for a job whose
@@ -287,9 +287,8 @@ async fn test_stress_retries_account_exactly_under_load() {
         complete_count(&queue).await == 60 && counts.failed == 60
     })
     .await;
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
 
     for id in succeeds {
@@ -361,8 +360,7 @@ async fn test_stress_dedupe_admits_one_live_job_per_key_then_releases_it() {
         complete_count(&queue).await == KEYS as i64
     })
     .await;
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     // Completion took every key out of the partial index, so the same keys must
     // be admissible again — once each.
@@ -421,9 +419,8 @@ async fn test_stress_enqueue_and_wait_wakes_every_waiter() {
         assert_eq!(asked, got, "waiter {asked} received another job's result");
     }
 
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
     assert_eq!(ledger.distinct() as u64, WAITERS);
 }
@@ -465,8 +462,7 @@ async fn test_stress_priority_overtakes_a_backlog() {
         complete_count(&queue).await == 230
     })
     .await;
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     let order = order.lock().expect("order poisoned").clone();
     assert_eq!(order.len(), 230);
@@ -517,8 +513,7 @@ async fn test_stress_delayed_jobs_do_not_run_early() {
         complete_count(&queue).await == 200
     })
     .await;
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
     assert_fully_drained(&queue, 200, "delay").await;
 
     // "Did not run early" is asserted from row timestamps rather than by
@@ -593,7 +588,7 @@ async fn test_stress_rolling_restarts_lose_no_jobs() {
     // speed. The youngest such attempt is at most a poll interval or two into
     // its 400ms sleep when the 50ms grace expires, leaving ~300ms of margin
     // between "force-stop fires" and "the handler could have finished".
-    for generation in 0..6 {
+    for _ in 0..6 {
         let shutdown = CancellationToken::new();
         let worker = stress_worker(queue.clone())
             .register_job(stress_slow)
@@ -613,8 +608,7 @@ async fn test_stress_rolling_restarts_lose_no_jobs() {
             || async { queue.counts().await.expect("counts").running >= 6 },
         )
         .await;
-        shutdown.cancel();
-        running.await.expect("worker join").unwrap_or_else(|error| panic!("generation {generation} failed: {error}"));
+        stop_run(&shutdown, running).await;
     }
 
     // The restarts must actually have interrupted attempts, or the drain below
@@ -646,8 +640,7 @@ async fn test_stress_rolling_restarts_lose_no_jobs() {
         || async { complete_count(&queue).await == JOBS as i64 },
     )
     .await;
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     assert_eq!(ledger.distinct() as u64, JOBS, "a job was lost across restarts");
     assert_fully_drained(&queue, JOBS as i64, "rolling restart").await;
@@ -722,8 +715,7 @@ async fn test_stress_sweeper_recovers_abandoned_attempts() {
         || async { complete_count(&queue).await == JOBS },
     )
     .await;
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     assert_fully_drained(&queue, JOBS, "sweeper recovery").await;
     assert_eq!(ledger.distinct() as i64, JOBS, "a recovered job never ran to completion");
@@ -754,7 +746,7 @@ async fn stress_tick(ticks: JobState<Arc<AtomicU64>>) -> anyhow::Result<u64> {
     Ok(ticks.0.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
-/// Four workers all scheduling the same minutely cron: no occurrence may be
+/// Four workers all scheduling the same hourly cron, made due by the test: no occurrence may be
 /// enqueued twice however many workers race to schedule it.
 ///
 /// What racing workers exercise here is the shared durable cursor —
@@ -782,35 +774,14 @@ async fn test_stress_cron_enqueues_each_occurrence_once_across_workers() {
         workers.push(tokio::spawn(worker.run_until(shutdown.clone())));
     }
 
-    wait_until(Duration::from_secs(15), Duration::from_millis(20), "cron schedule was not reconciled", || async {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                    SELECT 1 FROM pgqueue.cron_schedules
-                    WHERE queue = $1 AND dedupe_key = 'cron:stress_tick'
-                )",
-        )
-        .bind(queue.name())
-        .fetch_one(queue.pool())
-        .await
-        .expect("inspect cron schedule")
-    })
-    .await;
-    sqlx::query(
-        "UPDATE pgqueue.cron_schedules
-         SET next_run_at = clock_timestamp()
-         WHERE queue = $1 AND dedupe_key = 'cron:stress_tick'",
-    )
-    .bind(queue.name())
-    .execute(queue.pool())
-    .await
-    .expect("make cron due");
+    wait_for_schedule(queue.pool(), queue.name(), "cron:stress_tick").await;
+    set_cron_due(queue.pool(), queue.name(), "cron:stress_tick", None).await;
     wait_until(Duration::from_secs(15), Duration::from_millis(20), "cron did not fire", || async {
         ticks.load(Ordering::SeqCst) >= 1
     })
     .await;
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
 
     // A cron job's `dedupe_key` is the *schedule* identity (`cron:{name}`),
@@ -933,8 +904,7 @@ async fn test_stress_abort_and_retry_settle_every_row() {
     abort_every(&queue, &retried).await;
     wait_until(Duration::from_secs(90), Duration::from_millis(100), "retried jobs did not settle", settled).await;
     ids.extend(retried);
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     for id in &ids {
         let job = queue.fetch_job(*id).await.expect("fetch").expect("row");
@@ -1030,8 +1000,7 @@ async fn test_stress_dashboard_serves_under_load_beside_a_worker() {
     let (status, body) = crate::dashboard_test::request(&router, "GET", "/health", None).await;
     assert!(status.is_success(), "dashboard health after load answered {status}: {body:?}");
 
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     assert_eq!(failures.load(Ordering::SeqCst), 0, "a dashboard data route failed under load");
     for (path, succeeded) in paths.iter().zip(&successes) {
@@ -1075,9 +1044,8 @@ async fn test_stress_queues_stay_isolated() {
         complete_count(&alpha).await == PER_QUEUE as i64 && complete_count(&beta).await == PER_QUEUE as i64
     })
     .await;
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
 
     let alpha_ids = alpha_ledger.ids();
@@ -1211,9 +1179,8 @@ async fn test_stress_timeouts_fail_attempts_without_wedging_the_worker() {
         },
     )
     .await;
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
 
     for id in overrun_ids {
@@ -1268,8 +1235,7 @@ async fn test_stress_retention_purges_only_what_it_should() {
         || async { ledger.distinct() as u64 == EACH * 2 },
     )
     .await;
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     // Every job ran; only the retained half is still on disk.
     wait_until(Duration::from_secs(60), Duration::from_millis(100), "ephemeral rows were not removed", || async {
@@ -1306,40 +1272,14 @@ async fn test_stress_runtime_cron_is_cluster_safe() {
             .expect("build worker");
         workers.push(tokio::spawn(worker.run_until(shutdown.clone())));
     }
-    wait_until(
-        Duration::from_secs(15),
-        Duration::from_millis(20),
-        "runtime cron schedule was not reconciled",
-        || async {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                    SELECT 1 FROM pgqueue.cron_schedules
-                    WHERE queue = $1 AND dedupe_key = 'cron:stress_unit'
-                )",
-            )
-            .bind(queue.name())
-            .fetch_one(queue.pool())
-            .await
-            .expect("inspect runtime cron schedule")
-        },
-    )
-    .await;
-    sqlx::query(
-        "UPDATE pgqueue.cron_schedules
-         SET next_run_at = clock_timestamp()
-         WHERE queue = $1 AND dedupe_key = 'cron:stress_unit'",
-    )
-    .bind(queue.name())
-    .execute(queue.pool())
-    .await
-    .expect("make runtime cron due");
+    wait_for_schedule(queue.pool(), queue.name(), "cron:stress_unit").await;
+    set_cron_due(queue.pool(), queue.name(), "cron:stress_unit", None).await;
     wait_until(Duration::from_secs(15), Duration::from_millis(20), "runtime cron did not fire", || async {
         ledger.distinct() >= 1
     })
     .await;
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
 
     let rows = queue
@@ -1450,8 +1390,7 @@ async fn test_stress_dashboard_mutations_stay_consistent() {
         },
     )
     .await;
-    shutdown.cancel();
-    running.await.expect("worker join").expect("worker run");
+    stop_run(&shutdown, running).await;
 
     for row in queue.jobs_page(JobFilter { limit: Some(1000), ..Default::default() }).await.expect("jobs page") {
         assert!(row.status.is_terminal(), "job {} left in {:?}", row.id, row.status);
@@ -1544,9 +1483,8 @@ async fn test_stress_contended_claims_stay_exclusive() {
         || async { complete_count(&queue).await == HANDLED as i64 },
     )
     .await;
-    shutdown.cancel();
     for worker in workers {
-        worker.await.expect("worker join").expect("worker run");
+        stop_run(&shutdown, worker).await;
     }
 
     // Every handled job ran, and every row is terminal exactly once. `total`

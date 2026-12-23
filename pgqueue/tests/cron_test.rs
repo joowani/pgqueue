@@ -14,7 +14,7 @@ use pgqueue::{
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
-use crate::{EnqueueResultTestExt, TestDb, pool_with_max, wait_for_some, wait_until};
+use crate::{EnqueueResultTestExt, TestDb, pool_with_max, stop_run, wait_for_some, wait_until};
 use crate::{Stats, test_timers};
 
 #[pgqueue::cron("0 * * * *", result_ttl_ms = 3_600_000, revision = 7)]
@@ -97,13 +97,9 @@ fn dynamic_worker_with_heartbeat(
 /// checks. `pg_stat_statements` gives the negative assertions below a real
 /// scheduling window without waiting for a minute boundary.
 async fn wait_for_scheduling_passes(database: &str, passes: i64) {
-    match Stats::new(database).await {
-        Some(mut stats) => {
-            let filters = stats.since_now(CRON_DUE_FILTER).await;
-            stats.wait_for_calls(&filters, passes, "the scheduling loop did not tick").await;
-        }
-        None => tokio::time::sleep(Duration::from_millis(200)).await,
-    }
+    let mut stats = Stats::new(database).await;
+    let filters = stats.since_now(CRON_DUE_FILTER).await;
+    stats.wait_for_calls(&filters, passes, "the scheduling loop did not tick").await;
 }
 
 fn skip_options(revision: u64, grace: Duration) -> CronOptions {
@@ -155,6 +151,20 @@ async fn cron_jobs_published(pool: &PgPool, queue: &str, dedupe_key: &str) -> i6
     .unwrap()
 }
 
+/// How many claims the occurrence due at `scheduled_at` holds: one once any scheduler has settled it, published or not.
+async fn cron_occurrence_claims(pool: &PgPool, queue: &str, dedupe_key: &str, scheduled_at: Timestamp) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        r#"SELECT count(*) FROM pgqueue.cron_occurrences
+           WHERE queue = $1 AND dedupe_key = $2 AND scheduled_at = $3"#,
+    )
+    .bind(queue)
+    .bind(dedupe_key)
+    .bind(scheduled_at.to_sqlx())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 /// Runs a worker holding the authoritative revision until it moves the cursor
 /// past `due_at`. The positive half of every supersession assertion: it shows
 /// the occurrence the superseded worker left alone was there to be taken.
@@ -181,19 +191,14 @@ async fn assert_authority_advances(
         || async { schedule_cursor(&db.pool, db.queue.name(), dedupe_key).await.is_some_and(|cursor| cursor > due_at) },
     )
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 }
 
-async fn wait_for_schedule(pool: &PgPool, queue: &str, dedupe_key: &str) -> Timestamp {
-    wait_for_some(Duration::from_secs(5), Duration::from_millis(10), "cron schedule was not reconciled", || {
+pub(crate) async fn wait_for_schedule(pool: &PgPool, queue: &str, dedupe_key: &str) -> Timestamp {
+    wait_for_some(Duration::from_secs(15), Duration::from_millis(10), "cron schedule was not reconciled", || {
         schedule_cursor(pool, queue, dedupe_key)
     })
     .await
-}
-
-async fn stop_worker(shutdown: CancellationToken, run: tokio::task::JoinHandle<Result<(), Error>>) {
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), run).await.expect("worker did not stop").unwrap().unwrap();
 }
 
 /// A pre-cancelled token stops the worker at its first startup step, which in these tests is the dashboard bind (the
@@ -239,7 +244,7 @@ async fn register_dynamic_schedule(
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
     wait_for_schedule(&db.pool, db.queue.name(), dedupe_key).await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 }
 
 /// A schedule matching one fixed UTC minute of every day, anchored on the minute
@@ -299,7 +304,7 @@ async fn test_remove_cron_schedule_removes_only_the_named_queue_schedule(pool: P
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
     wait_for_schedule(&pool, db.queue.name(), "cron:tick").await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     assert!(!other.remove_cron_schedule("cron:tick").await.unwrap());
     assert!(db.queue.remove_cron_schedule("cron:tick").await.unwrap());
@@ -334,24 +339,14 @@ async fn test_cron_publishes_each_occurrence_once_across_workers(pool: PgPool) {
     let run_b = tokio::spawn(worker_b.run_until(shutdown.clone()));
 
     wait_for_schedule(&pool, db.queue.name(), "cron:tick").await;
-    sqlx::query(
-        "UPDATE pgqueue.cron_schedules
-         SET next_run_at = clock_timestamp()
-         WHERE queue = $1 AND dedupe_key = $2",
-    )
-    .bind(db.queue.name())
-    .bind("cron:tick")
-    .execute(&pool)
-    .await
-    .unwrap();
+    set_cron_due(&pool, db.queue.name(), "cron:tick", None).await;
 
     wait_until(Duration::from_secs(5), Duration::from_millis(10), "cron occurrences did not run", || async {
         counter.load(Ordering::SeqCst) >= 1
     })
     .await;
-    shutdown.cancel();
-    run_a.await.unwrap().unwrap();
-    run_b.await.unwrap().unwrap();
+    stop_run(&shutdown, run_a).await;
+    stop_run(&shutdown, run_b).await;
 
     let fired = counter.load(Ordering::SeqCst);
     // A second publication of one occurrence would run the handler twice, so it
@@ -399,25 +394,15 @@ async fn test_burst_worker_runs_due_cron_before_declaring_queue_drained(pool: Pg
     let options = CronOptions { revision: 1, misfire: CronMisfirePolicy::FireOnce };
     // Hourly, not minutely: under `FireOnce` the whole period is the publication
     // grace, so a minutely occurrence stops being publishable at the next minute
-    // boundary — and this test spawns a worker, waits on a lock and sleeps, so a
-    // slow or instrumented run that started late in a minute crossed it and saw
-    // the occurrence correctly discarded as stale. Half an hour of slack removes
-    // a wall-clock dependency the behaviour under test does not have.
+    // boundary, and a slow or instrumented run that started late in a minute
+    // crossed it and saw the occurrence correctly discarded as stale. Half an
+    // hour of slack removes a wall-clock dependency the behaviour under test does
+    // not have.
     let (expression, missed) = hourly_schedule_half_an_hour_ago(&pool).await;
     register_dynamic_schedule(&db, &expression, dedupe_key, options, counter.clone()).await;
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind(dedupe_key)
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), dedupe_key, Some(missed)).await;
 
-    let worker = Worker::builder(db.queue.clone())
-        .schedule_cron_with_options(&expression, dynamic_tick::job(()).dedupe_key(dedupe_key), options)
-        .state(counter.clone())
-        .timers(timers())
-        .poll_interval(Duration::from_millis(20))
+    let worker = dynamic_worker_builder(db.queue.clone(), &expression, dedupe_key, options, counter.clone())
         .concurrency(1)
         .burst(true)
         .dequeue_timeout(Duration::from_nanos(1))
@@ -456,21 +441,11 @@ async fn test_burst_worker_upgrades_a_cron_its_startup_budget_left_unreconciled(
     let (expression, missed) = hourly_schedule_half_an_hour_ago(&pool).await;
     let stored = CronOptions { revision: 1, misfire: CronMisfirePolicy::FireOnce };
     register_dynamic_schedule(&db, &expression, dedupe_key, stored, counter.clone()).await;
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind(dedupe_key)
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), dedupe_key, Some(missed)).await;
 
     // A budget too short for startup reconciliation to settle anything.
     let upgraded = CronOptions { revision: 2, misfire: CronMisfirePolicy::FireOnce };
-    let worker = Worker::builder(db.queue.clone())
-        .schedule_cron_with_options(&expression, dynamic_tick::job(()).dedupe_key(dedupe_key), upgraded)
-        .state(counter.clone())
-        .timers(timers())
-        .poll_interval(Duration::from_millis(20))
+    let worker = dynamic_worker_builder(db.queue.clone(), &expression, dedupe_key, upgraded, counter.clone())
         .concurrency(1)
         .burst(true)
         .dequeue_timeout(Duration::from_nanos(1))
@@ -507,13 +482,7 @@ async fn test_burst_worker_fails_at_dequeue_timeout_when_schedule_cron_fails_per
     let (expression, missed) = hourly_schedule_half_an_hour_ago(&pool).await;
     let options = CronOptions { revision: 1, misfire: CronMisfirePolicy::FireOnce };
     register_dynamic_schedule(&db, &expression, dedupe_key, options, counter.clone()).await;
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind(dedupe_key)
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), dedupe_key, Some(missed)).await;
 
     // Fail every cron insert into `pgqueue.jobs` while leaving `pgqueue.cron_schedules` completely intact and
     // reconcilable.
@@ -533,11 +502,7 @@ async fn test_burst_worker_fails_at_dequeue_timeout_when_schedule_cron_fails_per
     .await
     .unwrap();
 
-    let worker = Worker::builder(db.queue.clone())
-        .schedule_cron_with_options(&expression, dynamic_tick::job(()).dedupe_key(dedupe_key), options)
-        .state(counter.clone())
-        .timers(timers())
-        .poll_interval(Duration::from_millis(20))
+    let worker = dynamic_worker_builder(db.queue.clone(), &expression, dedupe_key, options, counter.clone())
         .concurrency(1)
         .burst(true)
         .dequeue_timeout(Duration::from_millis(200))
@@ -603,11 +568,8 @@ async fn test_burst_worker_leaves_cron_occurrences_after_its_start_boundary(pool
     .to_jiff();
     counter.store(0, Ordering::SeqCst);
 
-    let worker = Worker::builder(db.queue.clone())
-        .schedule_cron_with_options(expression, dynamic_tick::job(()).dedupe_key(dedupe_key), options)
-        .state(counter.clone())
+    let worker = dynamic_worker_builder(db.queue.clone(), expression, dedupe_key, options, counter.clone())
         .timers(WorkerTimers { schedule: Duration::from_millis(20), ..test_timers() })
-        .poll_interval(Duration::from_millis(20))
         .concurrency(1)
         .burst(true)
         .dequeue_timeout(Duration::from_millis(1_500))
@@ -693,7 +655,7 @@ async fn test_burst_worker_waits_for_a_locked_due_cron_schedule(pool: PgPool) {
         .build()
         .unwrap();
     let run = tokio::spawn(worker.run_until(CancellationToken::new()));
-    crate::wait_for_dequeue_lock_waiter(&db.queue, true).await;
+    crate::wait_for_dedupe_lock_waiter(&pool).await;
 
     let mut lock = pool.begin().await.unwrap();
     sqlx::query(
@@ -745,7 +707,7 @@ async fn test_cron_registry_does_not_speculatively_enqueue_future_jobs(pool: PgP
             .unwrap(),
         0
     );
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -762,21 +724,12 @@ async fn test_worker_builder_cron_runs_a_dynamic_schedule(pool: PgPool) {
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
     wait_for_schedule(&pool, db.queue.name(), "dynamic").await;
-    sqlx::query(
-        "UPDATE pgqueue.cron_schedules
-         SET next_run_at = clock_timestamp()
-         WHERE queue = $1 AND dedupe_key = $2",
-    )
-    .bind(db.queue.name())
-    .bind("dynamic")
-    .execute(&pool)
-    .await
-    .unwrap();
+    set_cron_due(&pool, db.queue.name(), "dynamic", None).await;
     wait_until(Duration::from_secs(3), Duration::from_millis(10), "dynamic cron did not run", || async {
         counter.load(Ordering::SeqCst) >= 1
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -788,13 +741,8 @@ async fn test_cron_skip_publishes_a_durable_cursor_within_grace(pool: PgPool) {
     // grace alone and nothing this test does can outrun it. See `daily_schedule`.
     let options = skip_options(1, Duration::from_secs(600));
     register_dynamic_schedule(&db, &expression, "within-grace", options, counter.clone()).await;
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("within-grace")
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "within-grace", Some(missed)).await;
+    let mut wakeups = crate::listen(&pool, &pgqueue::__test_support::notify_channel(db.queue.name())).await;
 
     let worker = dynamic_worker(db.queue.clone(), &expression, "within-grace", options, counter.clone());
     let shutdown = CancellationToken::new();
@@ -803,7 +751,8 @@ async fn test_cron_skip_publishes_a_durable_cursor_within_grace(pool: PgPool) {
         counter.load(Ordering::SeqCst) == 1
     })
     .await;
-    stop_worker(shutdown, run).await;
+    crate::expect_notification(&mut wakeups, "the occurrence").await;
+    stop_run(&shutdown, run).await;
 
     let scheduled_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
         "SELECT scheduled_at FROM pgqueue.jobs
@@ -825,13 +774,7 @@ async fn test_cron_skip_advances_a_stale_cursor_without_publishing(pool: PgPool)
     let (expression, missed) = hourly_schedule_half_an_hour_ago(&pool).await;
     let options = skip_options(1, Duration::from_secs(1));
     register_dynamic_schedule(&db, &expression, "stale-skip", options, counter.clone()).await;
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("stale-skip")
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "stale-skip", Some(missed)).await;
 
     let worker = dynamic_worker(db.queue.clone(), &expression, "stale-skip", options, counter.clone());
     let shutdown = CancellationToken::new();
@@ -840,34 +783,11 @@ async fn test_cron_skip_advances_a_stale_cursor_without_publishing(pool: PgPool)
         schedule_cursor(&pool, db.queue.name(), "stale-skip").await.is_some_and(|cursor| cursor > missed)
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     assert_eq!(counter.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT count(*) FROM pgqueue.jobs
-               WHERE queue = $1 AND dedupe_key = $2 AND kind = 'cron'"#,
-        )
-        .bind(db.queue.name())
-        .bind("stale-skip")
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        0
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT count(*) FROM pgqueue.cron_occurrences
-               WHERE queue = $1 AND dedupe_key = $2 AND scheduled_at = $3"#,
-        )
-        .bind(db.queue.name())
-        .bind("stale-skip")
-        .bind(missed.to_sqlx())
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        1
-    );
+    assert_eq!(cron_jobs_published(&pool, db.queue.name(), "stale-skip").await, 0);
+    assert_eq!(cron_occurrence_claims(&pool, db.queue.name(), "stale-skip", missed).await, 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -883,13 +803,7 @@ async fn test_cron_fire_once_publishes_only_the_latest_missed_occurrence(pool: P
     // cursor, and the "only" in this test's name went untested — the minutely
     // fixture this replaced put around 120 in that window.
     let old_cursor = latest - SignedDuration::from_hours(48);
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("fire-once")
-        .bind(old_cursor.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "fire-once", Some(old_cursor)).await;
 
     let worker = dynamic_worker(db.queue.clone(), &expression, "fire-once", options, counter.clone());
     let shutdown = CancellationToken::new();
@@ -898,7 +812,7 @@ async fn test_cron_fire_once_publishes_only_the_latest_missed_occurrence(pool: P
         counter.load(Ordering::SeqCst) == 1
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     let rows =
         db.queue.jobs_page(JobFilter { name: Some("dynamic_tick".into()), ..JobFilter::default() }).await.unwrap();
@@ -933,15 +847,9 @@ async fn test_cron_template_revision_preserves_a_due_fire_once_cursor(pool: PgPo
     let initial_shutdown = CancellationToken::new();
     let initial_run = tokio::spawn(initial.run_until(initial_shutdown.clone()));
     wait_for_schedule(&pool, db.queue.name(), dedupe_key).await;
-    stop_worker(initial_shutdown, initial_run).await;
+    stop_run(&initial_shutdown, initial_run).await;
 
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind(dedupe_key)
-        .bind(latest.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), dedupe_key, Some(latest)).await;
 
     let revised = Worker::builder(db.queue.clone())
         .schedule_cron_with_options(
@@ -963,7 +871,7 @@ async fn test_cron_template_revision_preserves_a_due_fire_once_cursor(pool: PgPo
         || async { counter.load(Ordering::SeqCst) == 1 },
     )
     .await;
-    stop_worker(revised_shutdown, revised_run).await;
+    stop_run(&revised_shutdown, revised_run).await;
 
     let (scheduled_at, meta) = sqlx::query_as::<_, (jiff_sqlx::Timestamp, serde_json::Value)>(
         "SELECT scheduled_at, meta FROM pgqueue.jobs
@@ -1049,7 +957,7 @@ async fn test_cron_reconciles_a_definition_carrying_a_float_jsonb_stores_as_an_i
         "reconciliation reported a conflict against its own definition: {:?}",
         snapshot.failures
     );
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     // The stored form really is the expanded integer the Rust-side comparison
     // could never match, so this test is exercising the round trip it claims to.
@@ -1107,8 +1015,8 @@ async fn test_cron_equal_revision_rejects_a_different_definition(pool: PgPool) {
         schedule_cursor(&pool, db.queue.name(), "revision-conflict").await.unwrap().to_zoned(TimeZone::UTC).minute(),
         0,
     );
-    stop_worker(conflicting_shutdown, conflicting_run).await;
-    stop_worker(shutdown, run).await;
+    stop_run(&conflicting_shutdown, conflicting_run).await;
+    stop_run(&shutdown, run).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1159,7 +1067,7 @@ async fn test_cron_higher_revision_takes_authority_and_degrades_lower_workers(po
         "changing the expression did not reset the durable cursor"
     );
     // The old worker must flag a rollback even if the next run is still hours away.
-    stop_worker(higher_shutdown, higher_run).await;
+    stop_run(&higher_shutdown, higher_run).await;
     wait_until(Duration::from_secs(5), Duration::from_millis(20), "old worker still healthy", || async {
         lower_health.snapshot().status == WorkerHealthStatus::Degraded
     })
@@ -1186,7 +1094,7 @@ async fn test_cron_higher_revision_takes_authority_and_degrades_lower_workers(po
         0,
         "a superseded worker published an occurrence"
     );
-    stop_worker(lower_shutdown, lower_run).await;
+    stop_run(&lower_shutdown, lower_run).await;
 
     // And the occurrence really was there to take.
     assert_authority_advances(&db, "30 * * * *", "revision-takeover", skip_options(2, Duration::from_secs(1)), due_at)
@@ -1258,7 +1166,7 @@ async fn test_cron_reconcile_refuses_a_worker_whose_revision_is_already_supersed
         0,
         "a superseded worker published an occurrence"
     );
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     assert_authority_advances(
         &db,
@@ -1280,13 +1188,7 @@ async fn test_cron_cursor_claim_and_job_insert_roll_back_together(pool: PgPool) 
     // grace alone and nothing this test does can outrun it. See `daily_schedule`.
     let options = skip_options(1, Duration::from_secs(600));
     register_dynamic_schedule(&db, &expression, "atomic-publication", options, counter.clone()).await;
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("atomic-publication")
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "atomic-publication", Some(missed)).await;
     sqlx::query(
         "ALTER TABLE pgqueue.jobs
          ADD CONSTRAINT reject_cron_insert_for_test CHECK (kind <> 'cron') NOT VALID",
@@ -1335,20 +1237,8 @@ async fn test_cron_cursor_claim_and_job_insert_roll_back_together(pool: PgPool) 
         || async { !health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Scheduler) },
     )
     .await;
-    stop_worker(shutdown, run).await;
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT count(*) FROM pgqueue.cron_occurrences
-               WHERE queue = $1 AND dedupe_key = $2 AND scheduled_at = $3"#,
-        )
-        .bind(db.queue.name())
-        .bind("atomic-publication")
-        .bind(missed.to_sqlx())
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        1
-    );
+    stop_run(&shutdown, run).await;
+    assert_eq!(cron_occurrence_claims(&pool, db.queue.name(), "atomic-publication", missed).await, 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1366,13 +1256,7 @@ async fn test_cron_foreign_live_holder_claims_and_skips_the_occurrence(pool: PgP
         .await
         .unwrap()
         .unwrap();
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("foreign-holder")
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "foreign-holder", Some(missed)).await;
 
     let worker = dynamic_worker(db.queue.clone(), &expression, "foreign-holder", options, counter.clone());
     let shutdown = CancellationToken::new();
@@ -1384,32 +1268,9 @@ async fn test_cron_foreign_live_holder_claims_and_skips_the_occurrence(pool: PgP
 
     assert_eq!(counter.load(Ordering::SeqCst), 0);
     assert_eq!(owner.fetch_job().await.unwrap().status, JobStatus::Queued);
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT count(*) FROM pgqueue.cron_occurrences
-               WHERE queue = $1 AND dedupe_key = $2 AND scheduled_at = $3"#,
-        )
-        .bind(db.queue.name())
-        .bind("foreign-holder")
-        .bind(missed.to_sqlx())
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        1
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT count(*) FROM pgqueue.jobs
-               WHERE queue = $1 AND dedupe_key = $2 AND kind = 'cron'"#,
-        )
-        .bind(db.queue.name())
-        .bind("foreign-holder")
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        0
-    );
-    stop_worker(shutdown, run).await;
+    assert_eq!(cron_occurrence_claims(&pool, db.queue.name(), "foreign-holder", missed).await, 1);
+    assert_eq!(cron_jobs_published(&pool, db.queue.name(), "foreign-holder").await, 0);
+    stop_run(&shutdown, run).await;
 }
 
 /// The cron twin of the vanished out-of-band dedupe owner: a foreign writer
@@ -1429,13 +1290,7 @@ async fn test_cron_retries_an_occurrence_lost_to_a_vanished_foreign_holder(pool:
     // grace alone and nothing this test does can outrun it. See `daily_schedule`.
     let options = skip_options(1, Duration::from_secs(600));
     register_dynamic_schedule(&db, &expression, "vanishing-holder", options, counter.clone()).await;
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("vanishing-holder")
-        .bind(missed.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "vanishing-holder", Some(missed)).await;
     // Pause the publication between its holder pre-check and its insert...
     crate::install_statement_gate(&pool, "wait_at_cron_insert", INSERT_GATE, "INSERT", "NEW.kind = 'cron'").await;
     // ...and between its conflict decision and its holder re-read.
@@ -1524,7 +1379,7 @@ async fn test_cron_retries_an_occurrence_lost_to_a_vanished_foreign_holder(pool:
         || async { !health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Scheduler) },
     )
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
     assert_eq!(
         cron_jobs_published(&pool, db.queue.name(), "vanishing-holder").await,
         1,
@@ -1553,7 +1408,7 @@ async fn check_burst_grace_after_lock(pool: PgPool, direct: bool) {
     // the dedupe lock *before* the grace closes, and everything between the
     // fixture and that point — building a worker, spawning `run_until`, startup
     // reconciliation, the LISTEN connection, the lease write, a scheduler tick,
-    // and `wait_for_dequeue_lock_waiter`'s own five-second budget — is setup this
+    // and `wait_for_dedupe_lock_waiter`'s own five-second budget — is setup this
     // test would otherwise be timing. Ten leaves the lock-waiter budget the
     // tighter of the two, so an overrun fails as the timeout it is rather than as
     // a precondition pointed at the scheduler.
@@ -1574,18 +1429,7 @@ async fn check_burst_grace_after_lock(pool: PgPool, direct: bool) {
             .await
             .unwrap();
     }
-    let occurrence = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
-        "UPDATE pgqueue.cron_schedules
-         SET next_run_at = clock_timestamp()
-         WHERE queue = $1 AND dedupe_key = $2
-         RETURNING next_run_at",
-    )
-    .bind(db.queue.name())
-    .bind("lock-wait")
-    .fetch_one(&pool)
-    .await
-    .unwrap()
-    .to_jiff();
+    let occurrence = set_cron_due(&pool, db.queue.name(), "lock-wait", None).await;
     let worker = dynamic_worker_builder(db.queue.clone(), &expression, "lock-wait", options, counter.clone())
         .burst(true)
         .dequeue_timeout(Duration::from_millis(100))
@@ -1597,7 +1441,7 @@ async fn check_burst_grace_after_lock(pool: PgPool, direct: bool) {
     if direct {
         crate::wait_for_lock_waiter(&db, "%WITH inserted AS (%", "cron did not block on the unique index").await;
     } else {
-        crate::wait_for_dequeue_lock_waiter(&db.queue, true).await;
+        crate::wait_for_dedupe_lock_waiter(&pool).await;
     }
     let now = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
         .fetch_one(&pool)
@@ -1618,7 +1462,7 @@ async fn check_burst_grace_after_lock(pool: PgPool, direct: bool) {
         },
     )
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     assert_eq!(counter.load(Ordering::SeqCst), 0);
     assert_eq!(
@@ -1668,7 +1512,7 @@ async fn test_burst_cron_lock_wait_observes_worker_shutdown(pool: PgPool) {
         .unwrap();
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
-    crate::wait_for_dequeue_lock_waiter(&db.queue, true).await;
+    crate::wait_for_dedupe_lock_waiter(&pool).await;
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(3), run)
@@ -1748,13 +1592,7 @@ async fn test_cron_skip_publishes_the_recent_occurrence_when_the_cursor_is_stale
     register_dynamic_schedule(&db, &expression, "stale-catch-up", options, counter.clone()).await;
     // A whole period further back, so the stored cursor is genuinely stale.
     let stale = recent - SignedDuration::from_hours(1);
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("stale-catch-up")
-        .bind(stale.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "stale-catch-up", Some(stale)).await;
 
     let worker = dynamic_worker(db.queue.clone(), &expression, "stale-catch-up", options, counter.clone());
     let shutdown = CancellationToken::new();
@@ -1766,7 +1604,7 @@ async fn test_cron_skip_publishes_the_recent_occurrence_when_the_cursor_is_stale
         || async { counter.load(Ordering::SeqCst) == 1 },
     )
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     let scheduled_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
         "SELECT scheduled_at FROM pgqueue.jobs
@@ -1798,13 +1636,7 @@ async fn test_cron_skip_discards_a_recent_occurrence_that_is_past_its_own_grace(
     let options = skip_options(1, Duration::from_secs(1));
     register_dynamic_schedule(&db, &expression, "stale-both", options, counter.clone()).await;
     let stale = recent - SignedDuration::from_hours(1);
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind("stale-both")
-        .bind(stale.to_sqlx())
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_cron_due(&pool, db.queue.name(), "stale-both", Some(stale)).await;
 
     let worker = dynamic_worker(db.queue.clone(), &expression, "stale-both", options, counter.clone());
     let shutdown = CancellationToken::new();
@@ -1813,21 +1645,10 @@ async fn test_cron_skip_discards_a_recent_occurrence_that_is_past_its_own_grace(
         schedule_cursor(&pool, db.queue.name(), "stale-both").await.is_some_and(|cursor| cursor > recent)
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     assert_eq!(counter.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT count(*) FROM pgqueue.jobs
-               WHERE queue = $1 AND dedupe_key = $2 AND kind = 'cron'"#,
-        )
-        .bind(db.queue.name())
-        .bind("stale-both")
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        0
-    );
+    assert_eq!(cron_jobs_published(&pool, db.queue.name(), "stale-both").await, 0);
 }
 
 /// `state.rejected` mixed permanent rejections — a reused revision with a
@@ -1851,7 +1672,7 @@ async fn test_cron_health_keeps_a_permanent_rejection_when_a_transient_one_recov
     let authority_shutdown = CancellationToken::new();
     let authority_run = tokio::spawn(authority.run_until(authority_shutdown.clone()));
     wait_for_schedule(&pool, db.queue.name(), "mixed-permanent").await;
-    stop_worker(authority_shutdown, authority_run).await;
+    stop_run(&authority_shutdown, authority_run).await;
 
     // A database blip that only affects "mixed-transient".
     sqlx::raw_sql(
@@ -1918,13 +1739,7 @@ async fn test_cron_health_keeps_a_permanent_rejection_when_a_transient_one_recov
     // The blip is over; only the transient cron can recover.
     let drop_outage_trigger = "DROP TRIGGER repro_mixed_outage ON pgqueue.cron_schedules".to_string();
     sqlx::raw_sql(sqlx::AssertSqlSafe(drop_outage_trigger)).execute(&pool).await.unwrap();
-    wait_until(
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-        "the transient cron never reconciled after the blip cleared",
-        || async { schedule_cursor(&pool, db.queue.name(), "mixed-transient").await.is_some() },
-    )
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), "mixed-transient").await;
     // Give the scheduling loop several passes to (wrongly) report recovery.
     wait_until(
         Duration::from_secs(10),
@@ -1958,10 +1773,7 @@ async fn test_cron_health_keeps_a_permanent_rejection_when_a_transient_one_recov
 #[sqlx::test(migrations = "./migrations")]
 async fn test_cron_reconciliation_reads_the_clock_once_per_entry(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let Some(mut stats) = Stats::new(&db.database).await else {
-        Stats::skipped("test_cron_reconciliation_reads_the_clock_once_per_entry");
-        return;
-    };
+    let mut stats = Stats::new(&db.database).await;
     let clock_reads = stats.since_now("SELECT now()").await;
 
     let keys = ["clock-a", "clock-b", "clock-c", "clock-d"];
@@ -1985,7 +1797,7 @@ async fn test_cron_reconciliation_reads_the_clock_once_per_entry(pool: PgPool) {
         let writes = stats.since_now("%INSERT INTO pgqueue.cron_schedules%").await;
         let run = tokio::spawn(worker.run_until(shutdown.clone()));
         stats.wait_for_calls(&passes, 1, "startup did not reach scheduling").await;
-        stop_worker(shutdown, run).await;
+        stop_run(&shutdown, run).await;
         // Only newly created cursors need a clock reading and an upsert. On restart
         // the same definitions are confirmed together without rewriting the registry.
         assert_eq!(stats.delta(&writes).await, if restart { 0 } else { keys.len() as i64 });
@@ -2036,13 +1848,7 @@ async fn test_cron_recovers_when_a_transient_reconcile_failure_clears(pool: PgPo
     let drop_outage_trigger = "DROP TRIGGER repro_cron_outage ON pgqueue.cron_schedules".to_string();
     sqlx::raw_sql(sqlx::AssertSqlSafe(drop_outage_trigger)).execute(&pool).await.unwrap();
 
-    wait_until(
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-        "the cron schedule was not reconciled after the database healed",
-        || async { cron_next_run_at(&pool, db.queue.name(), "cron:repro_ticker").await.is_some() },
-    )
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), "cron:repro_ticker").await;
     set_cron_due(&pool, db.queue.name(), "cron:repro_ticker", None).await;
 
     wait_until(
@@ -2093,20 +1899,16 @@ fn cron_worker(queue: &Queue, expression: &str, dedupe_key: &str) -> Worker {
         .unwrap()
 }
 
-async fn cron_job_count(pool: &PgPool, queue: &str, dedupe_key: &str) -> i64 {
-    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs WHERE queue = $1 AND dedupe_key = $2")
-        .bind(queue)
-        .bind(dedupe_key)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
 /// Moves the durable cursor to `due`, which a
 /// [`CronMisfirePolicy::Skip`] schedule publishes as its occurrence
 /// while it is inside the grace. Returns it so a rewind can name the same
 /// instant twice.
-async fn set_cron_due(pool: &PgPool, queue: &str, dedupe_key: &str, due: Option<Timestamp>) -> Timestamp {
+pub(crate) async fn set_cron_due(
+    executor: impl sqlx::PgExecutor<'_>,
+    queue: &str,
+    dedupe_key: &str,
+    due: Option<Timestamp>,
+) -> Timestamp {
     sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
         "UPDATE pgqueue.cron_schedules
          SET next_run_at = COALESCE($3, clock_timestamp())
@@ -2116,22 +1918,58 @@ async fn set_cron_due(pool: &PgPool, queue: &str, dedupe_key: &str, due: Option<
     .bind(queue)
     .bind(dedupe_key)
     .bind(due.map(|timestamp| timestamp.to_sqlx()))
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .unwrap()
     .to_jiff()
 }
 
-async fn cron_next_run_at(pool: &PgPool, queue: &str, dedupe_key: &str) -> Option<Timestamp> {
-    sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
-        "SELECT next_run_at FROM pgqueue.cron_schedules WHERE queue = $1 AND dedupe_key = $2",
+/// Crons due together share the pass's lock waits, a few milliseconds each when there are many. A commit that notifies
+/// waits for the others to finish theirs under whatever limit is still in force, and under that share, a server with
+/// slow commits refused every publication, pass after pass. A stricter limit of the session's own still holds.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_cron_publication_commits_under_more_than_its_share_of_lock_waits(pool: PgPool) {
+    sqlx::raw_sql(
+        "CREATE TABLE commit_limits (queue text, lock_timeout text);
+         CREATE FUNCTION note_commit_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO commit_limits VALUES (NEW.queue, current_setting('lock_timeout')); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER note_commit_limit AFTER INSERT ON pgqueue.jobs
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit_limit()",
     )
-    .bind(queue)
-    .bind(dedupe_key)
-    .fetch_optional(pool)
+    .execute(&pool)
     .await
-    .unwrap()
-    .map(jiff_sqlx::Timestamp::to_jiff)
+    .unwrap();
+    for (name, configured, expected) in [("unlimited", "0", "500ms"), ("strict", "300ms", "300ms")] {
+        let options = pool.connect_options().as_ref().clone().options([("lock_timeout", configured)]);
+        let session = sqlx::postgres::PgPoolOptions::new().max_connections(4).connect_with(options).await.unwrap();
+        let queue = Queue::builder("postgres://unused").pool(session).name(name).connect().await.unwrap();
+        let options = skip_options(0, Duration::from_secs(60));
+        let worker = Worker::builder(queue)
+            .schedule_cron_with_options("0 3 * * *", repro_cron_tick::job(()).dedupe_key("first"), options)
+            .schedule_cron_with_options("0 3 * * *", repro_cron_tick::job(()).dedupe_key("second"), options)
+            .timers(WorkerTimers { schedule: Duration::from_millis(40), ..test_timers() })
+            .build()
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(worker.run_until(shutdown.clone()));
+        for key in ["first", "second"] {
+            wait_for_schedule(&pool, name, key).await;
+            set_cron_due(&pool, name, key, None).await;
+        }
+        let limits = async || {
+            sqlx::query_scalar::<_, String>("SELECT lock_timeout FROM commit_limits WHERE queue = $1")
+                .bind(name)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        wait_until(Duration::from_secs(15), Duration::from_millis(10), "the crons never published", || async {
+            limits().await.len() == 2
+        })
+        .await;
+        assert_eq!(limits().await, [expected, expected], "{name}");
+        stop_run(&shutdown, run).await;
+    }
 }
 
 /// An occurrence is claimed in `pgqueue.cron_occurrences` before its job row is
@@ -2147,17 +1985,14 @@ async fn test_cron_publishes_an_occurrence_at_most_once_when_the_cursor_is_rewou
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(15), Duration::from_millis(10), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), key).await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), key).await;
 
     let due = set_cron_due(&pool, db.queue.name(), key, None).await;
     wait_until(
         Duration::from_secs(15),
         Duration::from_millis(10),
         "the due occurrence was never published",
-        || async { cron_job_count(&pool, db.queue.name(), key).await == 1 },
+        || async { cron_jobs_published(&pool, db.queue.name(), key).await == 1 },
     )
     .await;
     let occurrence = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
@@ -2189,28 +2024,18 @@ async fn test_cron_publishes_an_occurrence_at_most_once_when_the_cursor_is_rewou
         Duration::from_secs(15),
         Duration::from_millis(10),
         "the scheduler never ran against the rewound cursor",
-        || async { cron_next_run_at(&pool, db.queue.name(), key).await.is_some_and(|next| next > Timestamp::now()) },
+        || async { schedule_cursor(&pool, db.queue.name(), key).await.is_some_and(|next| next > Timestamp::now()) },
     )
     .await;
     assert_eq!(
-        cron_job_count(&pool, db.queue.name(), key).await,
+        cron_jobs_published(&pool, db.queue.name(), key).await,
         0,
         "an occurrence whose claim already exists must not be published twice"
     );
-    let claims: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pgqueue.cron_occurrences
-         WHERE queue = $1 AND dedupe_key = $2 AND scheduled_at = $3",
-    )
-    .bind(db.queue.name())
-    .bind(key)
-    .bind(occurrence.to_sqlx())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let claims = cron_occurrence_claims(&pool, db.queue.name(), key, occurrence).await;
     assert_eq!(claims, 1, "the original claim is what refused the republish");
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// The claim `schedule_cron` makes once a schedule is due, and the statement a
@@ -2240,42 +2065,32 @@ async fn test_cron_publishes_nothing_while_another_transaction_holds_the_schedul
         .build()
         .unwrap();
     let health = worker.health();
-    let (warnings, _recording) = RecordedWarnings::start();
+    let (warnings, _recording) = crate::RecordedEvents::start("message");
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(10), Duration::from_millis(10), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), key).await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), key).await;
 
     let (holder, held) = hold_due_schedule(&pool, db.queue.name(), key).await;
     let held = Some(held);
-    let published = cron_job_count(&pool, db.queue.name(), key).await;
+    let published = cron_jobs_published(&pool, db.queue.name(), key).await;
 
     // The window is the scheduler's own passes, not a stretch of wall clock: a
     // fixed sleep asserts "nothing published" over however many ticks a loaded
     // runner happened to deliver, which on a slow one can be none at all — the
     // test then passes without ever exercising the arm it exists for. Waiting
     // for the contended claim to have run several times says what the assertion
-    // means. The count is server-side, so no paused clock can stand in for it,
-    // and without `pg_stat_statements` there is nothing to count: that build
-    // falls back to a fixed window, where the assertion is still sound and just
-    // proves less.
-    match Stats::new(&db.database).await {
-        Some(mut stats) => {
-            let attempts = stats.since_now(CRON_SCHEDULE_CLAIM).await;
-            stats.wait_for_calls(&attempts, 3, "the scheduler never reached the locked schedule").await;
-        }
-        None => tokio::time::sleep(Duration::from_secs(4)).await,
-    }
+    // means. The count is server-side, so no paused clock can stand in for it.
+    let mut stats = Stats::new(&db.database).await;
+    let attempts = stats.since_now(CRON_SCHEDULE_CLAIM).await;
+    stats.wait_for_calls(&attempts, 3, "the scheduler never reached the locked schedule").await;
     assert_eq!(
-        cron_job_count(&pool, db.queue.name(), key).await,
+        cron_jobs_published(&pool, db.queue.name(), key).await,
         published,
         "a scheduler that skipped the locked row must not publish"
     );
     assert_eq!(
-        cron_next_run_at(&pool, db.queue.name(), key).await,
+        schedule_cursor(&pool, db.queue.name(), key).await,
         held,
         "and it must leave the cursor for the holder, not advance past it"
     );
@@ -2285,19 +2100,20 @@ async fn test_cron_publishes_nothing_while_another_transaction_holds_the_schedul
         "persistent cron-row contention did not degrade scheduler health",
         || async {
             health.snapshot().failures.iter().any(|failure| {
-                failure.component == WorkerComponent::Scheduler && failure.message.contains("remained locked")
+                failure.component == WorkerComponent::Scheduler
+                    && failure.message.contains("held a lock the cron needs")
             })
         },
     )
     .await;
-    assert_eq!(warnings.count(OCCURRENCE_DEFERRED), 1, "a run of contended passes warns once");
+    assert_eq!(warnings.matching(OCCURRENCE_DEFERRED).len(), 1, "a run of contended passes warns once");
 
     holder.rollback().await.unwrap();
     wait_until(
         Duration::from_secs(10),
         Duration::from_millis(10),
         "scheduling did not resume once the schedule row was released",
-        || async { cron_job_count(&pool, db.queue.name(), key).await > published },
+        || async { cron_jobs_published(&pool, db.queue.name(), key).await > published },
     )
     .await;
     wait_until(
@@ -2308,8 +2124,7 @@ async fn test_cron_publishes_nothing_while_another_transaction_holds_the_schedul
     )
     .await;
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// The statement a scheduling pass runs after an empty claim, to tell a locked row from one a peer just published.
@@ -2317,8 +2132,7 @@ async fn test_cron_publishes_nothing_while_another_transaction_holds_the_schedul
 const CRON_SCHEDULE_RECHECK: &str = "%SELECT EXISTS (%FROM pgqueue.cron_schedules%next_run_at <= now()%";
 
 /// The warning a scheduling pass logs for a due cron whose schedule row stays locked.
-const OCCURRENCE_DEFERRED: &str =
-    "cron schedule row or dedupe key is locked by another transaction; occurrence deferred";
+const OCCURRENCE_DEFERRED: &str = "other transactions hold a lock the cron needs; occurrence deferred";
 
 /// A peer holds a due cron's schedule row only while it publishes the occurrence, and the passes of workers sharing
 /// crons overlap on most occurrences, so a pass that finds the row held once and the next one finds it published must
@@ -2327,10 +2141,7 @@ const OCCURRENCE_DEFERRED: &str =
 async fn test_cron_does_not_warn_about_a_peer_publishing_the_occurrence(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
     // Only the server's statement counts say when a pass found the row held, and so when the peer must commit.
-    let Some(mut stats) = Stats::new(&db.database).await else {
-        Stats::skipped("test_cron_does_not_warn_about_a_peer_publishing_the_occurrence");
-        return;
-    };
+    let mut stats = Stats::new(&db.database).await;
     let key = "repro-peer-publication";
     let worker = Worker::builder(db.queue.clone())
         .schedule_cron_with_options(
@@ -2342,14 +2153,11 @@ async fn test_cron_does_not_warn_about_a_peer_publishing_the_occurrence(pool: Pg
         .poll_interval(Duration::from_millis(20))
         .build()
         .unwrap();
-    let (warnings, _recording) = RecordedWarnings::start();
+    let (warnings, _recording) = crate::RecordedEvents::start("message");
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(10), Duration::from_millis(10), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), key).await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), key).await;
 
     // The peer: it holds the row from before a pass reaches it until after that pass decides the row is contended,
     // then advances the cursor an hour and commits, as publishing the occurrence does. The scheduler polls every
@@ -2357,26 +2165,19 @@ async fn test_cron_does_not_warn_about_a_peer_publishing_the_occurrence(pool: Pg
     // row held before the count began would make the one awaited the second.
     let rechecks = stats.since_now(CRON_SCHEDULE_RECHECK).await;
     let (mut peer, held) = hold_due_schedule(&pool, db.queue.name(), key).await;
-    let published = cron_job_count(&pool, db.queue.name(), key).await;
+    let published = cron_jobs_published(&pool, db.queue.name(), key).await;
     stats.wait_for_calls(&rechecks, 1, "no pass found the schedule row held").await;
     let next = held + SignedDuration::from_hours(1);
-    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $3 WHERE queue = $1 AND dedupe_key = $2")
-        .bind(db.queue.name())
-        .bind(key)
-        .bind(next.to_sqlx())
-        .execute(&mut *peer)
-        .await
-        .unwrap();
+    set_cron_due(&mut *peer, db.queue.name(), key, Some(next)).await;
     peer.commit().await.unwrap();
 
     let passes = stats.since_now(CRON_DUE_FILTER).await;
     stats.wait_for_calls(&passes, 2, "the scheduler stopped polling").await;
-    assert_eq!(warnings.count(OCCURRENCE_DEFERRED), 0, "a row held for one pass is a peer's publication");
-    assert_eq!(cron_job_count(&pool, db.queue.name(), key).await, published, "the peer published the occurrence");
-    assert_eq!(cron_next_run_at(&pool, db.queue.name(), key).await, Some(next), "and advanced the cursor");
+    assert_eq!(warnings.matching(OCCURRENCE_DEFERRED).len(), 0, "a row held for one pass is a peer's publication");
+    assert_eq!(cron_jobs_published(&pool, db.queue.name(), key).await, published, "the peer published the occurrence");
+    assert_eq!(schedule_cursor(&pool, db.queue.name(), key).await, Some(next), "and advanced the cursor");
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// Arms a reconciled cron's schedule to be due now and locks its row in a transaction, the way a peer publishing the
@@ -2415,68 +2216,6 @@ async fn hold_due_schedule(
     panic!("the scheduler published the armed occurrence before the lock landed, ten times over");
 }
 
-/// Records the message of every warning logged while it is the default subscriber. Thread-local, and still sees a
-/// worker's scheduler, because `#[sqlx::test]` runs a current-thread runtime that polls every spawned task on this
-/// thread.
-#[derive(Clone, Default)]
-struct RecordedWarnings(Arc<std::sync::Mutex<Vec<String>>>);
-
-impl RecordedWarnings {
-    /// Starts recording, returning the recorder and the guard that stops it.
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
-        use tracing_subscriber::layer::SubscriberExt;
-
-        let recorded = Self::default();
-        let guard =
-            tracing::subscriber::set_default(tracing_subscriber::registry::Registry::default().with(recorded.clone()));
-        (recorded, guard)
-    }
-
-    fn count(&self, message: &str) -> usize {
-        self.0.lock().expect("recorded warnings").iter().filter(|recorded| *recorded == message).count()
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for RecordedWarnings {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if *event.metadata().level() != tracing::Level::WARN {
-            return;
-        }
-        let mut message = WarningMessage(String::new());
-        event.record(&mut message);
-        self.0.lock().expect("recorded warnings").push(message.0);
-    }
-}
-
-/// An event's message.
-struct WarningMessage(String);
-
-impl tracing::field::Visit for WarningMessage {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            value.clone_into(&mut self.0);
-        }
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
-        }
-    }
-}
-
-/// How many backends of this test's database wait on a lock while reconciling a cron.
-async fn reconciliations_waiting_on_a_lock(pool: &PgPool) -> i64 {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)::bigint FROM pg_stat_activity
-         WHERE datname = current_database() AND wait_event_type = 'Lock'
-           AND query LIKE '%INSERT INTO pgqueue.cron_schedules%'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap()
-}
-
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_locked_cron_dedupe_key_does_not_hold_back_other_crons(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
@@ -2506,7 +2245,7 @@ async fn test_a_locked_cron_dedupe_key_does_not_hold_back_other_crons(pool: PgPo
     }
     wait_for_schedule(&pool, db.queue.name(), locked).await;
     wait_for_schedule(&pool, db.queue.name(), free).await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     // The caller's transaction holds one cron's dedupe lock until commit, independently of its schedule row.
     let mut holder = pool.begin().await.unwrap();
@@ -2536,7 +2275,8 @@ async fn test_a_locked_cron_dedupe_key_does_not_hold_back_other_crons(pool: PgPo
     let published = tokio::time::timeout(Duration::from_secs(5), async {
         while cron_jobs_published(&pool, db.queue.name(), free).await == 0
             || !health.snapshot().failures.iter().any(|failure| {
-                failure.component == WorkerComponent::Scheduler && failure.message.contains("remained locked")
+                failure.component == WorkerComponent::Scheduler
+                    && failure.message.contains("held a lock the cron needs")
             })
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2559,7 +2299,7 @@ async fn test_a_locked_cron_dedupe_key_does_not_hold_back_other_crons(pool: PgPo
             && !health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Scheduler)
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
     assert!(published.is_ok(), "a held dedupe key prevented an unrelated cron from publishing");
     assert_eq!(published_while_held, 0, "contention must not publish the locked cron");
     assert_eq!(cursor_while_held, Some(held_cursor), "contention must preserve the occurrence for a later pass");
@@ -2594,7 +2334,7 @@ async fn test_a_locked_schedule_row_holds_back_neither_startup_nor_the_other_cro
     let run = tokio::spawn(first.run_until(shutdown.clone()));
     wait_for_schedule(&pool, db.queue.name(), locked).await;
     wait_for_schedule(&pool, db.queue.name(), free).await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     let mut holder = pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM pgqueue.cron_schedules WHERE queue = $1 AND dedupe_key = $2 FOR UPDATE")
@@ -2629,7 +2369,7 @@ async fn test_a_locked_schedule_row_holds_back_neither_startup_nor_the_other_cro
         snapshot.failures.iter().any(|failure| {
             failure.component == WorkerComponent::Scheduler
                 && failure.message.contains(locked)
-                && failure.message.contains("remained locked")
+                && failure.message.contains("held a lock the cron needs")
         })
     };
     wait_until(
@@ -2651,7 +2391,7 @@ async fn test_a_locked_schedule_row_holds_back_neither_startup_nor_the_other_cro
     .await;
     // Passes later still, every reconciliation given up has ended its wait on the server, and the pool still answers.
     wait_for_scheduling_passes(&db.database, 3).await;
-    let waiting = reconciliations_waiting_on_a_lock(&pool).await;
+    let waiting = crate::lock_waiters(&pool, Some("%INSERT INTO pgqueue.cron_schedules%")).await;
     assert!(waiting <= 1, "{waiting} reconciliations are still waiting on the held row");
     tokio::time::timeout(Duration::from_secs(2), queue.counts())
         .await
@@ -2668,7 +2408,7 @@ async fn test_a_locked_schedule_row_holds_back_neither_startup_nor_the_other_cro
         cron_jobs_published(&pool, db.queue.name(), locked).await > 0
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 }
 
 /// Only the writes to the cron registry's two tables, out of everything a running worker writes.
@@ -2723,7 +2463,7 @@ async fn test_cron_transactions_bound_how_long_they_may_sit_idle(pool: PgPool) {
         schedule_cursor(&pool, db.queue.name(), key).await.is_some_and(|cursor| cursor > due_at)
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     let scheduled = cron_registry_writes(crate::idle_bounds_seen(&pool).await);
     assert!(scheduled.iter().any(|(writer, _)| writer == "INSERT cron_occurrences"), "{scheduled:?}");
@@ -2749,10 +2489,7 @@ async fn test_cron_scheduling_degrades_health_when_its_schedule_row_disappears(p
     let scheduler_failure = |snapshot: &pgqueue::WorkerHealthSnapshot| {
         snapshot.failures.iter().find(|failure| failure.component == WorkerComponent::Scheduler).cloned()
     };
-    wait_until(Duration::from_secs(15), Duration::from_millis(10), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), key).await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), key).await;
     // Only the scheduler: an unrelated component degrading under load says
     // nothing about the arm under test.
     assert!(scheduler_failure(&health.snapshot()).is_none());
@@ -2793,11 +2530,10 @@ async fn test_cron_scheduling_degrades_health_when_its_schedule_row_disappears(p
     );
     assert_eq!(snapshot.status, WorkerHealthStatus::Degraded);
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
-/// And it repairs itself. `reconcile_crons` runs once, at startup, so the only
+/// And it repairs itself. `reconcile_all_crons` runs once, at startup, so the only
 /// thing that can rewrite a schedule row a running worker lost is the retry
 /// queue every scheduling pass drains — the error names its own remedy, and
 /// routing it anywhere else left the cron silently dead, and the worker
@@ -2811,13 +2547,10 @@ async fn test_cron_reschedules_after_its_durable_row_is_removed(pool: PgPool) {
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(15), Duration::from_millis(10), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), key).await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), key).await;
     set_cron_due(&pool, db.queue.name(), key, None).await;
     wait_until(Duration::from_secs(15), Duration::from_millis(10), "the due cron never published", || async {
-        cron_job_count(&pool, db.queue.name(), key).await >= 1
+        cron_jobs_published(&pool, db.queue.name(), key).await >= 1
     })
     .await;
 
@@ -2830,15 +2563,9 @@ async fn test_cron_reschedules_after_its_durable_row_is_removed(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let published = cron_job_count(&pool, db.queue.name(), key).await;
+    let published = cron_jobs_published(&pool, db.queue.name(), key).await;
 
-    wait_until(
-        Duration::from_secs(15),
-        Duration::from_millis(10),
-        "the lost schedule row was never reconciled again",
-        || async { cron_next_run_at(&pool, db.queue.name(), key).await.is_some() },
-    )
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), key).await;
     // Re-armed on every poll, not once before the wait. A schedule's occurrences
     // never overlap: while the occurrence published above is still live it holds
     // the schedule's dedupe key, so a publication attempt is *correctly* skipped
@@ -2853,7 +2580,7 @@ async fn test_cron_reschedules_after_its_durable_row_is_removed(pool: PgPool) {
         "the cron never published again after losing its schedule row",
         || async {
             set_cron_due(&pool, db.queue.name(), key, None).await;
-            cron_job_count(&pool, db.queue.name(), key).await > published
+            cron_jobs_published(&pool, db.queue.name(), key).await > published
         },
     )
     .await;
@@ -2864,8 +2591,7 @@ async fn test_cron_reschedules_after_its_durable_row_is_removed(pool: PgPool) {
         snapshot.failures
     );
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker did not stop").unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// The enqueue advisory lock only binds writers that take it, and the holder
@@ -2919,10 +2645,7 @@ async fn test_cron_scheduling_reports_a_dedupe_holder_that_appeared_after_its_ch
     let health = worker.health();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(10), Duration::from_millis(20), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), "cron:repro_ticker").await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), "cron:repro_ticker").await;
     set_cron_due(&pool, db.queue.name(), "cron:repro_ticker", None).await;
 
     wait_until(
@@ -2956,8 +2679,7 @@ async fn test_cron_scheduling_reports_a_dedupe_holder_that_appeared_after_its_ch
         .unwrap();
     assert!(due, "the cron cursor must advance past a skipped occurrence");
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker did not stop").unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// And when the row that blocked the insert is gone again before it can be
@@ -2991,10 +2713,7 @@ async fn test_cron_scheduling_degrades_when_the_stolen_dedupe_key_is_released_ag
     let health = worker.health();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(10), Duration::from_millis(20), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), "cron:repro_ticker").await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), "cron:repro_ticker").await;
     set_cron_due(&pool, db.queue.name(), "cron:repro_ticker", None).await;
 
     let failure = wait_for_some(
@@ -3009,8 +2728,7 @@ async fn test_cron_scheduling_degrades_when_the_stolen_dedupe_key_is_released_ag
     .await;
     assert!(failure.message.contains("lost its dedupe key"), "{}", failure.message);
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), run).await.expect("worker did not stop").unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -3033,19 +2751,13 @@ const CRON_DUE_FILTER: &str = "%LEFT JOIN pgqueue.cron_schedules%";
 #[sqlx::test(migrations = "./migrations")]
 async fn test_cron_scheduling_reads_no_schedule_row_while_nothing_is_due(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let Some(mut stats) = Stats::new(&db.database).await else {
-        Stats::skipped("test_cron_scheduling_reads_no_schedule_row_while_nothing_is_due");
-        return;
-    };
+    let mut stats = Stats::new(&db.database).await;
     let key = "repro-idle-cron";
     // Daily at 03:00, so it is due at most once in the window this test runs.
     let worker = cron_worker(&db.queue, "0 3 * * *", key);
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
-    wait_until(Duration::from_secs(15), Duration::from_millis(10), "the cron was never reconciled", || async {
-        cron_next_run_at(&pool, db.queue.name(), key).await.is_some()
-    })
-    .await;
+    wait_for_schedule(&pool, db.queue.name(), key).await;
 
     let reads = stats.since_now(CRON_SCHEDULE_READ).await;
     let filters = stats.since_now(CRON_DUE_FILTER).await;
@@ -3060,13 +2772,12 @@ async fn test_cron_scheduling_reads_no_schedule_row_while_nothing_is_due(pool: P
     // publishes its occurrence.
     set_cron_due(&pool, db.queue.name(), key, None).await;
     wait_until(Duration::from_secs(15), Duration::from_millis(10), "a due cron was never published", || async {
-        cron_job_count(&pool, db.queue.name(), key).await == 1
+        cron_jobs_published(&pool, db.queue.name(), key).await == 1
     })
     .await;
     assert!(stats.delta(&reads).await > 0, "a due cron must still be scheduled through schedule_cron");
 
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+    stop_run(&shutdown, run).await;
 }
 
 /// A cron whose priority falls outside the queue's dequeue window publishes an
@@ -3150,7 +2861,7 @@ async fn test_an_out_of_band_definition_edit_degrades_scheduler_health(pool: PgP
         async move { health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Scheduler) }
     })
     .await;
-    stop_worker(shutdown, run).await;
+    stop_run(&shutdown, run).await;
 
     assert_eq!(counter.load(Ordering::SeqCst), 0, "a conflicting definition must not publish");
     let failure = health
@@ -3160,4 +2871,42 @@ async fn test_an_out_of_band_definition_edit_degrades_scheduler_health(pool: PgP
         .find(|failure| failure.component == WorkerComponent::Scheduler)
         .expect("scheduler failure");
     assert!(failure.message.contains("conflicts with revision"), "{}", failure.message);
+}
+
+/// An *older* revision's row under a running worker is not a conflict: a failover to a lagging replica, or a restored
+/// backup, brings one back. The loop disabled the cron for the life of the process, although a restart would have
+/// upgraded the row, and a deleted row was already repaired without one.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_restored_older_revision_is_upgraded_by_a_running_worker(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let dedupe_key = "restored-revision";
+    let options = CronOptions { revision: 2, misfire: CronMisfirePolicy::FireOnce };
+    let worker = dynamic_worker(db.queue.clone(), "0 * * * *", dedupe_key, options, Arc::new(AtomicU32::new(0)));
+    let health = worker.health();
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(shutdown.clone()));
+    wait_for_schedule(&pool, db.queue.name(), dedupe_key).await;
+
+    sqlx::query("UPDATE pgqueue.cron_schedules SET revision = 1 WHERE queue = $1 AND dedupe_key = $2")
+        .bind(db.queue.name())
+        .bind(dedupe_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), "the older revision was never upgraded", || async {
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM pgqueue.cron_schedules WHERE queue = $1 AND dedupe_key = $2")
+            .bind(db.queue.name())
+            .bind(dedupe_key)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            == 2
+    })
+    .await;
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), "the scheduler never recovered", || {
+        let health = health.clone();
+        async move { !health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Scheduler) }
+    })
+    .await;
+    stop_run(&shutdown, run).await;
 }

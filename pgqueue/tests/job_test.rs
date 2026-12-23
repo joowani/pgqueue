@@ -6,18 +6,14 @@ mod enqueue_and_wait {
 
     use sqlx::PgPool;
     use std::collections::HashSet;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use crate::{
-        EnqueueResultTestExt, QueueProtocolTestExt, TestDb, pool_with_max, wait_for_done_listener,
-        wait_for_done_listeners,
+        EnqueueResultTestExt, QueueProtocolTestExt, TestDb, advisory_lock_waiters, hold_row_lock, lock_waiters,
+        pool_with_max, stop_run, wait_for_done_listener, wait_for_done_listeners,
     };
     use pgqueue::{Error, JobErrorKind, JobRetention, JobState, JobStatus, Queue, Worker, WorkerTimers};
     use tokio_util::sync::CancellationToken;
-    use tracing::instrument::WithSubscriber;
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
     const JOB_OUTCOME_READ: &str = "%SELECT status, attempts, awaited%FROM pgqueue.job_outcome(%";
 
@@ -171,8 +167,7 @@ mod enqueue_and_wait {
         assert_eq!(plain_wait.await.unwrap().unwrap(), 8);
         assert_eq!(deduplicated_wait.await.unwrap().unwrap(), 10, "the existing job's result");
         assert_eq!(fresh_wait.await.unwrap().unwrap(), 14);
-        stop.cancel();
-        worker.await.unwrap();
+        stop_run(&stop, worker).await;
     }
 
     /// A wait does not know which outcome it will get, so it needs a durable
@@ -199,7 +194,7 @@ mod enqueue_and_wait {
     }
 
     /// Starts a background worker for the given queue with all test handlers.
-    fn spawn_worker(queue: Queue) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    fn spawn_worker(queue: Queue) -> (CancellationToken, tokio::task::JoinHandle<Result<(), Error>>) {
         let worker = Worker::builder(queue)
             .register_job(double)
             .register_job(fails_if_odd)
@@ -218,11 +213,7 @@ mod enqueue_and_wait {
             .build()
             .unwrap();
         let token = CancellationToken::new();
-        let stop = token.clone();
-        let handle = tokio::spawn(async move {
-            worker.run_until(stop).await.unwrap();
-        });
-        (token, handle)
+        (token.clone(), tokio::spawn(worker.run_until(token)))
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -233,8 +224,7 @@ mod enqueue_and_wait {
         let result: u32 = db.queue.enqueue_and_wait(double::job(21), Some(Duration::from_secs(10))).await.unwrap();
         assert_eq!(result, 42);
 
-        token.cancel();
-        run.await.unwrap();
+        stop_run(&token, run).await;
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -251,8 +241,7 @@ mod enqueue_and_wait {
             other => panic!("expected Error::Job, got {other}"),
         }
 
-        token.cancel();
-        run.await.unwrap();
+        stop_run(&token, run).await;
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -283,18 +272,6 @@ mod enqueue_and_wait {
         holder.rollback().await.unwrap();
     }
 
-    /// How many backends in this test's database are queued for an advisory lock.
-    async fn advisory_lock_waiters(pool: &PgPool) -> i64 {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM pg_locks
-             WHERE locktype = 'advisory' AND NOT granted
-               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("inspect advisory lock waiters")
-    }
-
     /// A deadline enforced only by the client does not end the wait it abandons. Dropping a keyed enqueue blocked on
     /// its key's lock left that lock call queued on the server, and sqlx pings a connection before pooling it again,
     /// so the ping waited it out: every timed-out call kept a pooled connection until the transaction holding the key
@@ -308,26 +285,9 @@ mod enqueue_and_wait {
         let mut holder = pool.begin().await.unwrap();
         db.queue.enqueue_in(&mut holder, double::job(1).dedupe_key("held")).await.unwrap().unwrap();
 
-        // Twice the pool's size, as a caller retrying on every timeout would.
-        for _ in 0..6 {
-            let error = db
-                .queue
-                .enqueue_and_wait(double::job(2).dedupe_key("held"), Some(Duration::from_millis(200)))
-                .await
-                .unwrap_err();
-            assert!(matches!(error, Error::WaitTimeout), "{error}");
-        }
-        tokio::time::timeout(Duration::from_secs(5), db.queue.counts())
-            .await
-            .expect("timed-out enqueues kept the queue's connections")
-            .unwrap();
-        // Ended on the server, not merely abandoned by the client: nothing is left queued behind the holder.
-        crate::wait_until(
-            Duration::from_secs(5),
-            Duration::from_millis(10),
-            "a lock wait outlived its caller",
-            || async { advisory_lock_waiters(&pool).await == 0 },
-        )
+        assert_timed_out_calls_give_their_connections_back(&db, &pool, async || {
+            db.queue.enqueue_and_wait(double::job(2).dedupe_key("held"), Some(Duration::from_millis(200))).await
+        })
         .await;
         holder.rollback().await.unwrap();
     }
@@ -378,27 +338,6 @@ mod enqueue_and_wait {
         holder.rollback().await.unwrap();
     }
 
-    /// How many backends in this test's database are waiting for a lock of any kind, a row's included.
-    async fn lock_waiters(pool: &PgPool) -> i64 {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("inspect lock waiters")
-    }
-
-    /// Opens a transaction on `pool` that holds job `id`'s row `FOR UPDATE`, as an operator's session left open would.
-    async fn hold_row_lock(pool: &PgPool, id: uuid::Uuid) -> sqlx::PgTransaction<'static> {
-        let mut holder = pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .execute(&mut *holder)
-            .await
-            .unwrap();
-        holder
-    }
-
     /// Times `call` out six times — twice the queue's three connections, as a caller retrying on every timeout would —
     /// and then requires the queue to still have a connection to give, with nothing left queued on the server.
     async fn assert_timed_out_calls_give_their_connections_back<T: std::fmt::Debug>(
@@ -418,7 +357,7 @@ mod enqueue_and_wait {
             Duration::from_secs(5),
             Duration::from_millis(10),
             "a call left a lock wait behind",
-            || async { lock_waiters(pool).await == 0 },
+            || async { lock_waiters(pool, None).await == 0 },
         )
         .await;
     }
@@ -453,7 +392,7 @@ mod enqueue_and_wait {
             let queue = db.queue.clone();
             let task = tokio::spawn(async move { queue.enqueue_and_wait(job, timeout).await });
             crate::wait_until(Duration::from_secs(5), Duration::from_millis(10), "publish never waited", || async {
-                lock_waiters(&pool).await > 0
+                lock_waiters(&pool, None).await > 0
             })
             .await;
             task.abort();
@@ -462,7 +401,7 @@ mod enqueue_and_wait {
                 Duration::from_secs(5),
                 Duration::from_millis(10),
                 "cancelled publish still waits",
-                || async { lock_waiters(&pool).await == 0 },
+                || async { lock_waiters(&pool, None).await == 0 },
             )
             .await;
             holder.rollback().await.unwrap();
@@ -514,8 +453,7 @@ mod enqueue_and_wait {
         holder.rollback().await.unwrap();
         let (stop, worker) = spawn_worker(db.queue.clone());
         assert_eq!(task.await.unwrap().unwrap(), 4);
-        stop.cancel();
-        worker.await.unwrap();
+        stop_run(&stop, worker).await;
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs").fetch_one(&pool).await.unwrap(),
             1
@@ -539,7 +477,7 @@ mod enqueue_and_wait {
         let error = ephemeral_handle.wait(Some(Duration::from_millis(200))).await.unwrap_err();
         assert!(matches!(error, Error::WaitTimeout), "{error}");
         crate::wait_until(Duration::from_secs(5), Duration::from_millis(10), "outcome read stayed queued", || async {
-            lock_waiters(&pool).await == 0
+            lock_waiters(&pool, None).await == 0
         })
         .await;
         holder.rollback().await.unwrap();
@@ -559,7 +497,7 @@ mod enqueue_and_wait {
                 Duration::from_secs(5),
                 Duration::from_millis(10),
                 "registration never blocked",
-                || async { lock_waiters(&pool).await > 0 },
+                || async { lock_waiters(&pool, None).await > 0 },
             )
             .await;
             task.abort();
@@ -568,14 +506,14 @@ mod enqueue_and_wait {
                 Duration::from_secs(5),
                 Duration::from_millis(10),
                 "cancelled registration kept waiting",
-                || async { lock_waiters(&pool).await == 0 },
+                || async { lock_waiters(&pool, None).await == 0 },
             )
             .await;
         }
         // A caller still waiting after an internal lock timeout must be able to receive the result.
         let wait = tokio::spawn(async move { handle.wait(long).await });
         crate::wait_until(Duration::from_secs(5), Duration::from_millis(10), "registration never blocked", || async {
-            lock_waiters(&pool).await > 0
+            lock_waiters(&pool, None).await > 0
         })
         .await;
         tokio::time::sleep(Duration::from_millis(1300)).await;
@@ -583,8 +521,7 @@ mod enqueue_and_wait {
         holder.rollback().await.unwrap();
         let (stop, worker) = spawn_worker(db.queue.clone());
         assert_eq!(tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap().unwrap().unwrap(), 4);
-        stop.cancel();
-        worker.await.unwrap();
+        stop_run(&stop, worker).await;
     }
 
     /// A wait registers its interest in the completion notification with a write to the job's row, and that write
@@ -670,7 +607,7 @@ mod enqueue_and_wait {
             .await
             .expect("waits on a locked row kept the queue's connections")
             .unwrap();
-        assert_eq!(lock_waiters(&pool).await, 0, "a registration is queued behind the row lock");
+        assert_eq!(lock_waiters(&pool, None).await, 0, "a registration is queued behind the row lock");
 
         holder.rollback().await.unwrap();
         let (stop, worker) = spawn_worker(db.queue.clone());
@@ -678,8 +615,7 @@ mod enqueue_and_wait {
             let result = tokio::time::timeout(Duration::from_secs(30), wait).await.expect("a wait never resolved");
             assert_eq!(result.unwrap().unwrap(), 42);
         }
-        stop.cancel();
-        worker.await.unwrap();
+        stop_run(&stop, worker).await;
     }
 
     /// A registration the row's lock turned away is a lost registration, not a lost wait, and not lost for good either.
@@ -691,10 +627,7 @@ mod enqueue_and_wait {
         let db = TestDb::new(pool.clone()).await;
         let handle = db.queue.enqueue(double::job(21)).await.unwrap().unwrap();
         let holder = hold_row_lock(&pool, handle.id()).await;
-        let Some(mut stats) = crate::Stats::new(&db.database).await else {
-            crate::Stats::skipped("test_a_wait_registers_once_its_row_lock_is_released");
-            return;
-        };
+        let mut stats = crate::Stats::new(&db.database).await;
         let reads = stats.since_now(JOB_OUTCOME_READ).await;
         let wait = {
             let handle = handle.clone();
@@ -714,8 +647,7 @@ mod enqueue_and_wait {
         .await;
         let (stop, worker) = spawn_worker(db.queue.clone());
         assert_eq!(wait.await.unwrap().unwrap(), 42);
-        stop.cancel();
-        worker.await.unwrap();
+        stop_run(&stop, worker).await;
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -786,8 +718,7 @@ mod enqueue_and_wait {
             .unwrap();
         assert_eq!(second, 6, "the terminal row must run again");
 
-        token.cancel();
-        run.await.unwrap();
+        stop_run(&token, run).await;
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -909,9 +840,7 @@ mod enqueue_and_wait {
     #[sqlx::test(migrations = "./migrations")]
     async fn test_a_lost_completion_of_a_purged_row_still_reports_an_expired_result(pool: PgPool) {
         let db = TestDb::new(pool.clone()).await;
-        let Some(mut stats) = crate::Stats::new(&db.database).await else {
-            return crate::Stats::skipped("test_a_lost_completion_of_a_purged_row_still_reports_an_expired_result");
-        };
+        let mut stats = crate::Stats::new(&db.database).await;
         let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let short_lived = double::job(21).retention(JobRetention::For(Duration::from_millis(1)));
@@ -951,9 +880,7 @@ mod enqueue_and_wait {
     #[sqlx::test(migrations = "./migrations")]
     async fn test_a_lost_failure_of_a_purged_row_is_not_reported_as_a_completion(pool: PgPool) {
         let db = TestDb::new(pool.clone()).await;
-        let Some(mut stats) = crate::Stats::new(&db.database).await else {
-            return crate::Stats::skipped("test_a_lost_failure_of_a_purged_row_is_not_reported_as_a_completion");
-        };
+        let mut stats = crate::Stats::new(&db.database).await;
         let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let short_failures = double::job(21).failed_retention(JobRetention::For(Duration::from_millis(1)));
@@ -990,9 +917,7 @@ mod enqueue_and_wait {
     #[sqlx::test(migrations = "./migrations")]
     async fn test_wait_on_a_purged_queued_job_reports_it_missing(pool: PgPool) {
         let db = TestDb::new(pool.clone()).await;
-        let Some(mut stats) = crate::Stats::new(&db.database).await else {
-            return crate::Stats::skipped("test_wait_on_a_purged_queued_job_reports_it_missing");
-        };
+        let mut stats = crate::Stats::new(&db.database).await;
         let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let handle = db.queue.enqueue(double::job(21)).await.unwrap().unwrap();
@@ -1033,29 +958,6 @@ mod enqueue_and_wait {
         assert!(matches!(err, Error::ResultExpired(id) if id == handle.id()), "{err}");
     }
 
-    /// Records that a wait logged the failure of its event-triggered re-fetch, the one arm that has to keep the
-    /// completion event rather than consume it.
-    #[derive(Clone, Default)]
-    struct FailedRefetch(Arc<AtomicBool>);
-
-    impl<S: tracing::Subscriber> Layer<S> for FailedRefetch {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            struct Message(bool);
-            impl tracing::field::Visit for Message {
-                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                    if field.name() == "message" {
-                        self.0 |= format!("{value:?}") == "job completion read failed; falling back to polling";
-                    }
-                }
-            }
-            let mut message = Message(false);
-            event.record(&mut message);
-            if message.0 {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-
     /// The completion event is the only durable-in-memory record of *which*
     /// terminal state retention is about to erase. A failed immediate re-fetch
     /// must not discard it: after the row is swept, polling alone can report
@@ -1072,11 +974,7 @@ mod enqueue_and_wait {
             .unwrap();
         let db = TestDb::new(query_pool.clone()).await;
         let control = TestDb::new(pool.clone()).await;
-        let Some(mut stats) = crate::Stats::new(&db.database).await else {
-            return crate::Stats::skipped(
-                "test_wait_preserves_a_failed_event_across_a_read_timeout_and_retention_sweep",
-            );
-        };
+        let mut stats = crate::Stats::new(&db.database).await;
         let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         let handle = db
@@ -1085,11 +983,11 @@ mod enqueue_and_wait {
             .await
             .unwrap()
             .unwrap();
-        let failed_refetch = FailedRefetch::default();
+        // The failure of the event-triggered re-fetch, the one arm that has to keep the event rather than consume it.
+        let (recorded, _recording) = crate::RecordedEvents::start("message");
         let waiter = {
             let handle = handle.clone();
-            let subscriber = tracing_subscriber::registry::Registry::default().with(failed_refetch.clone());
-            tokio::spawn(async move { handle.wait(Some(Duration::from_secs(20))).await }.with_subscriber(subscriber))
+            tokio::spawn(async move { handle.wait(Some(Duration::from_secs(20))).await })
         };
         wait_for_done_listener(&db).await;
         // Four reads: the first, then fallback polls after 250ms, 500ms and 1s, so the next poll is two seconds away.
@@ -1110,7 +1008,7 @@ mod enqueue_and_wait {
             Duration::from_secs(5),
             Duration::from_millis(10),
             "the event-triggered re-fetch never failed",
-            || async { failed_refetch.0.load(Ordering::SeqCst) },
+            || async { !recorded.matching("job completion read failed; falling back to polling").is_empty() },
         )
         .await;
         assert!(!waiter.is_finished(), "the wait ended while its query pool was unavailable");
@@ -1196,17 +1094,14 @@ mod enqueue_and_wait {
         let out: String = db.queue.enqueue_and_wait(shared::job(()), Some(Duration::from_secs(10))).await.unwrap();
         assert_eq!(out, "from-state");
 
-        token.cancel();
-        run.await.unwrap();
+        stop_run(&token, run).await;
     }
 
     //noinspection SqlNoDataSourceInspection
     #[sqlx::test(migrations = "./migrations")]
     async fn test_malformed_done_notifications_are_tolerated(pool: PgPool) {
         let db = TestDb::new(pool.clone()).await;
-        let Some(mut stats) = crate::Stats::new(&db.database).await else {
-            return crate::Stats::skipped("test_malformed_done_notifications_are_tolerated");
-        };
+        let mut stats = crate::Stats::new(&db.database).await;
         let fetches = stats.since_now(JOB_OUTCOME_READ).await;
 
         // Blast garbage onto the done channel while a waiter is subscribed. The listener must log and continue, and
@@ -1328,8 +1223,8 @@ mod typed {
         assert_eq!(format!("{job:?}"), "send_email");
     }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_generated_call_invokes_the_original_function(_pool: PgPool) {
+    #[tokio::test]
+    async fn test_generated_call_invokes_the_original_function() {
         let out = send_email::call(SendEmail { to: "a@b.c".into(), body: "hi".into() }).await.unwrap();
         assert_eq!(out, "sent to a@b.c");
         assert_eq!(cleanup::call(()).await.unwrap(), 42);
@@ -1560,7 +1455,7 @@ mod batch {
     use std::cell::Cell;
     use std::time::Duration;
 
-    use crate::{EnqueueResultTestExt, TestDb, hold_gate, install_statement_gate, wait_for_advisory_waiter};
+    use crate::{EnqueueResultTestExt, TestDb, hold_gate, install_statement_gate, stop_run, wait_for_advisory_waiter};
     use pgqueue::{
         EnqueueResult, Error, JobBuilder, JobStatus, JobType, MAX_ENQUEUE_BATCH_BYTES, MAX_ENQUEUE_BATCH_JOBS, Worker,
     };
@@ -1585,9 +1480,7 @@ mod batch {
     }
 
     async fn wakeups(db: &TestDb) -> sqlx::postgres::PgListener {
-        let mut listener = sqlx::postgres::PgListener::connect_with(db.queue.pool()).await.unwrap();
-        listener.listen(&pgqueue::__test_support::notify_channel(db.queue.name())).await.unwrap();
-        listener
+        crate::listen(db.queue.pool(), &pgqueue::__test_support::notify_channel(db.queue.name())).await
     }
 
     async fn queued(db: &TestDb) -> i64 {
@@ -1614,14 +1507,8 @@ mod batch {
         sorted.sort();
         assert_eq!(ids, sorted);
         assert_eq!(queued(&db).await, 25);
-        tokio::time::timeout(Duration::from_secs(5), wakeups.recv())
-            .await
-            .expect("a batch with due rows wakes workers")
-            .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), wakeups.recv()).await.is_err(),
-            "one wakeup per batch"
-        );
+        crate::expect_notification(&mut wakeups, "a batch with due rows").await;
+        crate::expect_silence(&mut wakeups, "the rest of a batch that has notified").await;
 
         // The handles are the ordinary kind: a worker runs the jobs and each
         // handle yields its result.
@@ -1638,17 +1525,13 @@ mod batch {
             let value = result.into_job_handle().wait(Some(Duration::from_secs(10))).await.unwrap();
             assert_eq!(value, u32::try_from(n).unwrap() * 2);
         }
-        shutdown.cancel();
-        run.await.unwrap().unwrap();
+        stop_run(&shutdown, run).await;
 
         // An empty batch is a no-op, and a batch of delayed rows wakes nobody.
         assert!(db.queue.enqueue_batch(std::iter::empty::<JobBuilder<twice>>()).await.unwrap().is_empty());
         let delayed = (0..3).map(|n| twice::job(n).delay(Duration::from_secs(3600)));
         assert_eq!(db.queue.enqueue_batch(delayed).await.unwrap().len(), 3);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), wakeups.recv()).await.is_err(),
-            "delayed rows wake nobody"
-        );
+        crate::expect_silence(&mut wakeups, "a batch of delayed rows").await;
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -1991,6 +1874,7 @@ mod macro_telemetry {
 mod wait_without_notifications {
     use std::time::Duration;
 
+    use crate::stop_run;
     use pgqueue::{Queue, Worker};
     use tokio_util::sync::CancellationToken;
 
@@ -2018,7 +1902,6 @@ mod wait_without_notifications {
             .connect(&client_url)
             .await
             .unwrap();
-        crate::warm_pool(&pool, 2).await;
         crate::revoke_connect(&url, &client_url).await;
         let client_queue = Queue::builder(&client_url).pool(pool).connect().await.unwrap();
 
@@ -2036,8 +1919,7 @@ mod wait_without_notifications {
             .expect("wait must poll instead of surfacing the listener failure");
         assert_eq!(value, 42);
 
-        shutdown.cancel();
-        run.await.unwrap().unwrap();
+        stop_run(&shutdown, run).await;
     }
 
     /// The same promise for the *query* pool, not just the listener. A poll that
@@ -2065,16 +1947,17 @@ mod wait_without_notifications {
             .await
             .expect("enqueue before the outage")
             .into_job_handle();
+        let id = handle.id();
 
         // Sever the client completely: no new connections, and the warm ones
         // terminated. Every `fetch_job` this queue issues now fails.
         crate::revoke_connect(&url, &client_url).await;
-        let role = client_url.split_once("://").and_then(|(_, rest)| rest.split_once(':')).unwrap().0.to_string();
+        let role = crate::role_of(&client_url);
         sqlx::query(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
              WHERE datname = current_database() AND usename = $1",
         )
-        .bind(&role)
+        .bind(role)
         .execute(admin_queue.pool())
         .await
         .unwrap();
@@ -2094,15 +1977,13 @@ mod wait_without_notifications {
             .build()
             .unwrap();
         let run = tokio::spawn(worker.run_until(shutdown.clone()));
+        crate::wait_until(Duration::from_secs(10), Duration::from_millis(20), "the job never finished", || async {
+            admin_queue.fetch_job(id).await.unwrap().unwrap().status == pgqueue::JobStatus::Complete
+        })
+        .await;
 
         // Restore the client, and the wait it never gave up on resolves.
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            r#"GRANT CONNECT ON DATABASE "{}" TO "{role}""#,
-            url.rsplit_once('/').unwrap().1
-        )))
-        .execute(admin_queue.pool())
-        .await
-        .unwrap();
+        crate::grant_connect(&url, &client_url).await;
 
         let value = tokio::time::timeout(Duration::from_secs(60), waiting)
             .await
@@ -2111,7 +1992,6 @@ mod wait_without_notifications {
             .expect("the wait must resolve once the database is reachable again");
         assert_eq!(value, 42);
 
-        shutdown.cancel();
-        run.await.unwrap().unwrap();
+        stop_run(&shutdown, run).await;
     }
 }

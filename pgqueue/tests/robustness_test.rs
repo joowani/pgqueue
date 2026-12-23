@@ -16,7 +16,7 @@ use pgqueue::{Error, JobRow, JobStatus, Queue};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::{EnqueueResultTestExt, QueueProtocolTestExt, TestDb, list_workers, new_job};
+use crate::{EnqueueResultTestExt, QueueProtocolTestExt, TestDb, hold_row_lock, list_workers, new_job};
 
 /// Values a caller can supply that carry meaning to SQL, to PostgreSQL's
 /// identifier quoting, or to `LIKE`/`starts_with` patterns.
@@ -77,8 +77,7 @@ async fn test_hostile_queue_names_survive_the_listen_notify_path(pool: PgPool) {
         let waiter =
             tokio::spawn(async move { waiting.enqueue_and_wait(probe::job(()), Some(Duration::from_secs(30))).await });
 
-        // Claim and complete the row the waiter enqueued. The waiter can only
-        // return once the `NOTIFY` this publishes reaches its listener.
+        // Claim and complete the row the waiter enqueued.
         let claimed = crate::wait_for_some(
             Duration::from_secs(30),
             Duration::from_millis(10),
@@ -92,13 +91,7 @@ async fn test_hostile_queue_names_survive_the_listen_notify_path(pool: PgPool) {
         // Subscribed before the finish, or the notification it publishes is gone
         // before anything can observe it.
         let channel = pgqueue::__test_support::done_channel(hostile);
-        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: listener connect: {error}"));
-        listener
-            .listen(&channel)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: LISTEN refused the derived channel {channel:?}: {error}"));
+        let mut listener = crate::listen(&pool, &channel).await;
 
         assert!(
             db.queue
@@ -107,10 +100,8 @@ async fn test_hostile_queue_names_survive_the_listen_notify_path(pool: PgPool) {
                 .unwrap_or_else(|error| panic!("{label}: finish failed: {error}"))
         );
 
-        let notification = tokio::time::timeout(Duration::from_secs(30), listener.recv())
-            .await
-            .unwrap_or_else(|_| panic!("{label}: no completion NOTIFY on the derived channel {channel:?}"))
-            .unwrap_or_else(|error| panic!("{label}: listener error: {error}"));
+        let notification =
+            crate::expect_notification(&mut listener, &format!("{label}: a completion on {channel:?}")).await;
         assert!(
             notification.payload().contains(&claimed[0].id.to_string()),
             "{label}: completion arrived on {channel:?} for another job: {}",
@@ -331,25 +322,21 @@ async fn test_channel_names_survive_multibyte_queue_names(pool: PgPool) {
     let two_byte_channel = pgqueue::__test_support::done_channel(&two_byte);
     assert!(two_byte_channel.len() <= 63, "channel is {} bytes: {two_byte_channel}", two_byte_channel.len());
     let three = TestDb::with(pool.clone(), |builder| builder.name(&two_byte)).await;
-    let id = three.queue.enqueue_raw(new_job("probe", |_| {})).await.unwrap().unwrap();
-    let claimed = three.queue.dequeue(1, uuid::Uuid::now_v7()).await.unwrap();
-    three.queue.finish(&claimed[0], JobStatus::Complete, Some(json!(1)), None).await.unwrap();
-    assert_eq!(three.queue.fetch_job(id).await.unwrap().unwrap().status, JobStatus::Complete);
 
-    // Both must actually work end to end: an invalid identifier would fail at LISTEN rather than at any assertion
+    // All must actually work end to end: an invalid identifier would fail at LISTEN rather than at any assertion
     // above. So `LISTEN` on exactly the identifier the crate derives, and require the completion to arrive on it: a
     // finish notifies only an awaited row, so without both, nothing here ever asked PostgreSQL about the step-back cut.
-    for (db, channel) in [(&one, &channel_one), (&two, &channel_two)] {
-        let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await.unwrap();
-        listener.listen(channel).await.unwrap_or_else(|error| panic!("LISTEN refused {channel:?}: {error}"));
+    for (db, channel) in [
+        (&one, &channel_one),
+        (&two, &channel_two),
+        (&three, &two_byte_channel),
+    ] {
+        let mut listener = crate::listen(&pool, channel).await;
         let id = db.queue.enqueue_raw(new_job("probe", |_| {})).await.unwrap().unwrap();
         sqlx::query("UPDATE pgqueue.jobs SET awaited = true WHERE id = $1").bind(id).execute(&pool).await.unwrap();
         let claimed = db.queue.dequeue(1, uuid::Uuid::now_v7()).await.unwrap();
         db.queue.finish(&claimed[0], JobStatus::Complete, Some(json!(1)), None).await.unwrap();
-        let notification = tokio::time::timeout(Duration::from_secs(10), listener.recv())
-            .await
-            .unwrap_or_else(|_| panic!("no completion NOTIFY on the derived channel {channel:?}"))
-            .unwrap();
+        let notification = crate::expect_notification(&mut listener, &format!("a completion on {channel:?}")).await;
         assert!(notification.payload().contains(&id.to_string()), "{}", notification.payload());
         assert_eq!(db.queue.fetch_job(id).await.unwrap().unwrap().status, JobStatus::Complete);
     }
@@ -1223,12 +1210,7 @@ async fn test_a_resolver_behind_a_locked_row_leaves_its_worker_claiming(pool: Pg
     let held = pgqueue::__test_support::dequeue_worker(&db.queue, 1, worker_id).await.unwrap();
     assert_eq!(held.iter().map(|job| job.id).collect::<Vec<_>>(), [stuck_id]);
 
-    let mut row_lock = db.queue.pool().begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-        .bind(stuck_id)
-        .execute(&mut *row_lock)
-        .await
-        .unwrap();
+    let row_lock = hold_row_lock(db.queue.pool(), stuck_id).await;
     pgqueue::__test_support::drop_armed_dequeue_claim_guard(
         &db.queue,
         worker_id,
@@ -1290,12 +1272,7 @@ async fn test_a_resolver_row_lock_timeout_rolls_back_the_whole_batch(pool: PgPoo
     let held = pgqueue::__test_support::dequeue_worker(&db.queue, 2, worker_id).await.unwrap();
     assert_eq!(held.len(), 2);
     let claims = held.iter().map(|row| (row.id, row.attempts, row.started_at)).collect::<Vec<_>>();
-    let mut row_lock = db.queue.pool().begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-        .bind(held[1].id)
-        .execute(&mut *row_lock)
-        .await
-        .unwrap();
+    let row_lock = hold_row_lock(db.queue.pool(), held[1].id).await;
 
     // The first refund is made before the pass reaches the locked second row, and must roll back with that refusal.
     let error = tokio::time::timeout(
@@ -1347,12 +1324,7 @@ async fn test_background_resolver_refunds_unlocked_claims_while_a_sibling_is_loc
     }
     let held = pgqueue::__test_support::dequeue_worker(&db.queue, 2, worker_id).await.unwrap();
     let claims = held.iter().map(|row| (row.id, row.attempts, row.started_at)).collect::<Vec<_>>();
-    let mut holder = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
-        .bind(held[0].id)
-        .execute(&mut *holder)
-        .await
-        .unwrap();
+    let holder = hold_row_lock(&pool, held[0].id).await;
     pgqueue::__test_support::drop_armed_dequeue_claim_guard(&db.queue, worker_id, &claims);
     let wait_for_refund = async |id| {
         crate::wait_until(Duration::from_secs(5), Duration::from_millis(20), "claim was never refunded", || async {
@@ -1533,7 +1505,7 @@ async fn claim_in(transaction: &mut sqlx::PgTransaction<'_>, db: &TestDb, worker
 // ---------------------------------------------------------------------------
 
 #[pgqueue::job(name = "idle_bound_batched")]
-async fn idle_bound_batched(_: u32) -> anyhow::Result<()> {
+async fn idle_bound_batched(_: String) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -1584,8 +1556,13 @@ async fn test_the_queues_own_transactions_bound_how_long_they_may_sit_idle(pool:
         seen.iter().all(|(_, setting)| setting == "0"),
         "a single-statement keyed enqueue is no transaction of the queue's own: {seen:?}"
     );
-    db.queue.enqueue_batch([idle_bound_batched::job(1).dedupe_key("idle:batch")]).await.unwrap();
+    db.queue.enqueue_batch([idle_bound_batched::job("".into()).dedupe_key("idle:batch")]).await.unwrap();
     assert_idle_bounded(&pool, "a keyed batch").await;
+    // The session also counts as idle while the batch is being sent, so a large one gets the time a slow link needs.
+    let large =
+        (0..4).map(|index| idle_bound_batched::job("x".repeat(1_000_000)).dedupe_key(format!("idle:large:{index}")));
+    db.queue.enqueue_batch(large).await.unwrap();
+    assert_eq!(crate::idle_bounds_seen(&pool).await, [("INSERT jobs".to_owned(), "45s".to_owned())]);
 
     let claimed = pgqueue::__test_support::dequeue_worker(&db.queue, 1, worker_id).await.unwrap();
     assert_eq!(claimed.iter().map(|job| job.id).collect::<Vec<_>>(), [keyless]);
@@ -1654,7 +1631,10 @@ async fn test_the_queues_idle_bound_only_tightens_the_sessions_own(pool: PgPool)
         let db =
             TestDb::new(sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap())
                 .await;
-        db.queue.enqueue_batch([idle_bound_batched::job(1).dedupe_key(format!("idle:{session}"))]).await.unwrap();
+        db.queue
+            .enqueue_batch([idle_bound_batched::job("".into()).dedupe_key(format!("idle:{session}"))])
+            .await
+            .unwrap();
         assert_eq!(
             crate::idle_bounds_seen(&pool).await,
             [("INSERT jobs".to_owned(), within.to_owned())],

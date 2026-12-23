@@ -1,95 +1,7 @@
 //! The embedded web dashboard: an axum router serving a JSON API and a
 //! no-build-step static frontend for managing queues and jobs.
-//!
-//! Run it as a standalone server:
-//!
-//! ```no_run
-//! # use pgqueue::Dashboard;
-//! # async fn run(queue: pgqueue::Queue) -> anyhow::Result<()> {
-//! Dashboard::new([queue])
-//!     .basic_auth("admin", "password")
-//!     .secure_cookies(false) // only for direct HTTP on a trusted network
-//!     .serve_on("0.0.0.0", 8080)
-//!     .run()
-//!     .await?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! Or host it inside a worker process:
-//!
-//! ```no_run
-//! # use pgqueue::{Dashboard, Worker};
-//! # #[pgqueue::job]
-//! # async fn job(_: ()) -> anyhow::Result<()> {
-//! #     Ok(())
-//! # }
-//! # async fn run(queue: pgqueue::Queue) -> anyhow::Result<()> {
-//! let dashboard = Dashboard::new([queue.clone()])
-//!     .basic_auth("admin", "password")
-//!     .secure_cookies(false) // only for direct HTTP on a trusted network
-//!     .serve_on("0.0.0.0", 8080);
-//! Worker::builder(queue)
-//!     .register_job(job)
-//!     .dashboard(dashboard)
-//!     .run()
-//!     .await?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! Or mount its router in an existing axum application. Serve that application
-//! with `into_make_service_with_connect_info::<SocketAddr>()` (or set
-//! [`Dashboard::trusted_proxy_hops`] behind a reverse proxy): the
-//! authentication throttle is keyed by client address, and without one every
-//! client in the world shares a single budget, so a flood of wrong passwords
-//! from anywhere answers the operator's correct login `429` for as long as it
-//! runs:
-//!
-//! ```no_run
-//! # use std::net::SocketAddr;
-//! # use pgqueue::Dashboard;
-//! # async fn run(queue: pgqueue::Queue, app: axum::Router, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
-//! let app = app.nest(
-//!     "/admin",
-//!     Dashboard::new([queue])
-//!         .allow_unauthenticated() // application middleware protects this router
-//!         .allowed_hosts(["app.example.com"]) // the names the application is served under
-//!         .mount_path("/admin")
-//!         .router()?,
-//! );
-//! axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! Building requires an explicit choice: use [`Dashboard::basic_auth`], or call
-//! [`Dashboard::allow_unauthenticated`] when application middleware protects
-//! the router or it stays on a trusted network. Serve credentials only over TLS.
-//!
-//! Every state-changing route — the job retry and abort actions, the password
-//! change and the logout — requires the request header
-//! `X-PGQueue-Request: dashboard`. It is the CSRF guard: a cross-site form post
-//! cannot set a request header, so the credentials a browser attaches on its
-//! own cannot reach an action. A `POST` without it is answered `403 Forbidden`,
-//! so a script driving the API has to send it as well.
-//!
-//! `POST /login` is the one state-changing route that cannot require it — it is
-//! a real HTML form, so nothing of ours runs before the browser sends it. It is
-//! guarded on `Sec-Fetch-Site` instead: a post the browser reports as coming
-//! from anywhere but the dashboard itself is answered `403 Forbidden` before it
-//! can spend any of the account's rate-limit budget. Without Fetch Metadata, a
-//! post whose `Origin` names a different authority than `Host` is refused the
-//! same way. Clients that send neither header — every non-browser client — are
-//! unaffected.
-//!
-//! Neither guard stops DNS rebinding, where the browser takes an attacker's page for the dashboard's own, so the
-//! dashboard also refuses, with `403 Forbidden`, every request addressed to a host name it was not given. It answers
-//! IP addresses, `localhost`, the host given to [`Dashboard::serve_on`], and the names listed with
-//! [`Dashboard::allowed_hosts`]. `/health` answers under any name.
 
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -130,8 +42,8 @@ pub(crate) struct DashboardState {
     /// queries parked on `pool.acquire()` — enough for the worker's own
     /// dequeue, heartbeat and `finish` calls to hit `acquire_timeout`, let
     /// their leases lapse, and have the sweeper reclaim still-running
-    /// attempts. `None` is a round that failed; it logged the error itself.
-    queue_signals: RoundCache<Option<Vec<DashboardQueueSignals>>>,
+    /// attempts.
+    queue_signals: RoundCache<Result<Vec<DashboardQueueSignals>, ErrorAnswer>>,
     /// How long a direct database call waits for a lock in a request without an [`ActionDeadline`], as served by
     /// [`Dashboard::router`] in an application's own server, which this crate sets no request deadline in.
     action_lock_wait: Duration,
@@ -254,6 +166,9 @@ const ROUND_TIMEOUT: Duration = Duration::from_secs(60);
 /// has been idle: a wedged round still turns into a 503 at the next request.
 /// While rounds stay slow, each poll is answered by the round the poll before
 /// it started.
+///
+/// A cache can also refuse some answers this second life: see
+/// `RoundCache::deliver_late`.
 const LATE_ANSWER_TTL: Duration = Duration::from_secs(30);
 
 /// A value produced by at most one round at a time and reused for a TTL.
@@ -271,6 +186,11 @@ const LATE_ANSWER_TTL: Duration = Duration::from_secs(30);
 /// by [`ROUND_TIMEOUT`].
 pub(crate) struct RoundCache<T> {
     ttl: Duration,
+    /// Whether an answer may still be delivered late (see [`LATE_ANSWER_TTL`]).
+    /// Both caches let only a success through: a round that failed slowly, as
+    /// one does when a lock or a full pool holds it up, otherwise told the next
+    /// caller about an outage up to [`LATE_ANSWER_TTL`] after it had ended.
+    deliver_late: fn(&T) -> bool,
     /// The last published round. Callers subscribe *before* reading it, so a
     /// round that publishes while they are still deciding wakes them instead
     /// of being missed.
@@ -298,7 +218,7 @@ struct RoundAnswer<T> {
     slow: bool,
     /// Whether any caller has received this value yet. A slow round that
     /// published after all of its waiters gave up leaves this `false`, and the
-    /// next caller takes it even past the TTL — see [`LATE_ANSWER_TTL`].
+    /// next caller can take it even past the TTL — see [`LATE_ANSWER_TTL`].
     delivered: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -311,8 +231,13 @@ impl<T: Clone> RoundAnswer<T> {
 }
 
 impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
-    fn new(ttl: Duration) -> Self {
-        Self { ttl, published: tokio::sync::watch::channel(None).0, round: Arc::new(tokio::sync::Semaphore::new(1)) }
+    fn new(ttl: Duration, deliver_late: fn(&T) -> bool) -> Self {
+        Self {
+            ttl,
+            deliver_late,
+            published: tokio::sync::watch::channel(None).0,
+            round: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
     }
 
     /// The cached value, starting `round` first when nothing fresh is
@@ -320,7 +245,8 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
     ///
     /// `None` means no round published within [`ROUND_WAIT_TIMEOUT`]. The
     /// round itself keeps going, and its answer goes to the next caller even if
-    /// it lands past the TTL, so the answer is only late, not lost.
+    /// it lands past the TTL, so the answer is only late, not lost, unless
+    /// [`RoundCache::deliver_late`] refuses it.
     async fn get<F, R>(&self, round: F) -> Option<T>
     where
         F: FnOnce() -> R,
@@ -333,7 +259,9 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
             // that two callers racing for one late answer cannot both take it.
             // Any other stale answer falls through to a round this caller waits
             // for: see [`LATE_ANSWER_TTL`] for why only a slow one is late.
-            Some(answer) if answer.slow && answer.at.elapsed() < LATE_ANSWER_TTL => {
+            Some(answer)
+                if answer.slow && answer.at.elapsed() < LATE_ANSWER_TTL && (self.deliver_late)(&answer.value) =>
+            {
                 (!answer.delivered.swap(true, std::sync::atomic::Ordering::AcqRel)).then(|| answer.value.clone())
             }
             _ => None,
@@ -403,7 +331,7 @@ mod round_cache_tests {
     #[tokio::test(start_paused = true)]
     async fn test_a_wedged_round_gives_way_to_the_next_one() {
         // Long enough that nothing below is served from a previous round.
-        let cache = RoundCache::<u32>::new(Duration::from_secs(600));
+        let cache = RoundCache::<u32>::new(Duration::from_secs(600), |_| true);
 
         assert_eq!(
             cache.get(std::future::pending::<u32>).await,
@@ -433,7 +361,7 @@ mod round_cache_tests {
     async fn test_a_late_answer_reaches_the_next_caller() {
         const ROUND: Duration = Duration::from_secs(3);
         const POLL: Duration = Duration::from_secs(5);
-        let cache = RoundCache::<u32>::new(Duration::from_secs(1));
+        let cache = RoundCache::<u32>::new(Duration::from_secs(1), |_| true);
         let slow = |value| {
             move || async move {
                 tokio::time::sleep(ROUND).await;
@@ -462,7 +390,7 @@ mod round_cache_tests {
     #[tokio::test(start_paused = true)]
     async fn test_fast_rounds_after_a_late_answer_are_served_fresh() {
         const POLL: Duration = Duration::from_secs(5);
-        let cache = RoundCache::<u32>::new(Duration::from_secs(1));
+        let cache = RoundCache::<u32>::new(Duration::from_secs(1), |_| true);
 
         let slow = || async {
             tokio::time::sleep(ROUND_WAIT_TIMEOUT + Duration::from_secs(1)).await;
@@ -481,6 +409,28 @@ mod round_cache_tests {
         }
     }
 
+    /// An answer the cache does not deliver late is not handed on after its round's callers gave up: the next caller
+    /// waits for a round of its own. `/health` reported a slow failure that way once the database had recovered.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_late_answer_the_cache_refuses_is_not_delivered() {
+        let cache = RoundCache::<bool>::new(Duration::from_millis(500), |healthy| *healthy);
+        let slow = |healthy| {
+            move || async move {
+                tokio::time::sleep(ROUND_WAIT_TIMEOUT + Duration::from_secs(1)).await;
+                healthy
+            }
+        };
+
+        assert_eq!(cache.get(slow(false)).await, None, "the first round is slower than the wait");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(cache.get(|| async { true }).await, Some(true), "the next caller heard of an outage that is over");
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(cache.get(slow(true)).await, None);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(cache.get(slow(true)).await, Some(true), "a slow success is still delivered late");
+    }
+
     /// A round nobody stayed for is not late unless it was slow. A probe client whose own timeout is shorter than
     /// [`ROUND_WAIT_TIMEOUT`] — a kubelet's default is one second — hangs up inside a round that then answers well
     /// within the wait; taken as late, that answer went to the next probe a probe period after it was measured, and so
@@ -488,7 +438,7 @@ mod round_cache_tests {
     #[tokio::test(start_paused = true)]
     async fn test_a_round_whose_caller_hung_up_is_not_served_late() {
         const PROBE: Duration = Duration::from_secs(10);
-        let cache = RoundCache::<u32>::new(Duration::from_millis(500));
+        let cache = RoundCache::<u32>::new(Duration::from_millis(500), |_| true);
 
         let round = || async {
             tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -509,7 +459,94 @@ mod round_cache_tests {
     }
 }
 
-/// Configures the dashboard router. Requires the `dashboard` feature. See the module docs.
+/// Configures the embedded web dashboard. Requires the `dashboard` feature.
+///
+/// Run it as a standalone server:
+///
+/// ```no_run
+/// # use pgqueue::Dashboard;
+/// # async fn run(queue: pgqueue::Queue) -> anyhow::Result<()> {
+/// Dashboard::new([queue])
+///     .basic_auth("admin", "password")
+///     .secure_cookies(false) // only for direct HTTP on a trusted network
+///     .serve_on("0.0.0.0", 8080)
+///     .run()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Or host it inside a worker process:
+///
+/// ```no_run
+/// # use pgqueue::{Dashboard, Worker};
+/// # #[pgqueue::job]
+/// # async fn job(_: ()) -> anyhow::Result<()> {
+/// #     Ok(())
+/// # }
+/// # async fn run(queue: pgqueue::Queue) -> anyhow::Result<()> {
+/// let dashboard = Dashboard::new([queue.clone()])
+///     .basic_auth("admin", "password")
+///     .secure_cookies(false) // only for direct HTTP on a trusted network
+///     .serve_on("0.0.0.0", 8080);
+/// Worker::builder(queue)
+///     .register_job(job)
+///     .dashboard(dashboard)
+///     .run()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Or mount its router in an existing axum application. Serve that application
+/// with `into_make_service_with_connect_info::<SocketAddr>()` (or set
+/// [`Dashboard::trusted_proxy_hops`] behind a reverse proxy): the
+/// authentication throttle is keyed by client address, and without one every
+/// client in the world shares a single budget, so a flood of wrong passwords
+/// from anywhere answers the operator's correct login `429` for as long as it
+/// runs:
+///
+/// ```no_run
+/// # use std::net::SocketAddr;
+/// # use pgqueue::Dashboard;
+/// # async fn run(queue: pgqueue::Queue, app: axum::Router, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+/// let app = app.nest(
+///     "/admin",
+///     Dashboard::new([queue])
+///         .allow_unauthenticated() // application middleware protects this router
+///         .allowed_hosts(["app.example.com"]) // the names the application is served under
+///         .mount_path("/admin")
+///         .router()?,
+/// );
+/// axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Building requires an explicit choice: use [`Dashboard::basic_auth`], or call
+/// [`Dashboard::allow_unauthenticated`] when application middleware protects
+/// the router or it stays on a trusted network. Serve credentials only over TLS.
+///
+/// Every state-changing route — the job retry and abort actions, the password
+/// change and the logout — requires the request header
+/// `X-PGQueue-Request: dashboard`. It is the CSRF guard: a cross-site form post
+/// cannot set a request header, so the credentials a browser attaches on its
+/// own cannot reach an action. A `POST` without it is answered `403 Forbidden`,
+/// so a script driving the API has to send it as well.
+///
+/// `POST /login` is the one state-changing route that cannot require it — it is
+/// a real HTML form, so nothing of ours runs before the browser sends it. It is
+/// guarded on `Sec-Fetch-Site` instead: a post the browser reports as coming
+/// from anywhere but the dashboard itself is answered `403 Forbidden` before it
+/// can spend any of the account's rate-limit budget. Without Fetch Metadata, a
+/// post whose `Origin` names a different authority than `Host` is refused the
+/// same way. Clients that send neither header — every non-browser client — are
+/// unaffected.
+///
+/// Neither guard stops DNS rebinding, where the browser takes an attacker's page for the dashboard's own, so the
+/// dashboard also refuses, with `403 Forbidden`, every request addressed to a host name it was not given. It answers
+/// IP addresses, `localhost`, the host given to [`Dashboard::serve_on`], and the names listed with
+/// [`Dashboard::allowed_hosts`]. `/health` answers under any name.
 #[must_use = "a Dashboard does nothing until turned into a router or a server"]
 pub struct Dashboard {
     queues: Vec<Queue>,
@@ -618,7 +655,7 @@ impl Dashboard {
     /// Both values must be non-empty: an empty one compares equal to the empty
     /// credential every client can send, which is a dashboard that looks
     /// protected and admits anyone. [`Dashboard::router`] and
-    /// [`Dashboard::serve_on`] refuse it with [`Error::Config`] rather than
+    /// [`DashboardServer::run`] refuse it with [`Error::Config`] rather than
     /// serving it. Passwords under eight characters are refused with the same
     /// floor enforced by the in-dashboard password change.
     ///
@@ -682,9 +719,8 @@ impl Dashboard {
     ///
     /// Behind a proxy the socket peer is the proxy, so every request in the
     /// world shares one throttle bucket and a flood of wrong passwords from
-    /// anywhere keeps the operator's own login refused (see
-    /// [`Dashboard::basic_auth`]). Setting this to the number of proxies restores
-    /// per-client keying: the client is the `hops`-th address from the *right*
+    /// anywhere keeps the operator's own login refused. Setting this to the
+    /// number of proxies restores per-client keying: the client is the `hops`-th address from the *right*
     /// of the chain, which is the last one your own proxies appended, so
     /// anything a client puts in the header itself is pushed out of reach.
     ///
@@ -822,6 +858,10 @@ impl Dashboard {
     /// It also refuses requests addressed to a host name it was not given: list the application's own names with
     /// [`Dashboard::allowed_hosts`].
     ///
+    /// With [`Dashboard::basic_auth`], serve the application with
+    /// `into_make_service_with_connect_info::<SocketAddr>()`, or set [`Dashboard::trusted_proxy_hops`] behind a reverse
+    /// proxy, so that the login throttle can tell one client from another (see [`Dashboard`]).
+    ///
     /// The router sets no request deadline of its own (see [`DashboardServer::request_timeout`]), so the Retry and
     /// Abort actions wait at most 30 seconds for each lock another transaction holds on their job, then answer
     /// `503 Service Unavailable` with the job unchanged. A Retry can wait for two: its job's row, then its dedupe key.
@@ -850,11 +890,6 @@ impl Dashboard {
         // env::var("...").unwrap_or_default())` reaches it from one missing
         // environment variable, so refuse to build the router at all.
         let DashboardAuthentication::Basic { username, password } = &self.auth else {
-            if matches!(self.auth, DashboardAuthentication::Unconfigured) {
-                return Err(Error::Config(
-                    "dashboard authentication mode is not configured; call basic_auth or allow_unauthenticated".into(),
-                ));
-            }
             return self.build_router(worker_health, request_limits);
         };
         if username.is_empty() || password.is_empty() {
@@ -922,8 +957,8 @@ impl Dashboard {
         let state = Arc::new(DashboardState {
             queues,
             worker_health,
-            health_probe: RoundCache::new(self.health_probe_ttl),
-            queue_signals: RoundCache::new(self.queue_signals_ttl),
+            health_probe: RoundCache::new(self.health_probe_ttl, |healthy| *healthy),
+            queue_signals: RoundCache::new(self.queue_signals_ttl, Result::is_ok),
             action_lock_wait: self.action_lock_wait,
         });
 
@@ -976,7 +1011,9 @@ impl Dashboard {
             }
             DashboardAuthentication::Unauthenticated => static_file_router().merge(protected),
             DashboardAuthentication::Unconfigured => {
-                return Err(Error::Config("dashboard authentication mode is not configured".into()));
+                return Err(Error::Config(
+                    "dashboard authentication mode is not configured; call basic_auth or allow_unauthenticated".into(),
+                ));
             }
         };
         let router = match request_limits {
@@ -1483,10 +1520,6 @@ async fn serve_dashboard_connection(
         let response_ready = response_ready.clone();
         let handlers = Arc::clone(&handlers);
         async move {
-            if let Some(response) = invalid_request_headers(request.headers()) {
-                response_ready.cancel();
-                return Ok::<_, Infallible>(response);
-            }
             let _executing = ExecutingHandler::enter(handlers);
             let mut request = request.map(axum::body::Body::new);
             request.extensions_mut().insert(ConnectInfo(peer));
@@ -1556,19 +1589,12 @@ fn bad_request_close(message: &'static str) -> Response {
 /// be answered on a connection kept open behind a proxy that may have framed it by the length. No route here takes a
 /// body a client would stream. RFC 9112 §3.2 also requires rejecting requests carrying more than one `Host` header;
 /// hyper appends duplicate `Host` lines instead of refusing them.
-fn invalid_request_headers(headers: &HeaderMap) -> Option<Response> {
-    if headers.contains_key(header::TRANSFER_ENCODING) {
-        return Some(bad_request_close("ambiguous HTTP request framing"));
-    }
-    if headers.get_all(header::HOST).iter().nth(1).is_some() {
-        return Some(bad_request_close("duplicate Host header"));
-    }
-    None
-}
-
 async fn reject_ambiguous_framing(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if let Some(response) = invalid_request_headers(request.headers()) {
-        return response;
+    if request.headers().contains_key(header::TRANSFER_ENCODING) {
+        return bad_request_close("ambiguous HTTP request framing");
+    }
+    if request.headers().get_all(header::HOST).iter().nth(1).is_some() {
+        return bad_request_close("duplicate Host header");
     }
     next.run(request).await
 }
@@ -1696,6 +1722,7 @@ mod dashboard_server_tests {
                 async { "OK" }
             }),
         );
+        let router = router.layer(axum::middleware::from_fn(reject_ambiguous_framing));
         let (ready, _) = tokio::sync::watch::channel(None);
         let bound = DashboardBoundServer {
             bind: address,
@@ -1748,8 +1775,6 @@ pub(crate) async fn wait_for_dashboard_exit(dashboard: &mut Option<DashboardRunt
 fn dashboard_task_result(result: Result<std::io::Result<()>, tokio::task::JoinError>) -> Result<(), Error> {
     match result {
         Ok(Ok(())) => Ok(()),
-        // Axum 0.8 handles accept errors internally, but retain the typed
-        // mapping in case a future server implementation returns one.
         Ok(Err(error)) => Err(Error::Dashboard(error)),
         Err(error) => Err(Error::Dashboard(std::io::Error::other(error))),
     }
@@ -1757,70 +1782,75 @@ fn dashboard_task_result(result: Result<std::io::Result<()>, tokio::task::JoinEr
 
 // Dashboard API
 
+// The dashboard shows an API error as it is worded, so these are written for the operator reading the page.
+const JOB_GONE: &str = "This job no longer exists. It was deleted, or its retention period ended.";
+const INTERNAL_ERROR: &str = "Something went wrong on the dashboard server. Its log has the details.";
+// Also sent when a request ran out of time without reaching the database: waiting for its turn, or still uploading.
+const TIMED_OUT: &str = "The request took too long, possibly because the database is busy. Try again in a moment.";
+
 const MAX_PAGE_SIZE: i64 = 100;
 const JOB_NAME_SUGGESTION_LIMIT: i64 = 20;
 
-/// API failure: infrastructure errors become 500s, malformed requests 400s,
-/// lookups 404s, rejected state-changing requests 403s, throttled requests
-/// 429s, and a shared round that could not answer in time a 503, as does an
-/// action whose job stayed locked by another transaction until its deadline.
+/// The status and message an API error is answered with.
+type ErrorAnswer = (StatusCode, &'static str);
+
+/// API failure: malformed requests become 400s, lookups 404s, rejected
+/// state-changing requests 403s, throttled requests 429s, and a shared round
+/// that could not answer in time a 503, as does an action whose job stayed
+/// locked by another transaction until its deadline. Infrastructure errors are
+/// answered by [`infrastructure_answer`].
 pub(crate) enum DashboardApiError {
     BadRequest(&'static str),
     NotFound(&'static str),
     Forbidden(&'static str),
     TooManyRequests(&'static str),
     Unavailable(&'static str),
-    /// A shared [`RoundCache`] round failed. The round logged its own error —
-    /// once, rather than once per caller riding it — so this only renders the
-    /// same 500 an unshared query would have produced.
-    RoundFailed,
+    /// A shared [`RoundCache`] round failed, with the [`infrastructure_answer`] an unshared query would have given.
+    /// The round logged its own error, once rather than once per caller riding it.
+    RoundFailed(ErrorAnswer),
     Internal(Error),
 }
 
 impl From<Error> for DashboardApiError {
     fn from(error: Error) -> Self {
-        match error {
-            Error::JobNotFound(_) => DashboardApiError::NotFound("job not found"),
-            other => DashboardApiError::Internal(other),
+        DashboardApiError::Internal(error)
+    }
+}
+
+/// How the API answers an infrastructure error. Only [`INTERNAL_ERROR`] sends the operator to the log, so only an error
+/// answered with a 500 is logged.
+fn infrastructure_answer(error: &Error) -> ErrorAnswer {
+    match error {
+        Error::WaitTimeout => (StatusCode::GATEWAY_TIMEOUT, TIMED_OUT),
+        error if is_lock_refusal(error) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "The database is locked by another transaction. Try again in a moment.")
         }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR),
     }
 }
 
 impl IntoResponse for DashboardApiError {
     fn into_response(self) -> Response {
-        match self {
-            DashboardApiError::BadRequest(what) => {
-                (StatusCode::BAD_REQUEST, Json(json!({ "error": what }))).into_response()
-            }
-            DashboardApiError::NotFound(what) => {
-                (StatusCode::NOT_FOUND, Json(json!({ "error": what }))).into_response()
-            }
-            DashboardApiError::Forbidden(what) => {
-                (StatusCode::FORBIDDEN, Json(json!({ "error": what }))).into_response()
-            }
-            DashboardApiError::TooManyRequests(what) => {
-                (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")], Json(json!({ "error": what })))
-                    .into_response()
-            }
-            DashboardApiError::Unavailable(what) => {
-                (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], Json(json!({ "error": what })))
-                    .into_response()
-            }
-            DashboardApiError::RoundFailed => {
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal server error" }))).into_response()
-            }
-            DashboardApiError::Internal(Error::WaitTimeout) => {
-                (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": "dashboard request timed out" }))).into_response()
-            }
-            DashboardApiError::Internal(error) if is_lock_refusal(&error) => {
-                DashboardApiError::Unavailable("the database is locked by another transaction; try again")
-                    .into_response()
-            }
+        let (status, what) = match self {
+            DashboardApiError::BadRequest(what) => (StatusCode::BAD_REQUEST, what),
+            DashboardApiError::NotFound(what) => (StatusCode::NOT_FOUND, what),
+            DashboardApiError::Forbidden(what) => (StatusCode::FORBIDDEN, what),
+            DashboardApiError::TooManyRequests(what) => (StatusCode::TOO_MANY_REQUESTS, what),
+            DashboardApiError::Unavailable(what) => (StatusCode::SERVICE_UNAVAILABLE, what),
+            DashboardApiError::RoundFailed(answer) => answer,
             DashboardApiError::Internal(error) => {
-                tracing::error!(%error, "dashboard api error");
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal server error" }))).into_response()
+                let answer = infrastructure_answer(&error);
+                if answer.0 == StatusCode::INTERNAL_SERVER_ERROR {
+                    tracing::error!(%error, "dashboard api error");
+                }
+                answer
             }
+        };
+        let mut response = (status, Json(json!({ "error": what }))).into_response();
+        if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) {
+            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         }
+        response
     }
 }
 
@@ -1962,8 +1992,10 @@ async fn require_allowed_host(
     let authority_allowed =
         request.uri().authority().is_none_or(|authority| is_allowed_host(authority.as_str(), &allowed_hosts));
     if !hosts_allowed || !authority_allowed {
-        return DashboardApiError::Forbidden("this host name is not allowed; list it with Dashboard::allowed_hosts")
-            .into_response();
+        return DashboardApiError::Forbidden(
+            "This host name is not allowed. Add it with Dashboard::allowed_hosts, then restart the application.",
+        )
+        .into_response();
     }
     next.run(request).await
 }
@@ -2003,7 +2035,7 @@ fn queue_of(state: &DashboardState, name: &str) -> Result<Queue, DashboardApiErr
         .iter()
         .find(|queue| queue.name() == name)
         .cloned()
-        .ok_or(DashboardApiError::NotFound("queue not found"))
+        .ok_or(DashboardApiError::NotFound("This dashboard has no queue with that name."))
 }
 
 pub(crate) async fn health(State(state): State<Arc<DashboardState>>) -> Response {
@@ -2053,19 +2085,13 @@ pub(crate) async fn health(State(state): State<Arc<DashboardState>>) -> Response
         })
         .await;
     match probed {
-        Some(healthy) => health_response(healthy, degraded),
+        Some(true) if degraded => (StatusCode::OK, "DEGRADED").into_response(),
+        Some(true) => (StatusCode::OK, "OK").into_response(),
+        Some(false) => (StatusCode::INTERNAL_SERVER_ERROR, "unhealthy").into_response(),
         // A round that has not answered inside `ROUND_WAIT_TIMEOUT` is a
         // database this dashboard cannot reach *yet*, which is not the same
         // claim as `unhealthy` — and an orchestrator can retry a 503.
         None => (StatusCode::SERVICE_UNAVAILABLE, "unavailable").into_response(),
-    }
-}
-
-fn health_response(healthy: bool, degraded: bool) -> Response {
-    if healthy {
-        if degraded { (StatusCode::OK, "DEGRADED").into_response() } else { (StatusCode::OK, "OK").into_response() }
-    } else {
-        (StatusCode::INTERNAL_SERVER_ERROR, "unhealthy").into_response()
     }
 }
 
@@ -2075,14 +2101,14 @@ pub(crate) async fn list_queues(State(state): State<Arc<DashboardState>>) -> Res
     // leave the next one to pay for the round again.
     let signals = state.queue_signals.get(|| queue_signals_round(state.queues.clone())).await;
     match signals {
-        Some(Some(queues)) => Ok(Json(json!({ "queues": queues })).into_response()),
-        Some(None) => Err(DashboardApiError::RoundFailed),
-        None => Err(DashboardApiError::Unavailable("queue signals unavailable")),
+        Some(Ok(queues)) => Ok(Json(json!({ "queues": queues })).into_response()),
+        Some(Err(answer)) => Err(DashboardApiError::RoundFailed(answer)),
+        None => Err(DashboardApiError::Unavailable("The database took too long to report on the queues.")),
     }
 }
 
 /// One `/api/queues` fan-out: the per-queue signal query for every configured
-/// queue, or `None` if any of them failed.
+/// queue, or how to answer the first of them that failed.
 ///
 /// Spawned up front so the queries overlap, then awaited in order: the response
 /// follows the configured queue order without an index-tagged result set to
@@ -2094,10 +2120,11 @@ pub(crate) async fn list_queues(State(state): State<Arc<DashboardState>>) -> Res
 /// rather than cancelling, so every still-running sibling kept a pooled
 /// connection long after the round it belonged to had already answered —
 /// against the pool the worker dequeues, heartbeats and finalizes with.
-async fn queue_signals_round(queues: Vec<Queue>) -> Option<Vec<DashboardQueueSignals>> {
+async fn queue_signals_round(queues: Vec<Queue>) -> Result<Vec<DashboardQueueSignals>, ErrorAnswer> {
     let deadline = tokio::time::Instant::now() + ROUND_TIMEOUT;
     let tasks: Vec<_> = queues
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|queue| {
             tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 queue.database().dashboard_signals(Some(deadline)).await
@@ -2105,18 +2132,21 @@ async fn queue_signals_round(queues: Vec<Queue>) -> Option<Vec<DashboardQueueSig
         })
         .collect();
     let mut signals = Vec::with_capacity(tasks.len());
-    for task in tasks {
+    for (queue, task) in queues.iter().zip(tasks) {
         match task.await.map_err(Error::from).and_then(|signals| signals) {
             Ok(queue) => signals.push(queue),
             // Logged here, once per round, rather than once per waiter: every
             // caller riding this round reports the same failure.
             Err(error) => {
-                tracing::error!(%error, "dashboard api error");
-                return None;
+                let answer = infrastructure_answer(&error);
+                if answer.0 == StatusCode::INTERNAL_SERVER_ERROR {
+                    tracing::error!(queue = %queue.name(), %error, "dashboard api error");
+                }
+                return Err(answer);
             }
         }
     }
-    Some(signals)
+    Ok(signals)
 }
 
 #[derive(serde::Deserialize)]
@@ -2328,7 +2358,7 @@ pub(crate) async fn worker_detail(
         .database()
         .dashboard_worker(id, state.action_deadline(deadline))
         .await?
-        .ok_or(DashboardApiError::NotFound("worker not found"))?;
+        .ok_or(DashboardApiError::NotFound("This worker is no longer running."))?;
     Ok(Json(json!({ "worker": worker })).into_response())
 }
 
@@ -2342,7 +2372,7 @@ pub(crate) async fn job_detail(
         .database()
         .dashboard_job(id, state.action_deadline(deadline))
         .await?
-        .ok_or(DashboardApiError::NotFound("job not found"))?;
+        .ok_or(DashboardApiError::NotFound(JOB_GONE))?;
     Ok(Json(json!({ "job": job })).into_response())
 }
 
@@ -2356,7 +2386,9 @@ pub(crate) async fn retry_job(
     let deadline = state.action_deadline(deadline);
     let queue = queue_of(&state, &name)?;
     let job_id = queue.database().retry_job_occurrence_within(id, "retried from dashboard", deadline).await.map_err(
-        |error| action_error(error, "the job or its dedupe key is locked by another transaction; try again"),
+        |error| {
+            action_error(error, "The job or its dedupe key is locked by another transaction. Try again in a moment.")
+        },
     )?;
     if job_id.is_none() {
         require_job(&queue, id, deadline).await?;
@@ -2377,7 +2409,7 @@ pub(crate) async fn abort_job(
         .database()
         .abort_within(id, "aborted from dashboard", deadline)
         .await
-        .map_err(|error| action_error(error, "the job is locked by another transaction; try again"))?;
+        .map_err(|error| action_error(error, "The job is locked by another transaction. Try again in a moment."))?;
     if !aborted {
         require_job(&queue, id, deadline).await?;
     }
@@ -2388,12 +2420,10 @@ pub(crate) async fn abort_job(
 /// click — as the `404` a read of it gets. A `false` there read as a refusal on account of the job's state, which the
 /// page then explained with causes that could not apply to a job that is gone.
 async fn require_job(queue: &Queue, id: Uuid, deadline: Option<tokio::time::Instant>) -> Result<(), DashboardApiError> {
-    let exists = queue
-        .database()
-        .dashboard_job_exists(id, deadline)
-        .await
-        .map_err(|error| action_error(error, "the jobs table is locked by another transaction; try again"))?;
-    if exists { Ok(()) } else { Err(DashboardApiError::NotFound("job not found")) }
+    let exists = queue.database().dashboard_job_exists(id, deadline).await.map_err(|error| {
+        action_error(error, "The jobs table is locked by another transaction. Try again in a moment.")
+    })?;
+    if exists { Ok(()) } else { Err(DashboardApiError::NotFound(JOB_GONE)) }
 }
 
 /// What an action answers when the bound [`ActionDeadline`] puts on its lock waits ended it, which leaves the job
@@ -2405,7 +2435,7 @@ fn action_error(error: Error, locked: &'static str) -> DashboardApiError {
         return DashboardApiError::Unavailable(locked);
     }
     match error {
-        Error::WaitTimeout => DashboardApiError::Unavailable("dashboard request timed out"),
+        Error::WaitTimeout => DashboardApiError::Unavailable(TIMED_OUT),
         error => DashboardApiError::from(error),
     }
 }
@@ -2522,19 +2552,6 @@ static PUBLIC_FILES_VERSION: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-fn render_login(root: &str, error: &str) -> String {
-    let root = html_attr_escape(root);
-    let error = html_attr_escape(error);
-    render_template(
-        DASHBOARD.get_file("login.html").and_then(|file| file.contents_utf8()).unwrap_or_default(),
-        &[
-            ("root", root.as_str()),
-            ("error", error.as_str()),
-            ("version", PUBLIC_FILES_VERSION.as_str()),
-        ],
-    )
-}
-
 fn validate_mount_path(path: &str) -> Result<(), Error> {
     let valid_characters =
         path.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~'));
@@ -2565,19 +2582,9 @@ async fn enforce_request_limits(
         request.extensions_mut().insert(deadline);
     }
     let run = async {
-        let permit = match limits.requests.acquire().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": "dashboard request limiter is unavailable" })),
-                )
-                    .into_response();
-            }
-        };
-        let response = next.run(request).await;
-        drop(permit);
-        response
+        // The semaphore is never closed.
+        let _permit = limits.requests.acquire().await;
+        next.run(request).await
     };
     match tokio::time::timeout(limits.timeout, run).await {
         Ok(response) => response,
@@ -2822,7 +2829,7 @@ const MAX_AUTH_NETWORKS: usize = 256;
 /// How often failed and refused credential checks are reported in the log, counted across every client (see
 /// [`AuthThrottle::record_failure`]): the first at once, then at most one report a minute, however many clients.
 const AUTH_THROTTLE_LOG_INTERVAL: Duration = Duration::from_secs(60);
-const AUTH_SATURATED_MESSAGE: &str = "too many authentication attempts";
+const AUTH_SATURATED_MESSAGE: &str = "Too many attempts. Try again shortly.";
 
 enum CredentialCheck {
     Accepted(Uuid),
@@ -3412,10 +3419,10 @@ impl DashboardAuthState {
     /// Warns once when this dashboard's requests cannot be told apart.
     ///
     /// [`AuthClient::Any`] is the fallback for a request carrying no peer, and
-    /// it collapses every client in the world into one throttle bucket: the
-    /// module header's own `app.nest("/admin", ...router()?)` recipe served
-    /// with a plain `axum::serve(listener, app)` — the default — produces
-    /// exactly that. Sixteen wrong Basic guesses plus ten a second from
+    /// it collapses every client in the world into one throttle bucket: a
+    /// router nested in an application that is served with a plain
+    /// `axum::serve(listener, app)`, without connect info, produces exactly
+    /// that. Sixteen wrong Basic guesses plus ten a second from
     /// anywhere then hold the interactive bucket at zero, and the operator's
     /// *correct* password is answered `429` for as long as the flood runs, with
     /// `trusted_proxy_hops` unable to help. The behaviour is documented on
@@ -3620,19 +3627,34 @@ impl DashboardAuthState {
     }
 
     fn login_html(&self, error: &str) -> String {
-        render_login(&self.root, error)
-    }
-
-    fn home_path(&self) -> String {
-        if self.root.is_empty() { "/".to_string() } else { self.root.clone() }
+        let root = html_attr_escape(&self.root);
+        let error = html_attr_escape(error);
+        render_template(
+            DASHBOARD.get_file("login.html").and_then(|file| file.contents_utf8()).unwrap_or_default(),
+            &[
+                ("root", root.as_str()),
+                ("error", error.as_str()),
+                ("version", PUBLIC_FILES_VERSION.as_str()),
+            ],
+        )
     }
 
     fn login_path(&self) -> String {
         format!("{}/login", self.root)
     }
 
-    fn cookie_path(&self) -> &str {
+    fn home_path(&self) -> &str {
         if self.root.is_empty() { "/" } else { &self.root }
+    }
+
+    /// The `Set-Cookie` value that has a browser hold `token` for `max_age` seconds; none at all drops the cookie.
+    fn session_cookie(&self, token: &str, max_age: u64) -> String {
+        let secure = if self.secure_cookies { "; Secure" } else { "" };
+        format!(
+            "{}={token}; Path={}{secure}; HttpOnly; SameSite=Strict; Max-Age={max_age}",
+            self.session_cookie_name,
+            self.home_path()
+        )
     }
 }
 
@@ -3732,7 +3754,7 @@ async fn login(
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "1")],
-                Html(auth.login_html("Too many attempts. Try again shortly.")),
+                Html(auth.login_html(AUTH_SATURATED_MESSAGE)),
             )
                 .into_response();
         }
@@ -3747,10 +3769,7 @@ async fn login(
         }
     };
     tracing::info!(client = ?client, "dashboard sign-in");
-    redirect_response(
-        &auth.home_path(),
-        Some(&session_cookie(&auth.session_cookie_name, &token, auth.secure_cookies, auth.cookie_path())),
-    )
+    redirect_response(auth.home_path(), Some(&auth.session_cookie(&token, SESSION_TTL.as_secs())))
 }
 
 async fn change_password(
@@ -3765,15 +3784,15 @@ async fn change_password(
     // rule stated in characters. The maximum below stays a byte bound: it is a
     // size guard on what the process stores, not a policy.
     if change.new_password.chars().count() < 8 {
-        return Err(DashboardApiError::BadRequest("new password must be at least 8 characters"));
+        return Err(DashboardApiError::BadRequest("The new password must be at least 8 characters long."));
     }
     if change.new_password.len() > MAX_CREDENTIAL_BYTES {
-        return Err(DashboardApiError::BadRequest("new password is too long"));
+        return Err(DashboardApiError::BadRequest("The new password is too long."));
     }
     let credential_revision = match auth.check_credentials(client, &auth.username, &change.current_password) {
         CredentialCheck::Accepted(revision) => revision,
         CredentialCheck::Rejected => {
-            return Err(DashboardApiError::Forbidden("current password is incorrect"));
+            return Err(DashboardApiError::Forbidden("The current password is incorrect."));
         }
         CredentialCheck::Saturated => {
             return Err(DashboardApiError::TooManyRequests(AUTH_SATURATED_MESSAGE));
@@ -3789,13 +3808,8 @@ async fn change_password(
                 // `SESSION_TTL` here left the browser holding a credential the
                 // server had already forgotten — up to a whole TTL longer than
                 // the rotation intends.
-                let cookie = session_cookie_attributes(
-                    &format!("{}={token}", auth.session_cookie_name),
-                    auth.secure_cookies,
-                    auth.cookie_path(),
-                    Some(expires_at.saturating_duration_since(tokio::time::Instant::now()).as_secs()),
-                );
-                let Ok(cookie) = HeaderValue::from_str(&cookie) else {
+                let max_age = expires_at.saturating_duration_since(tokio::time::Instant::now()).as_secs();
+                let Ok(cookie) = HeaderValue::from_str(&auth.session_cookie(&token, max_age)) else {
                     tracing::error!("invalid dashboard session cookie");
                     return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 };
@@ -3803,7 +3817,7 @@ async fn change_password(
             }
             Ok(response)
         }
-        PasswordRotation::StaleCredentials => Err(DashboardApiError::Forbidden("current password is incorrect")),
+        PasswordRotation::StaleCredentials => Err(DashboardApiError::Forbidden("The current password is incorrect.")),
         PasswordRotation::Unavailable => Err(DashboardApiError::Internal(Error::Dashboard(std::io::Error::other(
             "dashboard authentication state unavailable",
         )))),
@@ -3817,13 +3831,7 @@ async fn logout(
     require_action_header(&headers)?;
     auth.remove_session(&headers);
     let mut response = Json(json!({ "logged_out": true })).into_response();
-    let clear_cookie = session_cookie_attributes(
-        &format!("{}=", auth.session_cookie_name),
-        auth.secure_cookies,
-        auth.cookie_path(),
-        Some(0),
-    );
-    let Ok(clear_cookie) = HeaderValue::from_str(&clear_cookie) else {
+    let Ok(clear_cookie) = HeaderValue::from_str(&auth.session_cookie("", 0)) else {
         tracing::error!("invalid dashboard session cookie name");
         return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
     };
@@ -3876,16 +3884,6 @@ fn session_tokens<'a>(headers: &'a HeaderMap, cookie_name: &'a str) -> impl Iter
 
 fn random_session_token() -> String {
     rand::random::<[u8; 32]>().iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn session_cookie(cookie_name: &str, token: &str, secure: bool, path: &str) -> String {
-    session_cookie_attributes(&format!("{cookie_name}={token}"), secure, path, Some(SESSION_TTL.as_secs()))
-}
-
-fn session_cookie_attributes(value: &str, secure: bool, path: &str, max_age: Option<u64>) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-    let max_age = max_age.map(|seconds| format!("; Max-Age={seconds}")).unwrap_or_default();
-    format!("{value}; Path={path}{secure}; HttpOnly; SameSite=Strict{max_age}")
 }
 
 fn redirect_response(location: &str, cookie: Option<&str>) -> Response {
@@ -4009,17 +4007,18 @@ mod dashboard_auth_tests {
 
     #[test]
     fn test_session_cookie_security_is_configurable() {
-        let secure = session_cookie("cookie", "token", true, "/");
-        assert!(secure.contains("; Secure;"));
-        let plain_http = session_cookie("cookie", "token", false, "/");
-        assert!(!plain_http.contains("; Secure;"));
-        assert!(plain_http.contains("; HttpOnly; SameSite=Strict;"));
+        let cookie = |secure| {
+            DashboardAuthState::new("admin".into(), "password".into(), String::new(), secure, 0)
+                .session_cookie("token", 60)
+        };
+        assert!(cookie(true).ends_with("=token; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=60"));
+        assert!(cookie(false).ends_with("=token; Path=/; HttpOnly; SameSite=Strict; Max-Age=60"));
     }
 
     #[test]
     fn test_session_cookie_uses_configured_path() {
-        let cookie = session_cookie("cookie", "token", true, "/admin");
-        assert!(cookie.contains("; Path=/admin;"));
+        let auth = DashboardAuthState::new("admin".into(), "password".into(), "/admin".into(), true, 0);
+        assert!(auth.session_cookie("token", 60).contains("; Path=/admin;"));
     }
 
     #[test]
@@ -4208,6 +4207,17 @@ mod dashboard_auth_tests {
         // A `Host` header still decides when there is one.
         headers.insert(header::HOST, HeaderValue::from_static("dash.example"));
         assert!(is_cross_site_post(&headers, &origin_form));
+
+        // The post is its own only when every authority it names is the origin's.
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://dash.example"));
+        assert!(!is_cross_site_post(&headers, &h2));
+        headers.insert(header::HOST, HeaderValue::from_static("evil.example"));
+        assert!(is_cross_site_post(&headers, &h2), "a Host that contradicts the request target was ignored");
+        headers.insert(header::HOST, HeaderValue::from_static("dash.example"));
+        headers.append(header::HOST, HeaderValue::from_static("dash.example"));
+        assert!(is_cross_site_post(&headers, &origin_form), "one of two Host headers was believed");
+        headers.insert(header::HOST, HeaderValue::from_bytes(b"dash.example\xff").unwrap());
+        assert!(is_cross_site_post(&headers, &origin_form), "an unreadable Host was let through");
     }
 
     #[test]
@@ -4383,15 +4393,20 @@ mod dashboard_auth_tests {
         // An idle client accumulates at most a full burst, however long it waited, and a refund never pushes it past
         // that ceiling either: two refunds against one spend from a full bucket leave it full, not over. (A refund
         // alone lands on the stored count, which only a spend refills, so refunding the empty bucket above would prove
-        // nothing.)
-        tokio::time::advance(AUTH_ATTEMPT_REFILL * (AUTH_ATTEMPT_BURST + 10)).await;
-        assert!(throttle.spend(key));
-        throttle.refund(key);
-        throttle.refund(key);
-        for _ in 0..AUTH_ATTEMPT_BURST {
-            assert!(throttle.spend(key));
+        // nothing.) The round without refunds is what shows the first: a refund applies the ceiling itself.
+        for refunds in [0, 2] {
+            tokio::time::advance(AUTH_ATTEMPT_REFILL * (AUTH_ATTEMPT_BURST + 10)).await;
+            if refunds > 0 {
+                assert!(throttle.spend(key));
+            }
+            for _ in 0..refunds {
+                throttle.refund(key);
+            }
+            for _ in 0..AUTH_ATTEMPT_BURST {
+                assert!(throttle.spend(key));
+            }
+            assert!(!throttle.spend(key), "{refunds} refunds");
         }
-        assert!(!throttle.spend(key));
     }
 
     /// Tracking a bucket per client cannot become a way to make this process
@@ -4928,9 +4943,13 @@ pub(crate) struct DashboardQueueSignals {
 
 /// The queue-signal poll, which every open dashboard runs every 5s per queue.
 ///
+/// Every dashboard read asks for a custom plan
+/// ([`Database::query_with_deadline`](crate::database::Database::query_with_deadline)),
+/// and the statements are also shaped, and tested, to keep to their indexes
+/// under a *generic* one, where the planner knows none of the values.
+///
 /// The `execution` arm is a single `max()` over `jobs_active_idx` rather than
-/// the pair of `EXISTS` probes it reads like. sqlx prepares every statement, so
-/// PostgreSQL switches to a *generic* plan whose estimate for
+/// the pair of `EXISTS` probes it reads like. A generic plan's estimate for
 /// `queue = $1 AND status = 'running'` is the table-wide frequency of `running`
 /// spread over the average queue: when `running` rows are common elsewhere but
 /// absent here, an early-exit sequential scan looks cheap and reads every
@@ -5002,9 +5021,8 @@ pub(crate) const DASHBOARD_SIGNALS_SQL: &str = concat!(
 ///
 /// The `ORDER BY` is load-bearing and has to sit *outside* the existence test,
 /// which strips it. `EXISTS (SELECT 1 ... WHERE queue = $1 LIMIT 1)` gives the
-/// planner no ordering to satisfy, so under the generic plan sqlx's prepared
-/// statement settles into, an early-exit sequential scan costed against
-/// average-rows-per-queue wins — and for a queue whose rows are not near the
+/// planner no ordering to satisfy, so under a generic plan an early-exit
+/// sequential scan costed against average-rows-per-queue wins — and for a queue whose rows are not near the
 /// front of the heap it then reads the whole table. `/health` is deliberately
 /// unauthenticated: [`RoundCache`] bounds how often this
 /// runs, not what one run costs, and the cost is otherwise linear in retained
@@ -5047,8 +5065,8 @@ pub(crate) const HEALTH_PROBE_SQL: &str = r#"
 /// distinct name once and stops at the first name past the prefix — or after
 /// `$5` of them.
 ///
-/// Two details are what keep the index under the *generic* plan sqlx's prepared
-/// statements settle into, which is where the previous shape lost it:
+/// Two details are what keep the index under a *generic* plan, which is where
+/// the previous shape lost it:
 ///
 /// * `~>=~`/`~>~` are the `text_pattern_ops` comparisons the index is built on,
 ///   and they take a parameter as an index condition. `starts_with` (and `^@`,
@@ -5116,8 +5134,7 @@ pub(crate) const JOB_NAME_TYPEAHEAD_SQL: &str = r#"
 /// The row lookup is a correlated `LATERAL`, and its `LIMIT 1` is what keeps it
 /// one: a subquery the planner can flatten is flattened straight back into
 /// `JOIN pgqueue.jobs ON jobs.id = keys.id`, which is the shape this replaces.
-/// As a join it was costed against `LIMIT $6` — and a generic plan, which is
-/// what sqlx's prepared statements settle into, estimates a parameterized
+/// As a join it was costed against `LIMIT $6` — and a generic plan estimates a parameterized
 /// `LIMIT` at 10% of its input rather than the 51 rows a page returns. That is
 /// past the point where a hash join whose probe side is a bare
 /// `Seq Scan on jobs` out-costs one `jobs_pkey` descent per row. Measured on
@@ -5190,7 +5207,7 @@ pub(crate) const JOB_PAGE_SQL: &str = job_page_sql!("", "", "$4", "$5", "$6");
 /// A separate statement because the filter cannot
 /// be optional *inside* one. `(p_name IS NULL OR j.name = p_name)` only becomes
 /// an index condition if the planner folds the parameter into a constant, and
-/// the generic plan sqlx's prepared statements settle into never does. Measured
+/// a generic plan never does. Measured
 /// on PostgreSQL 18.4 over 350,000 retained rows, this page across all six
 /// statuses under `force_generic_plan`: as one function it was an
 /// `Index Scan using jobs_dashboard_status_page_idx` with
@@ -5199,11 +5216,9 @@ pub(crate) const JOB_PAGE_SQL: &str = job_page_sql!("", "", "$4", "$5", "$6");
 /// [`JobRetention::Forever`](crate::JobRetention::Forever), on the pool the
 /// worker dequeues and finalizes with. Split, the name is in the Index Cond of
 /// an `Index Only Scan using jobs_dashboard_name_page_idx`: 374 buffers and
-/// 0.9 ms. `plan_cache_mode = auto` kept the fast path only because the custom
-/// plan happened to cost less; `force_generic_plan` — a common cure for
-/// planning overhead — lost it.
+/// 0.9 ms. `job_page_keys_sql!` explains the one-element array.
 pub(crate) const JOB_PAGE_BY_NAME_SQL: &str =
-    job_page_sql!("AND j.name BETWEEN $4 AND $4", "j.name, ", "$5", "$6", "$7");
+    job_page_sql!("AND j.name = ANY(ARRAY[$4])", "j.name, ", "$5", "$6", "$7");
 
 impl Database {
     pub(crate) async fn dashboard_jobs_page(
@@ -5215,12 +5230,6 @@ impl Database {
         limit: i64,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<DashboardJobSummaryRow>, Error> {
-        if statuses.is_empty() {
-            return Err(Error::Config("dashboard jobs page requires at least one status".into()));
-        }
-        if limit <= 0 {
-            return Err(Error::Config("dashboard jobs page limit must be greater than zero".into()));
-        }
         let statuses = statuses.iter().map(|status| status.as_str().to_owned()).collect::<Vec<_>>();
         let (cursor_time, cursor_id) = cursor.unzip();
         // The filter picks the statement rather than a parameter within one, so
@@ -5270,10 +5279,12 @@ impl Database {
         id: Uuid,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, Error> {
-        let query =
-            sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pgqueue.jobs WHERE id = $1 AND queue = $2)")
-                .bind(id)
-                .bind(self.name());
+        let query = sqlx::query_scalar::<_, bool>(
+            // Spelled so that only `id` can reach an index; see `FINISH_GUARDED_SQL`.
+            "SELECT EXISTS (SELECT 1 FROM pgqueue.jobs WHERE id = $1 AND queue IS NOT DISTINCT FROM $2)",
+        )
+        .bind(id)
+        .bind(self.name());
         self.query_with_deadline(deadline, async move |conn| query.fetch_one(conn).await).await
     }
 
@@ -5335,7 +5346,8 @@ impl Database {
                     COALESCE(completed_at, enqueued_at)
                 ) AS updated_at
             FROM pgqueue.jobs
-            WHERE id = $1 AND queue = $2
+            -- Spelled so that only `id` can reach an index; see `FINISH_GUARDED_SQL`.
+            WHERE id = $1 AND queue IS NOT DISTINCT FROM $2
             "#,
         )
         .bind(id)
@@ -5366,9 +5378,6 @@ impl Database {
         limit: i64,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<DashboardWorkerRow>, Error> {
-        if limit <= 0 {
-            return Err(Error::Config("dashboard workers page limit must be greater than zero".into()));
-        }
         let (cursor_time, cursor_id) = cursor.unzip();
         // Cap documents from SQL writers at the same limit as job bodies. See `MAX_BODY_CHARS`.
         let query = sqlx::query_as::<_, DashboardWorkerRecord>(crate::database::DASHBOARD_WORKERS_PAGE_SQL)

@@ -7,6 +7,11 @@
    ever markers. Ratios below are against the worst surface each is drawn on:
    Pico's card background and `--pgj-table-header`. */
 :root {
+  /* The corners of every box and control, except the dialog and sign-in cards, which are larger, and the items inside a
+     menu, which are smaller to follow its corners. Pico's own controls take it too, but its search inputs redefine
+     Pico's variable, so the rules here use this one. */
+  --pgj-radius: 0.35rem;
+  --pico-border-radius: var(--pgj-radius);
   --pgj-status-good: #067806;      /* 5.68:1 on #fff */
   --pgj-status-serious: #ec835a;
   --pgj-status-critical: #c62828;  /* 5.62:1 on #fff, 5.13:1 on #f1f5f9 */
@@ -68,7 +73,7 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
 .breadcrumbs li:last-child { flex: 1 1 auto; overflow: hidden; }
 .breadcrumbs li + li::before { flex: 0 0 auto; margin: 0 0.2rem; color: var(--pico-muted-color); content: "\203a"; font-size: 1.15rem; line-height: 1; }
 .breadcrumbs li > a, .breadcrumbs li > span { margin: 0; }
-.breadcrumbs a, .breadcrumbs [aria-current="page"] { display: block; padding: 0.4rem 0.55rem; border-radius: 0.25rem; color: var(--pico-color); text-decoration: none; }
+.breadcrumbs a, .breadcrumbs [aria-current="page"] { display: block; padding: 0.4rem 0.55rem; border-radius: var(--pgj-radius); color: var(--pico-color); text-decoration: none; }
 .breadcrumbs li:last-child > * { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
 /* A step between the wordmark and the current page — a long queue name on a job's page — gives way before the current
    crumb, cut short with an ellipsis, so the page's own name stays whole for as long as there is room for it. The step
@@ -103,16 +108,16 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
    current crumb before it gave up any of its own. The auto margin moves it to the right edge. */
 .nav-context { display: flex; max-width: max-content; flex: 1 1 0; align-items: center; gap: 0.45rem; margin-left: auto; padding-left: 1rem; border-left: 1px solid var(--pgj-table-border); color: var(--pico-muted-color); font-size: 0.72rem; white-space: nowrap; }
 .account-menu { position: relative; height: 2rem; margin: 0; }
-.account-menu > summary { display: inline-flex; height: 2rem; align-items: center; margin: 0; padding: 0.35rem 0.45rem; border-radius: 0.25rem; color: var(--pico-color); cursor: pointer; }
+.account-menu > summary { display: inline-flex; height: 2rem; align-items: center; margin: 0; padding: 0.35rem 0.45rem; border-radius: var(--pgj-radius); color: var(--pico-color); cursor: pointer; }
 .account-menu[open] > summary { margin-bottom: 0; }
 .account-menu > summary::after { flex: 0 0 1rem; float: none; margin-inline-start: 0.35rem; }
 .account-menu > summary:hover, .account-menu > summary:focus-visible { background: var(--pgj-table-header); }
-.account-menu > ul { z-index: 110; position: absolute; top: calc(100% + 0.3rem); right: 0; width: 11rem; margin: 0; padding: 0.25rem; border: 1px solid var(--pgj-table-border); border-radius: 0.35rem; background: var(--pgj-filter-background); box-shadow: var(--pico-box-shadow); color: var(--pgj-filter-text); list-style: none; }
+.account-menu > ul { z-index: 110; position: absolute; top: calc(100% + 0.3rem); right: 0; width: 11rem; margin: 0; padding: 0.25rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pgj-filter-background); box-shadow: var(--pico-box-shadow); color: var(--pgj-filter-text); list-style: none; }
 .account-menu:not([open]) > ul { display: none; }
 /* On the items, not only the list: Pico gives every `ul li` its own square marker, which a list's `list-style: none`
    does not reach, and the menu showed a bullet beside each action. */
 .account-menu > ul li { margin: 0; padding: 0; list-style: none; }
-.account-menu > ul button { width: 100%; margin: 0; padding: 0.45rem 0.55rem; border: 0; border-radius: 0.2rem; background: transparent; box-shadow: none; color: var(--pgj-filter-text); font-size: 0.78rem; text-align: left; }
+.account-menu > ul button { display: flex; width: 100%; align-items: center; gap: 0.45rem; margin: 0; padding: 0.45rem 0.55rem; border: 0; border-radius: 0.2rem; background: transparent; box-shadow: none; color: var(--pgj-filter-text); font-size: 0.78rem; text-align: left; }
 .account-menu > ul button:hover, .account-menu > ul button:focus-visible { background: var(--pgj-table-header); }
 /* The hover background alone is 1.10:1 on the menu, so focus also gets a ring. */
 .account-menu > ul button:focus-visible { outline: 2px solid var(--pico-primary); outline-offset: -2px; }
@@ -123,6 +128,12 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
    could get, so it never gave way to the breadcrumbs. On its own row (see the 760px block) it is capped at the
    header's width, rather than push the account menu off the screen. */
 .refresh-error { display: -webkit-box; min-width: 6rem; max-width: 24rem; overflow: hidden; color: var(--pgj-status-critical); overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 1; }
+/* What an action brings up eases in rather than appearing between two frames. Not the name suggestions, which are drawn
+   again with every keystroke. */
+@keyframes appear { from { opacity: 0; transform: translateY(-0.25rem); } }
+@media (prefers-reduced-motion: no-preference) {
+  .app-dialog[open] > article, .account-menu[open] > ul, .action-message:not([hidden]) { animation: appear 150ms ease-out; }
+}
 /* Every dialog here is this one card: the change-password form and the Abort confirmation. Its border, corners, padding
    and shadow are the sign-in card's (see login.css), so the two cards an operator meets look like one product. */
 .app-dialog article { width: min(28rem, calc(100% - 2rem)); padding: 1.5rem; border: 1px solid var(--pico-muted-border-color); border-radius: 0.55rem; box-shadow: 0 1px 2px rgb(15 23 42 / 5%), 0 10px 24px rgb(15 23 42 / 8%); }
@@ -130,10 +141,9 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
 .app-dialog h2 { margin: 0; font-size: 1rem; }
 .app-dialog p { margin: 0 0 1rem; font-size: 0.8rem; }
 .app-dialog label { font-size: 0.8rem; }
-.app-dialog input { margin-bottom: 0.8rem; }
+.app-dialog input { height: 2.25rem; margin-bottom: 0.8rem; padding-block: 0; }
 .app-dialog .form-error { min-height: 1.25rem; margin: 0 0 0.5rem; color: var(--pgj-status-critical); font-size: 0.78rem; }
 .app-dialog footer { display: flex; justify-content: flex-end; gap: 0.5rem; }
-.app-dialog footer button { width: auto; margin: 0; }
 .page-content { width: 100%; min-width: 0; min-height: 0; padding: 1.25rem 2rem 2rem; overflow: hidden; }
 /* The page a navigation is leaving, still up while the next one's read is out (see markNavigating), and a table whose
    filter, kind or page has changed ahead of its listing (see markListingPending). Dimmed only after a beat, so a read
@@ -147,7 +157,7 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
    With only two declared, an unhidden `.action-message` took the flexible row
    the table needs, collapsed to a single line, and left the table to an
    implicit row starting at the same y -- the message drew on top of the first
-   table rows. `.table-scroll` is placed explicitly so it keeps the flexible
+   table rows. `.table-frame` is placed explicitly so it keeps the flexible
    row (and its scroll box keeps filling the page) whether the message is on
    screen or `display: none`, and on the worker detail, which has no message
    element at all. */
@@ -170,24 +180,24 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
 .status.complete .dot { background: var(--pgj-status-good); }
 .status.failed .dot { background: var(--pgj-status-critical); }
 .status.aborted .dot { background: var(--pgj-status-serious); }
-.signal { display: inline-flex; min-height: 1.65rem; align-items: center; padding: 0.15rem 0.45rem; border: 1px solid var(--pgj-table-border); border-radius: 0.3rem; background: var(--pgj-filter-background); color: var(--pgj-filter-text); font-size: 0.75rem; line-height: 1; white-space: nowrap; }
+.signal { display: inline-flex; min-height: 1.65rem; align-items: center; padding: 0.15rem 0.45rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pgj-filter-background); color: var(--pgj-filter-text); font-size: 0.75rem; line-height: 1; white-space: nowrap; }
 .signal.running { border-color: color-mix(in srgb, var(--pgj-status-running) 35%, var(--pgj-table-border)); background: color-mix(in srgb, var(--pgj-status-running) 8%, var(--pico-background-color)); }
 .signal.complete { border-color: color-mix(in srgb, var(--pgj-status-good) 35%, var(--pgj-table-border)); background: color-mix(in srgb, var(--pgj-status-good) 8%, var(--pico-background-color)); }
 .signal.failed { border-color: color-mix(in srgb, var(--pgj-status-critical) 35%, var(--pgj-table-border)); background: color-mix(in srgb, var(--pgj-status-critical) 8%, var(--pico-background-color)); }
 .signal.aborted { border-color: color-mix(in srgb, var(--pgj-status-serious) 35%, var(--pgj-table-border)); background: color-mix(in srgb, var(--pgj-status-serious) 8%, var(--pico-background-color)); }
 .queue-state .signal { width: 5rem; justify-content: center; }
 
-h2 { margin: 1.4rem 0 0.55rem; font-size: 0.95rem; }
-.page-content > h2:first-child { margin-top: 0; }
-.table-section h2, .jobs-section h2 { margin-top: 0; }
+h2 { margin: 0 0 0.55rem; font-size: 0.95rem; }
+/* The leading icon of an action button. Sized in `em`, so it follows its button's label. */
+.icon { width: 1.15em; height: 1.15em; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .table-scroll { width: 100%; min-width: 0; min-height: 0; margin: 0; overflow: auto; overscroll-behavior: contain; background: var(--pico-background-color); scrollbar-gutter: auto; }
 /* `.table-frame` owns the box's border, and draws it in `::after` on top of the rows rather than as its own
    `border`. A plain border sits *under* the content, so the rounded clip that `overflow: hidden` puts on the sticky
    `thead` background is antialiased right along the border's inner edge, and it washes out the two top corners:
    measured at 0.78px of ink against 1.00px on the straight runs, while the bottom corners kept 0.86px. Painting the
    ring last puts all four corners at the same weight. */
-.table-frame { position: relative; display: grid; min-width: 0; min-height: 0; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; border-radius: 0.35rem; background: var(--pico-background-color); }
-.table-frame::after { z-index: 5; position: absolute; inset: 0; border: 1px solid var(--pgj-table-border); border-radius: 0.35rem; content: ""; pointer-events: none; }
+.table-frame { position: relative; display: grid; min-width: 0; min-height: 0; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; border-radius: var(--pgj-radius); background: var(--pico-background-color); }
+.table-frame::after { z-index: 5; position: absolute; inset: 0; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); content: ""; pointer-events: none; }
 .data-table { width: 100%; margin: 0; border: 0; border-collapse: separate; border-spacing: 0; font-size: 0.875rem; }
 .data-table th, .data-table td { height: 2.75rem; padding: 0.6rem 0.75rem; border: 0; border-bottom: 1px solid var(--pgj-table-row-border); text-align: left; vertical-align: middle; }
 .data-table thead th { position: sticky; top: 0; z-index: 1; height: 2.75rem; background: var(--pgj-table-header); color: var(--pgj-table-header-text); font-size: 0.72rem; font-weight: 650; text-transform: uppercase; }
@@ -218,8 +228,8 @@ h2 { margin: 1.4rem 0 0.55rem; font-size: 0.95rem; }
    button itself: the focused status filter looked like the other five. Each button draws its own instead, below. */
 .segmented { display: inline-flex; height: 2.25rem; margin: 0; box-shadow: none; }
 .segmented button { display: inline-flex; height: 2.25rem; min-height: 2.25rem; align-items: center; justify-content: center; gap: 0.35rem; margin: 0 0 0 -1px; padding: 0 0.6rem; border: 1px solid var(--pgj-table-border); border-radius: 0; background: var(--pgj-filter-background); color: var(--pgj-filter-text); font-size: 0.76rem; line-height: 1; opacity: 1; }
-.segmented button:first-child { margin-left: 0; border-radius: 0.3rem 0 0 0.3rem; }
-.segmented button:last-child { border-radius: 0 0.3rem 0.3rem 0; }
+.segmented button:first-child { margin-left: 0; border-radius: var(--pgj-radius) 0 0 var(--pgj-radius); }
+.segmented button:last-child { border-radius: 0 var(--pgj-radius) var(--pgj-radius) 0; }
 .segmented button[aria-pressed="false"] { background: var(--pgj-filter-background); color: var(--pgj-filter-text); }
 .segmented button[aria-pressed="true"] { z-index: 2; border-width: 1px; border-color: var(--pgj-selected-border); background: var(--pgj-selected-background); color: var(--pgj-selected-text); }
 /* Above the pressed button's z-index, so the ring is drawn over the borders neighbours share. */
@@ -228,12 +238,12 @@ h2 { margin: 1.4rem 0 0.55rem; font-size: 0.95rem; }
    toolbar. */
 .kind-tabs { flex: 0 0 auto; width: auto; }
 .search-filter { min-width: 12rem; flex: 1 1 18rem; }
-.search-field { position: relative; display: flex; width: 100%; border-radius: 0.35rem; }
-.search-field input { width: 100%; height: 2.25rem; min-height: 2.25rem; flex: 1 1 auto; margin: 0; padding-block: 0; padding-inline: 0.3rem !important; border: 1px solid var(--pgj-table-border) !important; border-radius: 0.35rem !important; appearance: none; background-image: none !important; font-size: 0.8rem; text-indent: 0; }
+.search-field { position: relative; display: flex; width: 100%; border-radius: var(--pgj-radius); }
+.search-field input { width: 100%; height: 2.25rem; min-height: 2.25rem; flex: 1 1 auto; margin: 0; padding-block: 0; padding-inline: 0.3rem !important; border: 1px solid var(--pgj-table-border) !important; border-radius: var(--pgj-radius) !important; appearance: none; background-image: none !important; font-size: 0.8rem; text-indent: 0; }
 .search-field input:focus { border-color: var(--pico-primary-border) !important; box-shadow: 0 0 0 var(--pico-outline-width) var(--pico-primary-focus); }
 .search-field input::-webkit-search-decoration { appearance: none; }
 .job-name-search { position: relative; }
-.name-suggestions { display: block; z-index: 100; position: absolute; top: calc(100% + 0.15rem); right: 0; left: 0; max-height: 14rem; margin: 0; overflow-y: auto; padding: 0.25rem; border: 1px solid var(--pgj-table-border); border-radius: 0.35rem; background: var(--pico-background-color); box-shadow: var(--pico-box-shadow); list-style: none; }
+.name-suggestions { display: block; z-index: 100; position: absolute; top: calc(100% + 0.15rem); right: 0; left: 0; max-height: 14rem; margin: 0; overflow-y: auto; padding: 0.25rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pico-background-color); box-shadow: var(--pico-box-shadow); list-style: none; }
 /* Set by app.mjs (placeSuggestionList), which measures the room above and below the search box. A `max-height` query
    used to turn the list up on every short screen, but there the page scrolls, and with the jobs scrolled into view the
    list opened into the page's scrolled-away top, under the header. */
@@ -244,23 +254,21 @@ h2 { margin: 1.4rem 0 0.55rem; font-size: 0.95rem; }
 /* The name the arrow keys are on: its background alone is 1.15:1 against the list, so it also takes an edge in the
    selection border color, 4.10:1 on white and 8.14:1 in dark. */
 .name-suggestions button:focus-visible, .name-suggestions button[aria-selected="true"] { box-shadow: inset 3px 0 0 var(--pgj-selected-border); }
-pre.blob { min-height: 3rem; max-height: 24rem; margin: 0; overflow: auto; padding: 0.75rem; border: 1px solid var(--pgj-table-border); border-radius: 0.35rem; background: var(--pgj-table-header); font-size: 0.76rem; }
+pre.blob { min-height: 3rem; max-height: 24rem; margin: 0; overflow: auto; padding: 0.75rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pgj-table-header); font-size: 0.76rem; }
 /* Not `--pico-muted-color`, which is 3.97:1 on the blob's `--pgj-table-header` in dark: under WCAG AA for this text. */
 pre.blob .truncated { display: block; margin-top: 0.4rem; color: var(--pgj-table-header-text); font-style: italic; }
 td .truncated { color: var(--pico-muted-color); font-style: italic; }
 .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 0.55rem; }
 .detail-heading h2 { min-width: 0; margin: 0; overflow-wrap: anywhere; }
-.detail-heading .actions { margin: 0; }
-.actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-bottom: 0.75rem; }
-.actions button, .app-dialog footer button { display: inline-flex; width: auto; min-height: 0; align-items: center; gap: 0.4rem; margin: 0; padding: 0.4rem 0.8rem; font-size: 0.78rem; line-height: 1.25; }
-.action-message { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.55rem; padding: 0.45rem 0.6rem; border: 1px solid var(--pgj-table-border); border-radius: 0.35rem; background: var(--pgj-table-header); font-size: 0.78rem; }
-.action-message[hidden] { display: none; }
+.actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+.actions button, .app-dialog footer button { display: inline-flex; width: auto; height: 2.25rem; align-items: center; gap: 0.4rem; margin: 0; padding: 0 0.8rem; font-size: 0.78rem; line-height: 1.25; }
+.action-message { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.55rem; padding: 0.45rem 0.6rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pgj-table-header); font-size: 0.78rem; }
 .action-message.error .action-message-text { color: var(--pgj-status-critical); }
-.action-message button { width: auto; min-height: 0; margin: 0; padding: 0.25rem 0.6rem; font-size: 0.74rem; }
+.action-message button { display: inline-flex; width: auto; align-items: center; gap: 0.35rem; min-height: 0; margin: 0; padding: 0.25rem 0.6rem; font-size: 0.74rem; }
 .pager { position: relative; display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 0.75rem; margin: 0; padding: 0.25rem 0.55rem; border-top: 0; background: var(--pgj-table-footer); }
 .pager::before { position: absolute; top: -1px; right: 0; left: 0; height: 1px; background: var(--pgj-table-border); content: ""; pointer-events: none; }
 .pager-controls { display: flex; gap: 0.3rem; }
-.pager button { display: inline-flex; width: auto; min-height: 1.8rem; align-items: center; justify-content: center; margin: 0; padding: 0.2rem 0.55rem; font-size: 0.76rem; }
+.pager button { display: inline-flex; width: auto; min-height: 1.8rem; align-items: center; justify-content: center; gap: 0.3rem; margin: 0; padding: 0.2rem 0.55rem; font-size: 0.76rem; }
 /* A page turn on its way (see the pager in app.mjs), drawn as Pico draws a disabled button. It is not `disabled`, which
    would take the focus of the keyboard paging with it. */
 .pager button[aria-disabled="true"] { opacity: 0.5; pointer-events: none; }
@@ -268,13 +276,13 @@ td .truncated { color: var(--pico-muted-color); font-style: italic; }
    `.pager`'s `--pgj-table-footer` it measured 3.57:1 in dark — under WCAG AA for
    the 10.8px text this is. */
 .pager-summary { color: var(--pgj-table-header-text); font-size: 0.75rem; }
-.status-chip { display: inline-flex; width: auto; min-height: 1.65rem; align-items: center; margin: 0; padding: 0.15rem 0.45rem; border: 1px solid var(--pgj-table-border); border-radius: 0.3rem; background: var(--pgj-filter-background); box-shadow: none; color: var(--pgj-filter-text); font-size: 0.75rem; font-weight: 500; line-height: 1; }
+.status-chip { display: inline-flex; width: auto; min-height: 1.65rem; align-items: center; margin: 0; padding: 0.15rem 0.45rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pgj-filter-background); box-shadow: none; color: var(--pgj-filter-text); font-size: 0.75rem; font-weight: 500; line-height: 1; }
 .status-chip:hover, .status-chip:focus { border-color: var(--pico-primary); background: var(--pgj-table-hover); color: var(--pgj-filter-text); }
 /* `pre-wrap`: a stored error keeps its line breaks, and the common multi-line ones -- an `assert_eq!` panic's
    `left:`/`right:` pair, an error chain printed one cause per line -- ran together into one line without it. */
 .error-banner { color: var(--pgj-status-critical); white-space: pre-wrap; }
 /* The error page's message, in the bordered frame every other surface here uses rather than a Pico card's shadow. */
-article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(--pgj-table-border); border-radius: 0.35rem; background: var(--pico-background-color); box-shadow: none; }
+article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pico-background-color); box-shadow: none; }
 .mono { font-family: var(--pico-font-family-monospace, monospace); font-size: 0.82em; }
 /* Read out, never drawn: the announcer index.html keeps outside #app (see `announce` in app.mjs). */
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); border: 0; white-space: nowrap; }
@@ -290,10 +298,15 @@ article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(-
   .breadcrumbs li:last-child, .breadcrumbs li:nth-child(n + 3):last-child,
   .breadcrumbs li:not(:first-child):not(:last-child) { max-width: none; flex: 0 1 auto; min-width: 0; overflow: hidden; }
   .job-toolbar { align-items: stretch; flex-direction: column; }
-  .segmented { display: grid; height: auto; grid-template-columns: repeat(4, 1fr); }
+  /* The six statuses make two rows of three, rounded at the group's outer corners as the one row is. */
+  .segmented { display: grid; height: auto; grid-template-columns: repeat(3, 1fr); }
   .kind-tabs { grid-template-columns: repeat(2, 1fr); }
-  .segmented button, .segmented button:first-child, .segmented button:last-child { margin: -1px 0 0 -1px; border-radius: 0; }
-  .segmented button:nth-child(4n + 1) { margin-left: 0; }
+  .segmented button { margin-top: -1px; }
+  .filter-group .segmented button:nth-child(3n + 1) { margin-left: 0; }
+  .filter-group .segmented button:nth-child(1) { border-radius: var(--pgj-radius) 0 0 0; }
+  .filter-group .segmented button:nth-child(3) { border-radius: 0 var(--pgj-radius) 0 0; }
+  .filter-group .segmented button:nth-child(4) { border-radius: 0 0 0 var(--pgj-radius); }
+  .filter-group .segmented button:nth-child(6) { border-radius: 0 0 var(--pgj-radius) 0; }
   .search-filter { width: 100%; height: 2.25rem; min-width: 0; flex: none; }
   .search-field { height: 2.25rem; }
 }
@@ -305,6 +318,8 @@ article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(-
    way and the grid squeezed the workers table rather than overflow. */
 @media (max-width: 760px), (max-height: 700px) {
   .page-content { overflow-y: auto; }
+  /* `contain` stopped a swipe or wheel over any table, even one with nothing to scroll, from moving the page. */
+  .table-scroll { overscroll-behavior-y: auto; }
   .queue-page { grid-template-rows: max-content minmax(30rem, 1fr); }
 }
 /* Forced colors draw every button and option alike, the pressed status filter and One-Off/Cron switch and the name the

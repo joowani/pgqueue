@@ -14,10 +14,14 @@ source "${BASH_SOURCE[0]%/*}/migrate"
 docker compose exec -T postgres psql --username=pgqueue --dbname=pgqueue -Atc "SELECT pg_stat_statements_reset()" \
     >/dev/null 2>&1 || true
 
-# Each SQLx test owns its database, so the cases run in parallel, one per CPU. Tests with timing assertions must leave
-# room for a machine busy with the rest of the suite. Forward arguments so a run can be narrowed, as in
-# `shell/scripts/test dedupe`; the coverage floor is for the whole suite, so a narrowed run skips the report. The
-# `#[ignore]`d stress tier runs through `shell/scripts/stress`.
+# Each SQLx test owns its database, so the cases run in parallel, one per CPU but at most 12: SQLx gives all the tests
+# of a binary 20 connections between them, and more tests than that can serve wait for one until they fail.
+cpus="$(getconf _NPROCESSORS_ONLN)"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$((cpus < 12 ? cpus : 12))}"
+
+# Tests with timing assertions must leave room for a machine busy with the rest of the suite. Forward arguments so a run
+# can be narrowed, as in `shell/scripts/test dedupe`; the coverage floor is for the whole suite, so a narrowed run skips
+# the report. The `#[ignore]`d stress tier runs through `shell/scripts/stress`.
 if (( $# == 0 )); then
     coverage=(--fail-under-lines 90)
 else
