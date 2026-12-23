@@ -1012,7 +1012,11 @@ async fn test_cron_equal_revision_rejects_a_different_definition(pool: PgPool) {
     .await;
     // The authority's schedule is untouched by the rejected definition.
     assert_eq!(
-        schedule_cursor(&pool, db.queue.name(), "revision-conflict").await.unwrap().to_zoned(TimeZone::UTC).minute(),
+        schedule_cursor(&pool, db.queue.name(), "revision-conflict")
+            .await
+            .unwrap()
+            .to_zoned_datetime(TimeZone::UTC)
+            .minute(),
         0,
     );
     stop_run(&conflicting_shutdown, conflicting_run).await;
@@ -1062,7 +1066,7 @@ async fn test_cron_higher_revision_takes_authority_and_degrades_lower_workers(po
     .await;
     let revised_cursor = schedule_cursor(&pool, db.queue.name(), "revision-takeover").await.unwrap();
     assert_eq!(
-        revised_cursor.to_zoned(TimeZone::UTC).minute(),
+        revised_cursor.to_zoned_datetime(TimeZone::UTC).minute(),
         30,
         "changing the expression did not reset the durable cursor"
     );

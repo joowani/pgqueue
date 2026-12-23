@@ -34,12 +34,12 @@ authors = ["Joohwan Oh <joohwan.oh@outlook.com>"]
 [workspace.dependencies]
 anyhow = "1.0.104"
 axum = "0.8.9"
-cronexpr = "1.7.0"
+cronexpr = "2.0.0"
 include_dir = "0.7.4"
 hyper = { version = "1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-jiff = { version = "0.2.38", features = ["serde"] }
-jiff-sqlx = { version = "0.2.0", features = ["postgres"] }
+jiff = { version = "1.1.1", features = ["serde"] }
+jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
 pgqueue-macros = { path = "pgqueue-macros", version = "=0.4.0" }
 proc-macro-crate = "3.5.0"
 proc-macro2 = "1.0.107"

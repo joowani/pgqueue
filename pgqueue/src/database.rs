@@ -2090,7 +2090,7 @@ mod lock_wait_bound_tests {
         // Hourly schedule anchored 30 minutes behind the DB clock so `current < successor` has ~30 minutes of slack
         // and cannot flake when a wall-clock minute rolls over mid-test.
         let half_hour_ago = now - SignedDuration::from_mins(30);
-        let minute = half_hour_ago.to_zoned(jiff::tz::TimeZone::UTC).minute();
+        let minute = half_hour_ago.to_zoned_datetime(jiff::tz::TimeZone::UTC).minute();
         let expression = format!("{minute} * * * *");
         let mut template = JobRequest::new("burst-cron", serde_json::json!({}));
         template.dedupe_key = Some("burst-cron-key".into());

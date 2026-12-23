@@ -1533,7 +1533,7 @@ const CRON_SEARCH_STEP_SECONDS: i64 = 3 * 365 * 86_400;
 /// The headroom [`CronSchedule::next_after`] keeps below [`Timestamp::MAX`].
 ///
 /// `Crontab::find_next` bounds its own search by computing `&zoned + 4.years()`,
-/// and `Add<Span> for &Zoned` **panics** on overflow rather than returning an
+/// and `Add<Span> for &ZonedDateTime` **panics** on overflow rather than returning an
 /// error — so for an instant within four years of Jiff's maximum the call does
 /// not merely fail, it takes the calling task down. The `Err(_)` arm below is
 /// written for an *exhausted* lookup and never sees it.
@@ -1853,6 +1853,25 @@ mod cron_tests {
             entry.next_occurrence(after_april_13).unwrap(),
             "2026-04-20T00:00:00Z".parse::<Timestamp>().unwrap()
         );
+    }
+
+    /// `cronexpr` 1.7.0 skipped December when a schedule named the month's last day or weekday, so a monthly job ran
+    /// eleven times a year and one for December alone never ran.
+    #[test]
+    fn test_cron_finds_the_last_day_and_weekday_of_december() {
+        let december = "2026-12-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        for (expression, expected) in [
+            ("0 0 L * *", "2026-12-31T00:00:00Z"),
+            ("0 0 L 12 *", "2026-12-31T00:00:00Z"),
+            ("0 0 * * 5L", "2026-12-25T00:00:00Z"),
+        ] {
+            let entry = JobCronEntry::new(expression, JobRequest::new("tick", json!(null))).unwrap();
+            assert_eq!(
+                entry.next_occurrence(december).unwrap(),
+                expected.parse::<Timestamp>().unwrap(),
+                "{expression}"
+            );
+        }
     }
 
     #[test]
