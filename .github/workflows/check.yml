@@ -20,6 +20,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Pull and initialize PostgreSQL while tool setup and fast checks run so the database is ready before tests start.
+      - name: Start PostgreSQL
+        run: docker compose up -d postgres
+
       - name: Read Tool Versions
         id: tools
         run: |

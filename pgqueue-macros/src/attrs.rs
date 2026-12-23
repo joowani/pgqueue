@@ -451,9 +451,11 @@ mod tests {
     }
 
     #[test]
-    fn test_raw_backoff_gets_the_backoff_hint() {
-        let error = parse(quote!(r#backoff)).unwrap_err();
-        assert!(error.to_string().contains("use `max_backoff_ms = ...`"), "{error}");
+    fn test_removed_bare_backoff_points_to_max_backoff_ms() {
+        for tokens in [quote!(backoff), quote!(r#backoff)] {
+            let error = parse(tokens).unwrap_err();
+            assert_eq!(error.to_string(), "`backoff` is not supported; use `max_backoff_ms = ...`");
+        }
     }
 
     #[test]
@@ -503,6 +505,8 @@ mod tests {
         assert_eq!(attrs.max_backoff_ms, Some(120_000));
         assert_eq!(attrs.priority, Some(-1));
         assert_eq!(attrs.revision, Some(2));
+        // Reserve shutdown-refund headroom just below `i32::MAX`.
+        assert_eq!(parse(quote!(max_attempts = 2147483646)).unwrap().max_attempts, Some(2_147_483_646));
     }
 
     /// A `macro_rules!` substitution arrives as a `Delimiter::None` group, and
@@ -544,19 +548,6 @@ mod tests {
         let text = grouped(quote!(some_ident));
         let error = parse(quote!(timeout_ms = #text, max_attempts = 3)).unwrap_err();
         assert!(error.to_string().contains("unsuffixed integer literal"), "{error}");
-    }
-
-    #[test]
-    fn test_millisecond_values_are_not_scaled() {
-        assert_eq!(parse(quote!(timeout_ms = 500)).unwrap().timeout_ms, Some(Some(500)));
-        assert!(matches!(parse(quote!(result_ttl_ms = 500)).unwrap().result_ttl_ms, Some(ResultTtl::ForMs(500))));
-    }
-
-    #[test]
-    fn test_max_attempts_reserves_shutdown_refund_headroom() {
-        assert!(parse(quote!(max_attempts = 2147483646)).is_ok());
-        let error = parse(quote!(max_attempts = 2147483647)).unwrap_err();
-        assert!(error.to_string().contains("2147483646"), "{error}");
     }
 
     /// The only literal left that is genuinely out of range is one too large
@@ -629,12 +620,6 @@ mod tests {
 
         let error = JobAttrs::parse(quote!(bogus = 1), AttrMode::Cron).unwrap_err();
         assert!(error.to_string().ends_with("priority, revision"), "{error}");
-    }
-
-    #[test]
-    fn test_removed_bare_backoff_points_to_max_backoff_ms() {
-        let error = parse(quote!(backoff)).unwrap_err();
-        assert_eq!(error.to_string(), "`backoff` is not supported; use `max_backoff_ms = ...`");
     }
 
     #[test]

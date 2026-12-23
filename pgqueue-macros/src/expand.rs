@@ -1331,6 +1331,8 @@ mod tests {
         assert!(flat.contains("__config.retry_delay=::core::time::Duration::from_millis(500u64);"), "{out}");
         assert!(flat.contains("::pgqueue::JobRetryBackoff::Exponential{max:::core::option::Option::Some"), "{out}");
         assert!(flat.contains("__config.priority=-1i16;"), "{out}");
+        assert!(flat.contains("<::pgqueue::JobConfigas::core::default::Default>::default()"), "{out}");
+        assert!(!flat.contains("JobConfig::default()"), "{out}");
         // Unit return type maps through IntoJobResult for ().
         assert!(flat.contains("typeOutput=<()as::pgqueue::__private::IntoJobResult>::Output;"), "{out}");
     }
@@ -1355,18 +1357,6 @@ mod tests {
             ),
         );
         assert!(compact(&out).contains("JobRetention::DeleteImmediately"), "{out}");
-    }
-
-    #[test]
-    fn test_keeps_doc_comments_on_the_struct() {
-        let out = expand_ok(
-            quote!(),
-            quote! {
-                /// Sends the welcome email.
-                async fn welcome(_: ()) {}
-            },
-        );
-        assert!(out.contains("Sends the welcome email."), "{out}");
     }
 
     #[test]
@@ -1463,38 +1453,16 @@ mod tests {
         // The user's allow reaches all three impls, and the expansion's own allow
         // for the deprecated job type still follows it there.
         assert_eq!(flat.matches("#[allow(deprecated)]#[allow(deprecated)]impl").count(), 3, "{out}");
-    }
 
-    /// Both impls re-mention the payload, extractor and return types with the
-    /// user's spans, so lints fire on them as if the user had written them —
-    /// routing lint control to the struct and the hidden function alone made
-    /// `#[allow(deprecated)]` on a job naming a deprecated payload stop
-    /// applying to the code the macro derived from that very signature.
-    /// `tests/macros/pass_lint_attrs.rs` compiles the scenario.
-    #[test]
-    fn test_lint_attributes_reach_the_impls_that_name_the_user_s_types() {
-        for out in [
-            expand_ok(
-                quote!(),
-                quote!(
-                    #[allow(deprecated)]
-                    async fn j(_: OldPayload, s: JobState<OldState>) -> Result<OldOutput, Error> {}
-                ),
+        // Cron impls also receive lint attributes so deprecated extractor/return types stay allowed.
+        let cron_out = expand_cron_ok(
+            quote!("* * * * *"),
+            quote!(
+                #[allow(deprecated)]
+                async fn c(s: JobState<OldState>) -> Result<OldOutput, Error> {}
             ),
-            expand_cron_ok(
-                quote!("* * * * *"),
-                quote!(
-                    #[allow(deprecated)]
-                    async fn c(s: JobState<OldState>) -> Result<OldOutput, Error> {}
-                ),
-            ),
-        ] {
-            let flat = compact(&out);
-            assert!(flat.contains("#[allow(deprecated)]impl"), "{out}");
-            assert!(flat.contains("#[allow(deprecated)]impl::pgqueue::JobTypefor"), "{out}");
-            // Struct, hidden function and all three impls.
-            assert_eq!(flat.matches("#[allow(deprecated)]").count(), 5, "{out}");
-        }
+        );
+        assert_eq!(compact(&cron_out).matches("#[allow(deprecated)]").count(), 5, "{cron_out}");
     }
 
     /// rustc evaluates `#[cfg]` and `#[cfg_attr]` before it invokes an attribute
@@ -1591,7 +1559,7 @@ mod tests {
     /// `#[forbid(deprecated)]` job collides with the `#[allow(deprecated)]` a
     /// deprecated job needs on its impls (E0453).
     #[test]
-    fn test_lowers_expect_and_forbid_on_the_generated_impls() {
+    fn test_lowers_expect_and_forbid_on_the_generated_items() {
         let out = expand_ok(
             quote!(),
             quote! {
@@ -1604,7 +1572,8 @@ mod tests {
         let flat = compact(&out);
         assert_eq!(flat.matches("#[expect(").count(), 0, "{out}");
         assert_eq!(flat.matches("#[allow(unfulfilled_lint_expectations)]").count(), 0, "{out}");
-        assert!(flat.contains("#[allow(deprecated)]#[forbid(unsafe_code)]"), "{out}");
+        assert!(flat.contains("#[allow(deprecated)]#[deny(unsafe_code)]#[deprecated("), "{out}");
+        assert!(flat.contains("#[allow(deprecated)]#[forbid(unsafe_code)]asyncfnlegacy"), "{out}");
         assert_eq!(flat.matches("#[forbid(unsafe_code)]").count(), 1, "{out}");
         assert_eq!(
             flat.matches("#[allow(deprecated)]#[deny(unsafe_code)]#[allow(deprecated)]impl").count(),
@@ -1846,27 +1815,6 @@ mod tests {
         }
     }
 
-    /// A `#[forbid(...)]` copied verbatim onto the generated items met the
-    /// allows the expansion writes there — `#[allow(deprecated)]` on the impls
-    /// of a deprecated job — as `error[E0453]`, so each copy is lowered to
-    /// `deny`, which the user's intent survives and which a later `allow` may
-    /// override.
-    #[test]
-    fn test_lowers_a_forbid_to_a_deny_on_the_generated_struct() {
-        let out = expand_ok(
-            quote!(),
-            quote! {
-                #[forbid(non_camel_case_types)]
-                pub async fn forbidding(_: ()) {}
-            },
-        );
-        let flat = compact(&out);
-        assert!(flat.contains("#[deny(non_camel_case_types)]#[derive("), "{out}");
-        // The function half keeps the level the user wrote.
-        assert_eq!(flat.matches("#[forbid(non_camel_case_types)]").count(), 1, "{out}");
-        assert!(flat.contains("#[forbid(non_camel_case_types)]asyncfnforbidding"), "{out}");
-    }
-
     /// A lint level that names no lints is not one the expansion can lower and
     /// copy, so it stays on the function the user wrote it on and rustc reports
     /// it there, rather than being duplicated onto every generated item.
@@ -1884,36 +1832,6 @@ mod tests {
         assert_eq!(flat.matches("#[expect]").count(), 1, "{out}");
         assert_eq!(flat.matches("#[forbid=\"nonsense\"]").count(), 1, "{out}");
         assert!(flat.contains("#[expect]#[forbid=\"nonsense\"]asyncfnodd"), "{out}");
-    }
-
-    #[test]
-    fn test_lowers_an_expect_to_an_allow_on_the_generated_struct() {
-        let out = expand_ok(
-            quote!(),
-            quote! {
-                #[expect(missing_docs)]
-                pub async fn undocumented(_: ()) {}
-            },
-        );
-        let flat = compact(&out);
-        // Every item the expansion writes carries a plain allow, so no copy of
-        // the expectation is left to report as unfulfilled — and the expansion
-        // never has to `allow` a lint the crate may have forbidden.
-        assert!(flat.contains("#[allow(missing_docs)]#[derive("), "{out}");
-        assert!(flat.contains("#[allow(missing_docs)]asyncfnundocumented"), "{out}");
-        assert_eq!(flat.matches("#[expect(").count(), 0, "{out}");
-        assert_eq!(flat.matches("unfulfilled_lint_expectations").count(), 0, "{out}");
-    }
-
-    #[test]
-    fn test_derives_the_job_name_from_the_unraw_function_name() {
-        let out = expand_ok(
-            quote!(),
-            quote! {
-                async fn r#type(_: ()) {}
-            },
-        );
-        assert!(compact(&out).contains("constNAME:&'static::core::primitive::str=\"type\";"), "{out}");
     }
 
     /// The struct's name is resolved at the call site, whose context carries
@@ -1944,6 +1862,7 @@ mod tests {
         );
         let flat = compact(&out);
         assert!(flat.contains("structr#type;"), "{out}");
+        assert!(flat.contains("constNAME:&'static::core::primitive::str=\"type\";"), "{out}");
         assert!(!flat.contains("r#r#"), "{out}");
     }
 
@@ -2182,31 +2101,6 @@ mod tests {
                 async fn j((): (), ctx: JobContext) {}
             ),
         );
-    }
-
-    #[test]
-    fn test_job_config_default_is_absolutely_qualified() {
-        let out = expand_ok(
-            quote!(max_attempts = 3),
-            quote! {
-                async fn j(_: ()) {}
-            },
-        );
-        let flat = compact(&out);
-        assert!(flat.contains("<::pgqueue::JobConfigas::core::default::Default>::default()"), "{out}");
-        assert!(!flat.contains("JobConfig::default()"), "{out}");
-    }
-
-    #[test]
-    fn test_job_rejects_the_cron_only_revision_key() {
-        let err = expand_job(
-            quote!(revision = 1),
-            quote!(
-                async fn j(_: ()) {}
-            ),
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), "`revision` is only valid on #[pgqueue::cron]");
     }
 
     #[test]

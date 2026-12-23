@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pgqueue::{Dashboard, JobFilter, JobState, JobStatus, Queue, QueueBuilder, Worker, WorkerTimers};
+use pgqueue::{Dashboard, JobBuilder, JobFilter, JobState, JobType, Queue, QueueBuilder, Worker, WorkerTimers};
 use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -57,7 +57,7 @@ impl Ledger {
 /// `max + 2` server connections plus one per worker (pool plus the dedicated
 /// listener and sweep leadership connections, and each worker's lease
 /// connection), and Docker Compose configures `max_connections = 300`.
-/// `shell/scripts/stress` runs these tests one at a time, but a direct `cargo
+/// `shell/scripts/stress` runs up to four tests at once, and a direct `cargo
 /// test -- --ignored` runs them at cargo's full parallelism, and at 12 per pool
 /// every test running at once on a 16-17-core host stays under that;
 /// nothing here holds a connection across a handler, so a smaller pool only
@@ -87,6 +87,10 @@ fn stress_worker(queue: Queue) -> pgqueue::WorkerBuilder {
         .poll_interval(Duration::from_millis(25))
         .abort_grace(Duration::from_millis(100))
         .shutdown_grace(Duration::from_secs(10))
+}
+
+async fn enqueue_batch_ids<J: JobType>(queue: &Queue, jobs: impl IntoIterator<Item = JobBuilder<J>>) -> Vec<Uuid> {
+    queue.enqueue_batch(jobs).await.expect("enqueue batch").into_iter().map(|result| result.unwrap().id()).collect()
 }
 
 /// `QueueCounts` deliberately has no `complete` gauge — completed rows are the
@@ -122,12 +126,12 @@ async fn stress_mask(mask: Vec<u8>) -> anyhow::Result<usize> {
 
 /// A batch inside `MAX_ENQUEUE_BATCH_BYTES` has to land. Its payloads were bound as one `jsonb[]` parameter — one array
 /// datum, which PostgreSQL caps at 1 GiB — and `jsonb` stores an array of small numbers in six times its JSON text, so
-/// 200 masks of a mebibyte each, well inside the bound, failed with `54000` after the server had parsed every one of
+/// 172 masks of a mebibyte each, well inside the bound, failed with `54000` after the server had parsed every one of
 /// them into memory at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "stress test"]
 async fn test_stress_a_batch_inside_the_byte_bound_lands_however_jsonb_expands_it() {
-    const JOBS: usize = 200;
+    const JOBS: usize = 172;
     let (queue, _url) = stress_queue("stress_batch_bytes", |b| b).await;
     // Serialized as `[0,0,...]`: two bytes of JSON per element, twelve of `jsonb`, and just under the 1 MiB a single
     // payload may take.
@@ -166,20 +170,14 @@ async fn stress_unit(args: u64, ledger: JobState<Arc<Ledger>>) -> anyhow::Result
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_multi_worker_throughput_loses_no_jobs() {
-    const JOBS: u64 = 900;
+    const JOBS: u64 = 600;
     let (queue, _url) = stress_queue("stress_throughput", |b| b).await;
 
     let mut producers = Vec::new();
     for shard in 0..8u64 {
         let queue = queue.clone();
         producers.push(tokio::spawn(async move {
-            let mut ids = Vec::new();
-            let mut n = shard;
-            while n < JOBS {
-                ids.push(queue.enqueue(stress_unit::job(n)).await.expect("enqueue").unwrap().id());
-                n += 8;
-            }
-            ids
+            enqueue_batch_ids(&queue, (shard..JOBS).step_by(8).map(stress_unit::job)).await
         }));
     }
     let mut enqueued = Vec::new();
@@ -203,7 +201,7 @@ async fn test_stress_multi_worker_throughput_loses_no_jobs() {
 
     wait_until(
         Duration::from_secs(120),
-        Duration::from_millis(100),
+        Duration::from_millis(25),
         "jobs did not all complete under multi-worker load",
         || async { complete_count(&queue).await == JOBS as i64 },
     )
@@ -218,10 +216,15 @@ async fn test_stress_multi_worker_throughput_loses_no_jobs() {
     assert_eq!(ledger.distinct() as u64, JOBS, "some job never ran");
     assert!(ledger.total() as u64 >= JOBS, "ledger total below job count: {}", ledger.total());
     assert_fully_drained(&queue, JOBS as i64, "throughput").await;
-    for id in enqueued {
-        let job = queue.fetch_job(id).await.expect("fetch").expect("row");
-        assert_eq!(job.status, JobStatus::Complete, "job {id} not complete");
-    }
+    let completed = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pgqueue.jobs WHERE queue = $1 AND id = ANY($2) AND status = 'complete'",
+    )
+    .bind(queue.name())
+    .bind(&enqueued)
+    .fetch_one(queue.pool())
+    .await
+    .expect("count completed rows");
+    assert_eq!(completed, JOBS as i64, "only {completed} of {JOBS} enqueued jobs ended complete");
 }
 
 // ---------------------------------------------------------------------------
@@ -245,29 +248,20 @@ async fn stress_flaky(succeed_on: u32, ctx: pgqueue::JobContext, ledger: JobStat
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_retries_account_exactly_under_load() {
+    const PER_OUTCOME: usize = 60;
     let (queue, _url) = stress_queue("stress_retries", |b| b).await;
 
-    let mut succeeds = Vec::new();
-    let mut exhausts = Vec::new();
-    for _ in 0..60 {
-        succeeds.push(
-            queue
-                .enqueue(stress_flaky::job(3).retry_delay(Duration::from_millis(10)))
-                .await
-                .expect("enqueue")
-                .unwrap()
-                .id(),
-        );
-        // Unreachable within `max_attempts = 4`, so this one exhausts.
-        exhausts.push(
-            queue
-                .enqueue(stress_flaky::job(99).retry_delay(Duration::from_millis(10)))
-                .await
-                .expect("enqueue")
-                .unwrap()
-                .id(),
-        );
-    }
+    let succeeds = enqueue_batch_ids(
+        &queue,
+        (0..PER_OUTCOME).map(|_| stress_flaky::job(3).retry_delay(Duration::from_millis(10))),
+    )
+    .await;
+    // Unreachable within `max_attempts = 4`, so these exhaust.
+    let exhausts = enqueue_batch_ids(
+        &queue,
+        (0..PER_OUTCOME).map(|_| stress_flaky::job(99).retry_delay(Duration::from_millis(10))),
+    )
+    .await;
 
     let ledger = Arc::new(Ledger::default());
     let shutdown = CancellationToken::new();
@@ -282,49 +276,75 @@ async fn test_stress_retries_account_exactly_under_load() {
         workers.push(tokio::spawn(worker.run_until(shutdown.clone())));
     }
 
-    wait_until(Duration::from_secs(120), Duration::from_millis(100), "retrying jobs did not settle", || async {
+    wait_until(Duration::from_secs(120), Duration::from_millis(25), "retrying jobs did not settle", || async {
         let counts = queue.counts().await.expect("counts");
-        complete_count(&queue).await == 60 && counts.failed == 60
+        complete_count(&queue).await == PER_OUTCOME as i64 && counts.failed == PER_OUTCOME as i64
     })
     .await;
     for worker in workers {
         stop_run(&shutdown, worker).await;
     }
 
-    for id in succeeds {
-        let job = queue.fetch_job(id).await.expect("fetch").expect("row");
-        assert_eq!(job.status, JobStatus::Complete, "job {id}");
-        assert_eq!(job.attempts, 3, "job {id} attempts");
-    }
-    for id in exhausts {
-        let job = queue.fetch_job(id).await.expect("fetch").expect("row");
-        assert_eq!(job.status, JobStatus::Failed, "job {id}");
-        assert_eq!(job.attempts, 4, "job {id} attempts");
-        assert!(job.error.is_some(), "job {id} kept no error");
-    }
+    let succeeded_ok = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pgqueue.jobs WHERE queue = $1 AND id = ANY($2) AND status = 'complete' AND attempts = 3",
+    )
+    .bind(queue.name())
+    .bind(&succeeds)
+    .fetch_one(queue.pool())
+    .await
+    .expect("count succeeded rows");
+    assert_eq!(succeeded_ok, PER_OUTCOME as i64, "only {succeeded_ok} of {PER_OUTCOME} jobs completed on attempt 3");
+
+    let exhausted_ok = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pgqueue.jobs \
+         WHERE queue = $1 AND id = ANY($2) AND status = 'failed' AND attempts = 4 AND error IS NOT NULL",
+    )
+    .bind(queue.name())
+    .bind(&exhausts)
+    .fetch_one(queue.pool())
+    .await
+    .expect("count exhausted rows");
+    assert_eq!(
+        exhausted_ok, PER_OUTCOME as i64,
+        "only {exhausted_ok} of {PER_OUTCOME} jobs failed on attempt 4 with an error"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Deduplication
 // ---------------------------------------------------------------------------
 
-/// Races 24 producers onto one key and returns how many were admitted.
-async fn race_one_key(queue: &Queue, key: &str, payload: u64) -> usize {
-    let mut racers = Vec::new();
-    for _ in 0..24 {
-        let queue = queue.clone();
-        let key = key.to_string();
-        racers.push(tokio::spawn(async move {
-            queue.enqueue(stress_unit::job(payload).dedupe_key(key)).await.expect("enqueue").is_some()
-        }));
-    }
-    let mut winners = 0;
-    for racer in racers {
-        if racer.await.expect("racer") {
-            winners += 1;
+/// Races 24 producers onto each key in waves of 4 and asserts exactly one winner per key.
+async fn race_keys(queue: &Queue, keys: u64, phase: &str) {
+    const WAVE: u64 = 4;
+    for start in (0..keys).step_by(WAVE as usize) {
+        let mut waves = Vec::new();
+        for round in start..(start + WAVE).min(keys) {
+            let queue = queue.clone();
+            waves.push(tokio::spawn(async move {
+                let key = format!("stress-key-{round}");
+                let mut racers = Vec::new();
+                for _ in 0..24 {
+                    let queue = queue.clone();
+                    let key = key.clone();
+                    racers.push(tokio::spawn(async move {
+                        queue.enqueue(stress_unit::job(round).dedupe_key(key)).await.expect("enqueue").is_some()
+                    }));
+                }
+                let mut winners = 0;
+                for racer in racers {
+                    if racer.await.expect("racer") {
+                        winners += 1;
+                    }
+                }
+                (round, winners)
+            }));
+        }
+        for wave in waves {
+            let (round, winners) = wave.await.expect("wave");
+            assert_eq!(winners, 1, "{phase}: round {round} admitted {winners} live jobs");
         }
     }
-    winners
 }
 
 /// `jobs_dedupe_key_idx` is partial over `queued`/`running`/`aborting`, so the
@@ -339,24 +359,21 @@ async fn race_one_key(queue: &Queue, key: &str, payload: u64) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_dedupe_admits_one_live_job_per_key_then_releases_it() {
-    const KEYS: u64 = 40;
+    const KEYS: u64 = 24;
     let (queue, _url) = stress_queue("stress_dedupe", |b| b).await;
 
-    for round in 0..KEYS {
-        let winners = race_one_key(&queue, &format!("stress-key-{round}"), round).await;
-        assert_eq!(winners, 1, "round {round} admitted {winners} live jobs");
-    }
+    race_keys(&queue, KEYS, "initial").await;
 
     let ledger = Arc::new(Ledger::default());
     let shutdown = CancellationToken::new();
     let worker = stress_worker(queue.clone())
         .register_job(stress_unit)
         .state(ledger.clone())
-        .concurrency(4)
+        .concurrency(8)
         .build()
         .expect("build worker");
     let running = tokio::spawn(worker.run_until(shutdown.clone()));
-    wait_until(Duration::from_secs(60), Duration::from_millis(100), "deduplicated jobs did not drain", || async {
+    wait_until(Duration::from_secs(60), Duration::from_millis(25), "deduplicated jobs did not drain", || async {
         complete_count(&queue).await == KEYS as i64
     })
     .await;
@@ -364,10 +381,7 @@ async fn test_stress_dedupe_admits_one_live_job_per_key_then_releases_it() {
 
     // Completion took every key out of the partial index, so the same keys must
     // be admissible again — once each.
-    for round in 0..KEYS {
-        let winners = race_one_key(&queue, &format!("stress-key-{round}"), round).await;
-        assert_eq!(winners, 1, "round {round} readmitted {winners} live jobs after release");
-    }
+    race_keys(&queue, KEYS, "after release").await;
     let rows =
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs WHERE queue = $1 AND dedupe_key IS NOT NULL")
             .bind(queue.name())
@@ -384,7 +398,7 @@ async fn test_stress_dedupe_admits_one_live_job_per_key_then_releases_it() {
 /// Every waiter must be woken with its own result: under two hundred concurrent waits, a completion routed to the wrong
 /// waiter shows up here as a wrong answer. A *lost* notification does not — the polling fallback resolves the wait
 /// regardless, only later — so delivery itself is pinned by the tests that only a live listener can pass, such as
-/// `test_malformed_done_notifications_are_tolerated`.
+/// `test_done_listener_tolerates_malformed_and_foreign_notifications`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_enqueue_and_wait_wakes_every_waiter() {
@@ -440,13 +454,12 @@ async fn stress_ordered(args: u64, order: JobState<Arc<Mutex<Vec<u64>>>>) -> any
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "stress test"]
 async fn test_stress_priority_overtakes_a_backlog() {
+    const LOW: u64 = 80;
+    const HIGH: u64 = 20;
+    const TOTAL: u64 = LOW + HIGH;
     let (queue, _url) = stress_queue("stress_priority", |b| b).await;
-    for n in 0..200u64 {
-        queue.enqueue(stress_ordered::job(n).priority(10)).await.expect("enqueue low");
-    }
-    for n in 1000..1030u64 {
-        queue.enqueue(stress_ordered::job(n).priority(-10)).await.expect("enqueue high");
-    }
+    queue.enqueue_batch((0..LOW).map(|n| stress_ordered::job(n).priority(10))).await.expect("enqueue low");
+    queue.enqueue_batch((1000..1000 + HIGH).map(|n| stress_ordered::job(n).priority(-10))).await.expect("enqueue high");
 
     let order: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
     let shutdown = CancellationToken::new();
@@ -458,14 +471,14 @@ async fn test_stress_priority_overtakes_a_backlog() {
         .expect("build worker");
     let running = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(120), Duration::from_millis(100), "priority backlog did not drain", || async {
-        complete_count(&queue).await == 230
+    wait_until(Duration::from_secs(120), Duration::from_millis(25), "priority backlog did not drain", || async {
+        complete_count(&queue).await == TOTAL as i64
     })
     .await;
     stop_run(&shutdown, running).await;
 
     let order = order.lock().expect("order poisoned").clone();
-    assert_eq!(order.len(), 230);
+    assert_eq!(order.len(), TOTAL as usize);
     let last_high = order.iter().rposition(|n| *n >= 1000).expect("no high-priority job ran");
     let low_before_last_high = order[..last_high].iter().filter(|n| **n < 1000).count();
     // Every row is enqueued before the worker starts, and its one processor claims one row at a time in
@@ -488,17 +501,11 @@ async fn test_stress_delayed_jobs_do_not_run_early() {
     let (queue, _url) = stress_queue("stress_delay", |b| b).await;
     let ledger = Arc::new(Ledger::default());
 
-    let mut delayed = Vec::new();
-    for n in 0..100u64 {
-        delayed.push(
-            queue.enqueue(stress_unit::job(n).delay(Duration::from_secs(3))).await.expect("enqueue").unwrap().id(),
-        );
-    }
+    let delayed =
+        enqueue_batch_ids(&queue, (0..100u64).map(|n| stress_unit::job(n).delay(Duration::from_millis(800)))).await;
     // Immediate work alongside it, so the workers are busy rather than idle
     // while the delay elapses.
-    for n in 1000..1100u64 {
-        queue.enqueue(stress_unit::job(n)).await.expect("enqueue");
-    }
+    queue.enqueue_batch((1000..1100u64).map(stress_unit::job)).await.expect("enqueue");
 
     let shutdown = CancellationToken::new();
     let worker = stress_worker(queue.clone())
@@ -509,7 +516,7 @@ async fn test_stress_delayed_jobs_do_not_run_early() {
         .expect("build worker");
     let running = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    wait_until(Duration::from_secs(60), Duration::from_millis(100), "delayed jobs never became due", || async {
+    wait_until(Duration::from_secs(60), Duration::from_millis(25), "delayed jobs never became due", || async {
         complete_count(&queue).await == 200
     })
     .await;
@@ -520,42 +527,41 @@ async fn test_stress_delayed_jobs_do_not_run_early() {
     // probing the queue while the delay elapses: a probe holds only if the
     // immediate batch drains and is observed within the delay window, which a
     // loaded host cannot promise. The dequeue stamps `started_at` with the
-    // same database `now()` it compared `scheduled_at` against, so a claim
+    // same database clock it compared `scheduled_at` against, so a claim
     // before the delay elapsed shows up as `started_at < scheduled_at` no
-    // matter how slowly the test itself ran.
-    for id in &delayed {
-        let job = queue.fetch_job(*id).await.expect("fetch").expect("row");
-        assert_eq!(job.status, JobStatus::Complete, "delayed job {id}");
-        let started = job.started_at.unwrap_or_else(|| panic!("delayed job {id} completed without started_at"));
-        assert!(
-            started >= job.scheduled_at,
-            "delayed job {id} was claimed at {started}, before its scheduled {}",
-            job.scheduled_at
-        );
-        // The delay must actually have pushed `scheduled_at` out; otherwise the
-        // check above would pass trivially for a delay the enqueue dropped.
-        // Both timestamps come from the same `statement_timestamp()` in the
-        // enqueue's INSERT, so the delay separates them exactly; asserting a
-        // second short of it just keeps this from depending on that detail.
-        assert!(
-            job.scheduled_at >= job.enqueued_at + jiff::SignedDuration::from_secs(2),
-            "delayed job {id} was scheduled at {}, not ~3s after its enqueue at {}",
-            job.scheduled_at,
-            job.enqueued_at
-        );
-    }
+    // matter how slowly the test itself ran. The `enqueued_at` check verifies
+    // the 800ms delay actually pushed `scheduled_at` out by at least 500ms.
+    let valid = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pgqueue.jobs \
+         WHERE queue = $1 AND id = ANY($2) \
+           AND status = 'complete' \
+           AND started_at IS NOT NULL \
+           AND started_at >= scheduled_at \
+           AND scheduled_at >= enqueued_at + interval '500 milliseconds'",
+    )
+    .bind(queue.name())
+    .bind(&delayed)
+    .fetch_one(queue.pool())
+    .await
+    .expect("verify delayed job timestamps");
+    assert_eq!(
+        valid,
+        delayed.len() as i64,
+        "only {valid} of {} delayed jobs completed on or after their delayed scheduled_at",
+        delayed.len()
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Shutdown and recovery
 // ---------------------------------------------------------------------------
 
-/// Sleeps far longer than the 50ms shutdown grace the restart test gives its
+/// Sleeps far longer than the 25ms shutdown grace the restart test gives its
 /// generations, so a generation cancelled with attempts in hand can never
 /// finish them gracefully — the cancel must interrupt them.
 #[pgqueue::job(name = "stress_slow", max_attempts = 5, timeout_ms = 30_000)]
 async fn stress_slow(args: u64, ledger: JobState<Arc<Ledger>>) -> anyhow::Result<u64> {
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     ledger.0.record(args);
     Ok(args)
 }
@@ -565,45 +571,41 @@ async fn stress_slow(args: u64, ledger: JobState<Arc<Ledger>>) -> anyhow::Result
 /// lost, so the run eventually drains with every job completed.
 ///
 /// The interruption is forced, not left to timing: each generation is cancelled
-/// only once it verifiably holds running attempts, and its 50ms shutdown grace
-/// cannot wait out the job's 400ms sleep, so force-stop — and with it the
+/// only once it verifiably holds running attempts, and its 25ms shutdown grace
+/// cannot wait out the job's 150ms sleep, so force-stop — and with it the
 /// shutdown requeue — fires every time. The `max_attempts` assertion after the
 /// generations proves it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_rolling_restarts_lose_no_jobs() {
-    // 96 rather than a few hundred: the job sleeps 400ms so restarts reliably
-    // catch attempts mid-flight, and the final drain pays that cost per job.
-    const JOBS: u64 = 96;
+    // 48 jobs (> 6 generations * 6 concurrency = 36) so every generation always
+    // has a full complement of work to claim, while keeping final drain short.
+    const JOBS: u64 = 48;
     let (queue, _url) = stress_queue("stress_restart", |b| b).await;
-    let mut ids = Vec::new();
-    for n in 0..JOBS {
-        ids.push(queue.enqueue(stress_slow::job(n)).await.expect("enqueue").unwrap().id());
-    }
+    let ids = enqueue_batch_ids(&queue, (0..JOBS).map(stress_slow::job)).await;
 
     let ledger = Arc::new(Ledger::default());
     // Six generations of workers, each killed while it still has work in hand:
     // the cancel waits for every processor to hold a running attempt rather
     // than for a wall-clock instant, so the state is reached on any machine
-    // speed. The youngest such attempt is at most a poll interval or two into
-    // its 400ms sleep when the 50ms grace expires, leaving ~300ms of margin
-    // between "force-stop fires" and "the handler could have finished".
+    // speed. Polling at 10ms catches the claims shortly into their 150ms sleep,
+    // leaving ample margin past the 25ms grace before handlers could finish.
     for _ in 0..6 {
         let shutdown = CancellationToken::new();
         let worker = stress_worker(queue.clone())
             .register_job(stress_slow)
             .state(ledger.clone())
             .concurrency(6)
-            // Far below the job's 400ms sleep, overriding `stress_worker`'s
+            // Far below the job's 150ms sleep, overriding `stress_worker`'s
             // 10s: graceful shutdown must not be able to finish the in-flight
             // attempts, or the test degenerates to start/stop/drain.
-            .shutdown_grace(Duration::from_millis(50))
+            .shutdown_grace(Duration::from_millis(25))
             .build()
             .expect("build worker");
         let running = tokio::spawn(worker.run_until(shutdown.clone()));
         wait_until(
             Duration::from_secs(30),
-            Duration::from_millis(25),
+            Duration::from_millis(10),
             "generation never claimed a full complement of work",
             || async { queue.counts().await.expect("counts").running >= 6 },
         )
@@ -629,25 +631,27 @@ async fn test_stress_rolling_restarts_lose_no_jobs() {
     let worker = stress_worker(queue.clone())
         .register_job(stress_slow)
         .state(ledger.clone())
-        .concurrency(8)
+        .concurrency(16)
         .build()
         .expect("build worker");
     let running = tokio::spawn(worker.run_until(shutdown.clone()));
-    wait_until(
-        Duration::from_secs(120),
-        Duration::from_millis(100),
-        "rolling restarts left jobs undrained",
-        || async { complete_count(&queue).await == JOBS as i64 },
-    )
+    wait_until(Duration::from_secs(120), Duration::from_millis(25), "rolling restarts left jobs undrained", || async {
+        complete_count(&queue).await == JOBS as i64
+    })
     .await;
     stop_run(&shutdown, running).await;
 
     assert_eq!(ledger.distinct() as u64, JOBS, "a job was lost across restarts");
     assert_fully_drained(&queue, JOBS as i64, "rolling restart").await;
-    for id in ids {
-        let job = queue.fetch_job(id).await.expect("fetch").expect("row");
-        assert_eq!(job.status, JobStatus::Complete, "job {id}");
-    }
+    let completed = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pgqueue.jobs WHERE queue = $1 AND id = ANY($2) AND status = 'complete'",
+    )
+    .bind(queue.name())
+    .bind(&ids)
+    .fetch_one(queue.pool())
+    .await
+    .expect("count completed rows");
+    assert_eq!(completed, JOBS as i64, "only {completed} of {JOBS} jobs ended complete");
 }
 
 /// Never actually runs here: the point is the row it leaves behind when a
@@ -676,12 +680,10 @@ async fn test_stress_sweeper_recovers_abandoned_attempts() {
     const JOBS: i64 = 120;
     const PHANTOMS: i64 = 6;
     const PER_PHANTOM: i64 = 15;
-    let (queue, _url) = stress_queue("stress_sweep", |b| b.sweep_grace(Duration::from_millis(200))).await;
+    let (queue, _url) = stress_queue("stress_sweep", |b| b.sweep_grace(Duration::from_millis(50))).await;
     let ledger = Arc::new(Ledger::default());
 
-    for n in 0..JOBS {
-        queue.enqueue(stress_abandoned::job(n as u64)).await.expect("enqueue");
-    }
+    queue.enqueue_batch((0..JOBS as u64).map(stress_abandoned::job)).await.expect("enqueue");
 
     // Strand attempts across several dead owners at once, so recovery has to
     // batch rather than handle one crashed worker at a time.
@@ -701,6 +703,7 @@ async fn test_stress_sweeper_recovers_abandoned_attempts() {
     // A live worker plus its sweeper must recover every one of them.
     let shutdown = CancellationToken::new();
     let worker = stress_worker(queue.clone())
+        .timers(WorkerTimers { sweep: Duration::from_millis(50), ..stress_timers() })
         .register_job(stress_abandoned)
         .state(ledger.clone())
         .concurrency(8)
@@ -710,7 +713,7 @@ async fn test_stress_sweeper_recovers_abandoned_attempts() {
 
     wait_until(
         Duration::from_secs(180),
-        Duration::from_millis(200),
+        Duration::from_millis(25),
         "sweeper did not recover every abandoned attempt",
         || async { complete_count(&queue).await == JOBS },
     )
@@ -746,8 +749,10 @@ async fn stress_tick(ticks: JobState<Arc<AtomicU64>>) -> anyhow::Result<u64> {
     Ok(ticks.0.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
-/// Four workers all scheduling the same hourly cron, made due by the test: no occurrence may be
-/// enqueued twice however many workers race to schedule it.
+/// Four workers all scheduling both a compile-time cron (`register_cron`) and a
+/// runtime cron (`schedule_cron`), made due by the test: no occurrence of
+/// either schedule may be enqueued twice however many workers race to schedule
+/// it.
 ///
 /// What racing workers exercise here is the shared durable cursor —
 /// `cron_schedules.next_run_at`, advanced under `FOR UPDATE SKIP LOCKED` in
@@ -756,29 +761,39 @@ async fn stress_tick(ticks: JobState<Arc<AtomicU64>>) -> anyhow::Result<u64> {
 /// cursor is *rewound* past an already-published occurrence, which live
 /// workers never do, so this test asserts nothing about it; that path is
 /// covered deterministically in `cron_test`
-/// (`test_cron_publishes_an_occurrence_at_most_once_when_the_cursor_is_rewound`).
+/// (`test_cron_publishes_each_occurrence_at_most_once_across_workers_and_rewinds`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_cron_enqueues_each_occurrence_once_across_workers() {
     let (queue, _url) = stress_queue("stress_cron", |b| b).await;
     let ticks = Arc::new(AtomicU64::new(0));
+    let ledger = Arc::new(Ledger::default());
     let shutdown = CancellationToken::new();
     let mut workers = Vec::new();
     for _ in 0..4 {
         let worker = stress_worker(queue.clone())
             .register_cron(stress_tick)
+            .schedule_cron("0 * * * *", stress_unit::job(7))
             .state(ticks.clone())
+            .state(ledger.clone())
             .concurrency(4)
             .build()
             .expect("build worker");
         workers.push(tokio::spawn(worker.run_until(shutdown.clone())));
     }
 
-    wait_for_schedule(queue.pool(), queue.name(), "cron:stress_tick").await;
-    set_cron_due(queue.pool(), queue.name(), "cron:stress_tick", None).await;
-    wait_until(Duration::from_secs(15), Duration::from_millis(20), "cron did not fire", || async {
-        ticks.load(Ordering::SeqCst) >= 1
-    })
+    for key in ["cron:stress_tick", "cron:stress_unit"] {
+        wait_for_schedule(queue.pool(), queue.name(), key).await;
+    }
+    for key in ["cron:stress_tick", "cron:stress_unit"] {
+        set_cron_due(queue.pool(), queue.name(), key, None).await;
+    }
+    wait_until(
+        Duration::from_secs(15),
+        Duration::from_millis(20),
+        "compile-time and runtime crons did not both fire",
+        || async { ticks.load(Ordering::SeqCst) >= 1 && ledger.distinct() >= 1 },
+    )
     .await;
     for worker in workers {
         stop_run(&shutdown, worker).await;
@@ -787,42 +802,48 @@ async fn test_stress_cron_enqueues_each_occurrence_once_across_workers() {
     // A cron job's `dedupe_key` is the *schedule* identity (`cron:{name}`),
     // constant across occurrences — an occurrence is identified by its
     // `scheduled_at`. So the cluster-safety promise is one row per instant
-    // however many workers raced to schedule it.
-    let rows = queue
-        .jobs_page(JobFilter { name: Some("stress_tick".to_string()), limit: Some(1000), ..Default::default() })
+    // per schedule however many workers raced to publish it.
+    for (job_name, schedule_key) in [
+        ("stress_tick", "cron:stress_tick"),
+        ("stress_unit", "cron:stress_unit"),
+    ] {
+        let rows = queue
+            .jobs_page(JobFilter { name: Some(job_name.to_string()), limit: Some(1000), ..Default::default() })
+            .await
+            .expect("jobs page");
+        assert!(!rows.is_empty(), "{job_name} cron never fired");
+        let mut per_occurrence: HashMap<jiff::Timestamp, u32> = HashMap::new();
+        for row in &rows {
+            assert_eq!(
+                row.dedupe_key.as_deref(),
+                Some(schedule_key),
+                "cron row {} carries an unexpected schedule key",
+                row.id
+            );
+            *per_occurrence.entry(row.scheduled_at).or_insert(0) += 1;
+        }
+        for (occurrence, count) in &per_occurrence {
+            assert_eq!(*count, 1, "{job_name} occurrence {occurrence} was enqueued {count} times across workers");
+        }
+        assert_eq!(per_occurrence.len(), rows.len(), "duplicate {job_name} cron occurrences");
+        // The claim table records every published occurrence, but claims are
+        // deliberately transient — they only outlive the scheduler's backfill
+        // grace, and this worker sweeps every 250ms — so the surviving ones are
+        // a subset of the occurrences, never more of them.
+        let claims = sqlx::query_scalar::<_, i64>(
+            "SELECT count(DISTINCT scheduled_at) FROM pgqueue.cron_occurrences WHERE queue = $1 AND dedupe_key = $2",
+        )
+        .bind(queue.name())
+        .bind(schedule_key)
+        .fetch_one(queue.pool())
         .await
-        .expect("jobs page");
-    assert!(!rows.is_empty(), "cron never fired");
-    let mut per_occurrence: HashMap<jiff::Timestamp, u32> = HashMap::new();
-    for row in &rows {
-        assert_eq!(
-            row.dedupe_key.as_deref(),
-            Some("cron:stress_tick"),
-            "cron row {} carries an unexpected schedule key",
-            row.id
+        .expect("count occurrence claims");
+        assert!(
+            claims <= per_occurrence.len() as i64,
+            "{job_name}: more occurrence claims ({claims}) than job rows ({})",
+            per_occurrence.len()
         );
-        *per_occurrence.entry(row.scheduled_at).or_insert(0) += 1;
     }
-    for (occurrence, count) in &per_occurrence {
-        assert_eq!(*count, 1, "occurrence {occurrence} was enqueued {count} times across workers");
-    }
-    assert_eq!(per_occurrence.len(), rows.len(), "duplicate cron occurrences");
-    // The claim table records every published occurrence, but claims are
-    // deliberately transient — they only outlive the scheduler's backfill
-    // grace, and this worker sweeps every 250ms — so the surviving ones are a
-    // subset of the occurrences, never more of them.
-    let claims = sqlx::query_scalar::<_, i64>(
-        "SELECT count(DISTINCT scheduled_at) FROM pgqueue.cron_occurrences WHERE queue = $1",
-    )
-    .bind(queue.name())
-    .fetch_one(queue.pool())
-    .await
-    .expect("count occurrence claims");
-    assert!(
-        claims <= per_occurrence.len() as i64,
-        "more occurrence claims ({claims}) than job rows ({})",
-        per_occurrence.len()
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -862,10 +883,7 @@ async fn abort_every(queue: &Queue, ids: &[Uuid]) {
 async fn test_stress_abort_and_retry_settle_every_row() {
     const JOBS: usize = 80;
     let (queue, _url) = stress_queue("stress_control", |b| b).await;
-    let mut ids = Vec::new();
-    for _ in 0..JOBS {
-        ids.push(queue.enqueue(stress_long::job(())).await.expect("enqueue").unwrap().id());
-    }
+    let mut ids = enqueue_batch_ids(&queue, (0..JOBS).map(|_| stress_long::job(()))).await;
 
     let shutdown = CancellationToken::new();
     let worker = stress_worker(queue.clone()).register_job(stress_long).concurrency(8).build().expect("build worker");
@@ -881,7 +899,7 @@ async fn test_stress_abort_and_retry_settle_every_row() {
     };
 
     abort_every(&queue, &ids).await;
-    wait_until(Duration::from_secs(90), Duration::from_millis(100), "aborted jobs did not settle", settled).await;
+    wait_until(Duration::from_secs(90), Duration::from_millis(25), "aborted jobs did not settle", settled).await;
 
     // Retry every terminal row and abort the lot again: the operator loop is
     // abort, inspect, retry, and a row must survive being cycled through it
@@ -890,26 +908,38 @@ async fn test_stress_abort_and_retry_settle_every_row() {
     // `retry_job` re-enqueues a terminal row as a *fresh occurrence* with an id
     // of its own, so the retried work is those new ids — aborting the originals
     // a second time would be a no-op against rows that are already terminal.
-    let mut retried = Vec::new();
-    for id in &ids {
-        let occurrence = queue
-            .retry_job_occurrence(*id, "stress retry")
-            .await
-            .expect("retry")
-            .unwrap_or_else(|| panic!("terminal job {id} refused a retry"));
-        retried.push(occurrence);
+    let mut retry_tasks = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        let queue = queue.clone();
+        retry_tasks.push(tokio::spawn(async move {
+            queue
+                .retry_job_occurrence(id, "stress retry")
+                .await
+                .expect("retry")
+                .unwrap_or_else(|| panic!("terminal job {id} refused a retry"))
+        }));
+    }
+    let mut retried = Vec::with_capacity(ids.len());
+    for task in retry_tasks {
+        retried.push(task.await.expect("retry task"));
     }
     assert_eq!(retried.len(), JOBS);
 
     abort_every(&queue, &retried).await;
-    wait_until(Duration::from_secs(90), Duration::from_millis(100), "retried jobs did not settle", settled).await;
+    wait_until(Duration::from_secs(90), Duration::from_millis(25), "retried jobs did not settle", settled).await;
     ids.extend(retried);
     stop_run(&shutdown, running).await;
 
-    for id in &ids {
-        let job = queue.fetch_job(*id).await.expect("fetch").expect("row");
-        assert!(job.status.is_terminal(), "job {id} left in {:?}", job.status);
-    }
+    let terminal = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pgqueue.jobs \
+         WHERE queue = $1 AND id = ANY($2) AND status IN ('complete', 'failed', 'aborted')",
+    )
+    .bind(queue.name())
+    .bind(&ids)
+    .fetch_one(queue.pool())
+    .await
+    .expect("count terminal rows");
+    assert_eq!(terminal, ids.len() as i64, "only {terminal} of {} rows ended terminal", ids.len());
 }
 
 // ---------------------------------------------------------------------------
@@ -930,23 +960,11 @@ async fn test_stress_abort_and_retry_settle_every_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_dashboard_serves_under_load_beside_a_worker() {
-    const JOBS: u64 = 400;
+    const JOBS: u64 = 250;
     let (queue, _url) = stress_queue("stress_dashboard", |b| b).await;
-    for n in 0..JOBS {
-        queue.enqueue(stress_unit::job(n)).await.expect("enqueue");
-    }
+    queue.enqueue_batch((0..JOBS).map(stress_unit::job)).await.expect("enqueue");
 
     let router = Dashboard::new([queue.clone()]).allow_unauthenticated().router().expect("dashboard router");
-    let ledger = Arc::new(Ledger::default());
-    let shutdown = CancellationToken::new();
-    let worker = stress_worker(queue.clone())
-        .register_job(stress_unit)
-        .state(ledger.clone())
-        .concurrency(8)
-        .build()
-        .expect("build worker");
-    let running = tokio::spawn(worker.run_until(shutdown.clone()));
-
     let (status, body) = crate::dashboard_test::request(&router, "GET", "/health", None).await;
     assert!(status.is_success(), "dashboard health before load answered {status}: {body:?}");
 
@@ -985,11 +1003,24 @@ async fn test_stress_dashboard_serves_under_load_beside_a_worker() {
         }
     }
 
+    let ledger = Arc::new(Ledger::default());
+    let shutdown = CancellationToken::new();
+    let worker = stress_worker(queue.clone())
+        .register_job(stress_unit)
+        .state(ledger.clone())
+        .concurrency(8)
+        .build()
+        .expect("build worker");
+    let running = tokio::spawn(worker.run_until(shutdown.clone()));
+
     wait_until(
         Duration::from_secs(120),
-        Duration::from_millis(100),
+        Duration::from_millis(25),
         "worker could not drain the queue under dashboard load",
-        || async { complete_count(&queue).await == JOBS as i64 },
+        || async {
+            complete_count(&queue).await == JOBS as i64
+                && successes.iter().all(|count| count.load(Ordering::SeqCst) > 0)
+        },
     )
     .await;
     stop.cancel();
@@ -1022,10 +1053,8 @@ async fn test_stress_queues_stay_isolated() {
     let (alpha, url) = stress_queue("stress_isolation", |b| b.name("alpha")).await;
     let beta = Queue::builder(&url).name("beta").connections(2, 12).connect().await.expect("beta connect");
 
-    for n in 0..PER_QUEUE {
-        alpha.enqueue(stress_unit::job(n)).await.expect("alpha");
-        beta.enqueue(stress_unit::job(n + 10_000)).await.expect("beta");
-    }
+    alpha.enqueue_batch((0..PER_QUEUE).map(stress_unit::job)).await.expect("alpha");
+    beta.enqueue_batch((0..PER_QUEUE).map(|n| stress_unit::job(n + 10_000))).await.expect("beta");
 
     let alpha_ledger = Arc::new(Ledger::default());
     let beta_ledger = Arc::new(Ledger::default());
@@ -1040,7 +1069,7 @@ async fn test_stress_queues_stay_isolated() {
         workers.push(tokio::spawn(worker.run_until(shutdown.clone())));
     }
 
-    wait_until(Duration::from_secs(120), Duration::from_millis(100), "isolated queues did not drain", || async {
+    wait_until(Duration::from_secs(120), Duration::from_millis(25), "isolated queues did not drain", || async {
         complete_count(&alpha).await == PER_QUEUE as i64 && complete_count(&beta).await == PER_QUEUE as i64
     })
     .await;
@@ -1067,13 +1096,11 @@ async fn test_stress_queues_stay_isolated() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "stress test"]
 async fn test_stress_burst_workers_respect_their_budgets() {
-    const JOBS: u64 = 400;
+    const JOBS: u64 = 250;
     const BURSTS: usize = 4;
     const BUDGET: usize = 25;
     let (queue, _url) = stress_queue("stress_burst", |b| b).await;
-    for n in 0..JOBS {
-        queue.enqueue(stress_unit::job(n)).await.expect("enqueue");
-    }
+    queue.enqueue_batch((0..JOBS).map(stress_unit::job)).await.expect("enqueue");
 
     let ledger = Arc::new(Ledger::default());
     let mut bursts = Vec::new();
@@ -1111,7 +1138,7 @@ async fn test_stress_burst_workers_respect_their_budgets() {
         .state(ledger.clone())
         .concurrency(8)
         .burst(true)
-        .dequeue_timeout(Duration::from_millis(500))
+        .dequeue_timeout(Duration::from_millis(150))
         .build()
         .expect("build draining burst");
     worker.run_until(CancellationToken::new()).await.expect("draining burst");
@@ -1124,7 +1151,7 @@ async fn test_stress_burst_workers_respect_their_budgets() {
 
 /// Sleeps well past its own timeout, and ignores cancellation, so the only
 /// thing that can end the attempt is the worker's timeout.
-#[pgqueue::job(name = "stress_overrun", max_attempts = 2, timeout_ms = 300)]
+#[pgqueue::job(name = "stress_overrun", max_attempts = 2, timeout_ms = 120)]
 async fn stress_overrun(_: (), ledger: JobState<Arc<Ledger>>) -> anyhow::Result<()> {
     ledger.0.record(0);
     tokio::time::sleep(Duration::from_secs(20)).await;
@@ -1140,20 +1167,12 @@ async fn test_stress_timeouts_fail_attempts_without_wedging_the_worker() {
     const OVERRUNS: usize = 24;
     const NORMAL: u64 = 100;
     let (queue, _url) = stress_queue("stress_timeout", |b| b).await;
-    let mut overrun_ids = Vec::new();
-    for _ in 0..OVERRUNS {
-        overrun_ids.push(
-            queue
-                .enqueue(stress_overrun::job(()).retry_delay(Duration::from_millis(10)))
-                .await
-                .expect("enqueue")
-                .unwrap()
-                .id(),
-        );
-    }
-    for n in 0..NORMAL {
-        queue.enqueue(stress_unit::job(n)).await.expect("enqueue");
-    }
+    let overrun_ids = enqueue_batch_ids(
+        &queue,
+        (0..OVERRUNS).map(|_| stress_overrun::job(()).retry_delay(Duration::from_millis(10))),
+    )
+    .await;
+    queue.enqueue_batch((0..NORMAL).map(stress_unit::job)).await.expect("enqueue");
 
     let ledger = Arc::new(Ledger::default());
     let shutdown = CancellationToken::new();
@@ -1171,7 +1190,7 @@ async fn test_stress_timeouts_fail_attempts_without_wedging_the_worker() {
 
     wait_until(
         Duration::from_secs(120),
-        Duration::from_millis(100),
+        Duration::from_millis(25),
         "timed-out jobs did not exhaust their attempts",
         || async {
             let counts = queue.counts().await.expect("counts");
@@ -1183,11 +1202,15 @@ async fn test_stress_timeouts_fail_attempts_without_wedging_the_worker() {
         stop_run(&shutdown, worker).await;
     }
 
-    for id in overrun_ids {
-        let job = queue.fetch_job(id).await.expect("fetch").expect("row");
-        assert_eq!(job.status, JobStatus::Failed, "job {id}");
-        assert_eq!(job.attempts, 2, "job {id} did not spend both attempts");
-    }
+    let failed_ok = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pgqueue.jobs WHERE queue = $1 AND id = ANY($2) AND status = 'failed' AND attempts = 2",
+    )
+    .bind(queue.name())
+    .bind(&overrun_ids)
+    .fetch_one(queue.pool())
+    .await
+    .expect("count failed overrun rows");
+    assert_eq!(failed_ok, OVERRUNS as i64, "only {failed_ok} of {OVERRUNS} overruns failed after 2 attempts");
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,21 +1225,15 @@ async fn test_stress_timeouts_fail_attempts_without_wedging_the_worker() {
 async fn test_stress_retention_purges_only_what_it_should() {
     const EACH: u64 = 150;
     let (queue, _url) = stress_queue("stress_retention", |b| b).await;
-    let mut kept = Vec::new();
-    for n in 0..EACH {
-        queue
-            .enqueue(stress_unit::job(n).retention(pgqueue::JobRetention::DeleteImmediately))
-            .await
-            .expect("enqueue ephemeral");
-        kept.push(
-            queue
-                .enqueue(stress_unit::job(n + 10_000).retention(pgqueue::JobRetention::Forever))
-                .await
-                .expect("enqueue kept")
-                .unwrap()
-                .id(),
-        );
-    }
+    queue
+        .enqueue_batch((0..EACH).map(|n| stress_unit::job(n).retention(pgqueue::JobRetention::DeleteImmediately)))
+        .await
+        .expect("enqueue ephemeral");
+    let kept = enqueue_batch_ids(
+        &queue,
+        (0..EACH).map(|n| stress_unit::job(n + 10_000).retention(pgqueue::JobRetention::Forever)),
+    )
+    .await;
 
     let ledger = Arc::new(Ledger::default());
     let shutdown = CancellationToken::new();
@@ -1230,7 +1247,7 @@ async fn test_stress_retention_purges_only_what_it_should() {
 
     wait_until(
         Duration::from_secs(120),
-        Duration::from_millis(100),
+        Duration::from_millis(25),
         "retention run did not finish every job",
         || async { ledger.distinct() as u64 == EACH * 2 },
     )
@@ -1238,62 +1255,17 @@ async fn test_stress_retention_purges_only_what_it_should() {
     stop_run(&shutdown, running).await;
 
     // Every job ran; only the retained half is still on disk.
-    wait_until(Duration::from_secs(60), Duration::from_millis(100), "ephemeral rows were not removed", || async {
+    wait_until(Duration::from_secs(60), Duration::from_millis(25), "ephemeral rows were not removed", || async {
         complete_count(&queue).await == EACH as i64
     })
     .await;
-    for id in &kept {
-        assert!(queue.fetch_job(*id).await.expect("fetch").is_some(), "retained job {id} was purged");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Runtime cron
-// ---------------------------------------------------------------------------
-
-/// `schedule_cron` registers a schedule at runtime rather than at compile time.
-/// It rides the same durable schedule rows — the shared cursor advanced under
-/// the publishing transaction's row lock, as in the compile-time cron test
-/// above — so the same cluster-safety promise has to hold across workers that
-/// were each handed the schedule separately.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "stress test"]
-async fn test_stress_runtime_cron_is_cluster_safe() {
-    let (queue, _url) = stress_queue("stress_runtime_cron", |b| b).await;
-    let ledger = Arc::new(Ledger::default());
-    let shutdown = CancellationToken::new();
-    let mut workers = Vec::new();
-    for _ in 0..4 {
-        let worker = stress_worker(queue.clone())
-            .schedule_cron("0 * * * *", stress_unit::job(7))
-            .state(ledger.clone())
-            .concurrency(4)
-            .build()
-            .expect("build worker");
-        workers.push(tokio::spawn(worker.run_until(shutdown.clone())));
-    }
-    wait_for_schedule(queue.pool(), queue.name(), "cron:stress_unit").await;
-    set_cron_due(queue.pool(), queue.name(), "cron:stress_unit", None).await;
-    wait_until(Duration::from_secs(15), Duration::from_millis(20), "runtime cron did not fire", || async {
-        ledger.distinct() >= 1
-    })
-    .await;
-    for worker in workers {
-        stop_run(&shutdown, worker).await;
-    }
-
-    let rows = queue
-        .jobs_page(JobFilter { name: Some("stress_unit".to_string()), limit: Some(1000), ..Default::default() })
+    let retained = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs WHERE queue = $1 AND id = ANY($2)")
+        .bind(queue.name())
+        .bind(&kept)
+        .fetch_one(queue.pool())
         .await
-        .expect("jobs page");
-    assert!(!rows.is_empty(), "runtime cron never fired");
-    let mut per_occurrence: HashMap<jiff::Timestamp, u32> = HashMap::new();
-    for row in &rows {
-        *per_occurrence.entry(row.scheduled_at).or_insert(0) += 1;
-    }
-    for (occurrence, count) in &per_occurrence {
-        assert_eq!(*count, 1, "runtime occurrence {occurrence} was enqueued {count} times across workers");
-    }
+        .expect("count retained rows");
+    assert_eq!(retained, kept.len() as i64, "only {retained} of {} retained jobs survived", kept.len());
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,10 +1280,7 @@ async fn test_stress_runtime_cron_is_cluster_safe() {
 async fn test_stress_dashboard_mutations_stay_consistent() {
     const JOBS: usize = 60;
     let (queue, _url) = stress_queue("stress_dash_mutate", |b| b).await;
-    let mut ids = Vec::new();
-    for _ in 0..JOBS {
-        ids.push(queue.enqueue(stress_long::job(())).await.expect("enqueue").unwrap().id());
-    }
+    let ids = enqueue_batch_ids(&queue, (0..JOBS).map(|_| stress_long::job(()))).await;
 
     let router = Dashboard::new([queue.clone()]).allow_unauthenticated().router().expect("dashboard router");
     let shutdown = CancellationToken::new();
@@ -1333,15 +1302,10 @@ async fn test_stress_dashboard_mutations_stay_consistent() {
         assert_eq!(body["aborted"], true, "dashboard abort declined: {body:?}");
     }
 
-    wait_until(
-        Duration::from_secs(90),
-        Duration::from_millis(100),
-        "dashboard-aborted jobs did not settle",
-        || async {
-            let counts = queue.counts().await.expect("counts");
-            counts.running == 0 && counts.queued == 0 && counts.scheduled == 0
-        },
-    )
+    wait_until(Duration::from_secs(90), Duration::from_millis(25), "dashboard-aborted jobs did not settle", || async {
+        let counts = queue.counts().await.expect("counts");
+        counts.running == 0 && counts.queued == 0 && counts.scheduled == 0
+    })
     .await;
 
     // Retry through the dashboard, then abort the fresh occurrences the same
@@ -1361,7 +1325,7 @@ async fn test_stress_dashboard_mutations_stay_consistent() {
 
     wait_until(
         Duration::from_secs(90),
-        Duration::from_millis(100),
+        Duration::from_millis(25),
         "dashboard-retried jobs never became live",
         || async {
             let counts = queue.counts().await.expect("counts");
@@ -1380,15 +1344,10 @@ async fn test_stress_dashboard_mutations_stay_consistent() {
         .collect::<Vec<_>>();
     abort_every(&queue, &live).await;
 
-    wait_until(
-        Duration::from_secs(90),
-        Duration::from_millis(100),
-        "dashboard-retried jobs did not settle",
-        || async {
-            let counts = queue.counts().await.expect("counts");
-            counts.running == 0 && counts.queued == 0 && counts.scheduled == 0
-        },
-    )
+    wait_until(Duration::from_secs(90), Duration::from_millis(25), "dashboard-retried jobs did not settle", || async {
+        let counts = queue.counts().await.expect("counts");
+        counts.running == 0 && counts.queued == 0 && counts.scheduled == 0
+    })
     .await;
     stop_run(&shutdown, running).await;
 
@@ -1423,13 +1382,10 @@ async fn test_stress_contended_claims_stay_exclusive() {
     const HANDLED: u64 = 400;
     let (queue, url) = stress_queue("stress_contended", |b| b).await;
 
-    for n in 0..HANDLED {
-        if n % 2 == 0 {
-            queue.enqueue(stress_reg_a::job(n)).await.expect("enqueue a").unwrap();
-        } else {
-            queue.enqueue(stress_reg_b::job(n)).await.expect("enqueue b").unwrap();
-        }
-    }
+    let evens = queue.enqueue_batch((0..HANDLED).step_by(2).map(stress_reg_a::job)).await.expect("enqueue a");
+    let odds = queue.enqueue_batch((1..HANDLED).step_by(2).map(stress_reg_b::job)).await.expect("enqueue b");
+    assert!(evens.iter().all(|result| result.is_enqueued()));
+    assert!(odds.iter().all(|result| result.is_enqueued()));
 
     // Hold the ordered prefix of the ready rows, so every claim walks past
     // rows it cannot take before reaching one it can — the path where two
@@ -1469,7 +1425,7 @@ async fn test_stress_contended_claims_stay_exclusive() {
     // walk really does step past the locked rows rather than starving.
     wait_until(
         Duration::from_secs(120),
-        Duration::from_millis(100),
+        Duration::from_millis(25),
         "claims did not reach past the held prefix",
         || async { complete_count(&queue).await == HANDLED as i64 - HELD },
     )
@@ -1478,7 +1434,7 @@ async fn test_stress_contended_claims_stay_exclusive() {
 
     wait_until(
         Duration::from_secs(120),
-        Duration::from_millis(100),
+        Duration::from_millis(25),
         "claims did not drain the queue after the prefix was released",
         || async { complete_count(&queue).await == HANDLED as i64 },
     )

@@ -12,26 +12,43 @@ services:
       # These are guessable development credentials, so bind them to loopback
       # rather than publishing them on every interface.
       - "127.0.0.1:${PGQUEUE_POSTGRES_PORT:-3532}:5432"
-    # The three durability settings below trade crash safety for test speed and
-    # make this database deliberately non-durable: a commit is acknowledged
-    # before its WAL record is on disk, so killing the container loses
-    # transactions it already confirmed (measured at 3,263 of them for one
-    # SIGKILL). That is fine for a suite that recreates its schema per test, and
-    # it is exactly wrong in production, where it voids the at-least-once
+    # The settings below trade crash safety for test speed and make this
+    # database deliberately non-durable: its data lives in tmpfs and commits are
+    # acknowledged before their WAL record is on disk, so killing or restarting
+    # the container loses everything it confirmed (measured at 3,263 commits for
+    # one SIGKILL). That is fine for a suite that recreates its schema per test,
+    # and it is exactly wrong in production, where it voids the at-least-once
     # delivery guarantee. A crash-recovery test must set
     # `synchronous_commit = on` for its own database before it can assert
     # anything.
+    shm_size: 512m
+    tmpfs:
+      # Official PostgreSQL 18 images store PGDATA under `/var/lib/postgresql`.
+      - /var/lib/postgresql:size=2G
     command: >-
       postgres
       -c fsync=off
       -c synchronous_commit=off
       -c full_page_writes=off
+      -c wal_level=minimal
+      -c max_wal_senders=0
+      -c autovacuum=off
+      -c jit=off
+      -c shared_buffers=256MB
+      -c work_mem=16MB
+      -c maintenance_work_mem=128MB
+      -c checkpoint_timeout=1h
+      -c max_wal_size=2GB
+      -c bgwriter_lru_maxpages=0
       -c shared_preload_libraries=pg_stat_statements
       -c pg_stat_statements.track=all
+      -c pg_stat_statements.track_utility=off
       -c pg_stat_statements.max=100000
       -c max_connections=300
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pgqueue"]
-      interval: 1s
+      # Check over TCP: while the image initializes the database, which tmpfs makes it do on every start, its temporary
+      # server answers on the Unix socket alone.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U pgqueue"]
+      interval: 250ms
       timeout: 3s
-      retries: 30
+      retries: 60

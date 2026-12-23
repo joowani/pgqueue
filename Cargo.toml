@@ -11,13 +11,44 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Optimize hot runtime and proc-macro dependencies in dev/test builds so JSON,
+# SQLx wire decoding, Tokio scheduling, crypto, and macro parsing stay fast
+# without slowing incremental rebuilds of workspace crates.
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.sqlx-core]
+opt-level = 2
+
+[profile.dev.package.sqlx-postgres]
+opt-level = 2
+
+[profile.dev.package.tokio]
+opt-level = 2
+
+[profile.dev.package.cronexpr]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.syn]
+opt-level = 2
+
+[profile.dev.package.quote]
+opt-level = 2
+
+[profile.dev.package.proc-macro2]
+opt-level = 2
+
 [profile.debugging]
 inherits = "dev"
 debug = true
 
-# Include debug information for dependencies when using a debugger.
+# Include debug information and disable optimization for dependencies when using a debugger.
 [profile.debugging.package."*"]
 debug = true
+opt-level = 0
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

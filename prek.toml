@@ -10,9 +10,10 @@ default_install_hook_types = ["pre-commit", "pre-push"]
 # Hooks run in tiers by `priority`, cheapest first, and the run stops after the first tier with a failure:
 #   0-3  the fixers, which each rewrite files, so each runs alone, before anything reads them
 #   4    fast read-only checks: built-ins, parity, shellcheck, actionlint, zizmor, line width, migrations, dashboard
-#        tests, rustfmt, audit
-#   5    Clippy, which compiles
-#   6-7  pre-push Rust test and stress suites, run one after another since both share PostgreSQL
+#        tests, rustfmt (plus pre-push dependency audit)
+#   5    Clippy (all targets/features on commit)
+#   6    pre-push Clippy feature-isolation checks (default and dashboard builds)
+#   7-8  pre-push Rust test and stress suites, run one after another since both share PostgreSQL
 fail_fast = true
 
 # Report only failing hooks locally, with their output in full. CI passes `--no-hide-status`.
@@ -148,12 +149,14 @@ include_deleted = true
 pass_filenames = false
 priority = 4
 
-# A new advisory or a yanked crate can flag an unchanged lock file, so the audit runs whatever changed, as in CI.
+# A new advisory or a yanked crate can flag an unchanged lock file, so the audit runs whatever changed, on push and in
+# CI (kept off commit so commits stay fast and work offline).
 [[repos.hooks]]
 id = "audit-rust"
 name = "audit rust dependencies"
 entry = "shell/scripts/check audit"
 language = "system"
+stages = ["pre-push"]
 always_run = true
 pass_filenames = false
 priority = 4
@@ -179,8 +182,29 @@ include_deleted = true
 pass_filenames = false
 priority = 5
 
-# The test and stress hooks run on push rather than commit, to keep commits under 30 seconds. Besides what clippy
-# reads, the Rust suite reads the database settings, the embedded dashboard, and its own fixtures.
+[[repos.hooks]]
+id = "check-rust-features"
+name = "run clippy feature checks"
+entry = "shell/scripts/check clippy-features"
+language = "system"
+stages = ["pre-push"]
+files = { glob = [
+    "**/*.rs",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "clippy.toml",
+    "rust-toolchain.toml",
+    "pgqueue/sqlx.toml",
+    "pgqueue/migrations/**",
+    "shell/scripts/check",
+] }
+include_deleted = true
+pass_filenames = false
+require_serial = true
+priority = 6
+
+# The test and stress hooks run on push rather than commit, to keep commits fast. Besides what clippy reads, the Rust
+# suite reads the database settings, the embedded dashboard, and its own fixtures.
 [[repos.hooks]]
 id = "test-rust"
 name = "run rust tests"
@@ -199,13 +223,12 @@ files = { glob = [
     "pgqueue/dashboard/**",
     "pgqueue/tests/fixtures/**",
     "pgqueue/tests/macros/**",
-    "shell/scripts/migrate",
     "shell/scripts/test",
 ] }
 include_deleted = true
 pass_filenames = false
 require_serial = true
-priority = 6
+priority = 7
 
 [[repos.hooks]]
 id = "test-stress"
@@ -218,17 +241,13 @@ files = { glob = [
     "**/Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
-    "README.md",
     "compose.yaml",
     "pgqueue/sqlx.toml",
     "pgqueue/migrations/**",
     "pgqueue/dashboard/**",
-    "pgqueue/tests/fixtures/**",
-    "pgqueue/tests/macros/**",
-    "shell/scripts/migrate",
     "shell/scripts/stress",
 ] }
 include_deleted = true
 pass_filenames = false
 require_serial = true
-priority = 7
+priority = 8

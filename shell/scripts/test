@@ -5,9 +5,13 @@ set -euo pipefail
 # prek runs this suite on push and in CI, never on commit, which has to stay fast. The dashboard's JavaScript tests take
 # well under a second, so prek runs them in their own hook on every commit that touches the dashboard.
 
-# Source rather than run, to reuse its `DATABASE_URL` and its `cd` to the repository root.
-# shellcheck source=shell/scripts/migrate
-source "${BASH_SOURCE[0]%/*}/migrate"
+cd "${BASH_SOURCE[0]%/*}/../.."
+export DATABASE_URL="${DATABASE_URL:-postgres://pgqueue:pgqueue@localhost:${PGQUEUE_POSTGRES_PORT:-3532}/pgqueue}"
+
+# Every test creates and migrates its own database, so only PostgreSQL itself needs to be reachable; skipping
+# `pgqueue-migrate` avoids compiling and linking a default-features binary before the instrumented suite builds. Run
+# `up` even when PostgreSQL already answers, so a change to `compose.yaml` recreates the container, as in CI.
+docker compose up -d --wait postgres
 
 # Reset the query-count table, which fills with dead test databases and then evicts rows the tests measure against.
 # Run psql in the Compose container, so the host needs no PostgreSQL client.

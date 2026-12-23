@@ -158,6 +158,59 @@ export const matchesNoJobName = (name) => name.includes("\0") || exceedsJobNameL
 export const isSuggestionResponseCurrent = (view, requestId, prefix) =>
   view.suggestionRequest === requestId && view.query === prefix;
 
+// calendar/numberingSystem are load-bearing: clockText pastes these parts into
+// a fixed YYYY-MM-DD, and a locale default would render th-TH as Buddhist 2569
+// or fa-IR in Persian digits, disagreeing with the ISO `datetime=` when()
+// writes on the same element.
+/** @type {Intl.DateTimeFormatOptions} */
+const CALENDAR_OPTIONS = {
+  calendar: "gregory",
+  numberingSystem: "latn",
+};
+
+/** @type {Intl.DateTimeFormatOptions} */
+const DATE_OPTIONS = {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  ...CALENDAR_OPTIONS,
+};
+
+/** @type {Intl.DateTimeFormatOptions} */
+const TIME_OPTIONS = {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+  ...CALENDAR_OPTIONS,
+};
+
+// The engine can report a zone it then refuses: V8 resolves `Etc/Unknown` where it cannot detect one (an empty `TZ`,
+// some minimal containers), and the formatters below threw on it while this module loaded, leaving the page on
+// "Loading…" for good.
+const usableTimeZone = (zone) => {
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: zone });
+    return zone;
+  } catch {
+    return "UTC";
+  }
+};
+
+// Cached per time zone so repeated boots (in tests) avoid constructing fresh Intl formatters every time.
+const clockFormatCache = new Map();
+const clockFormats = (timeZone) => {
+  let cached = clockFormatCache.get(timeZone);
+  if (!cached) {
+    cached = {
+      date: new Intl.DateTimeFormat(undefined, { ...DATE_OPTIONS, timeZone }),
+      time: new Intl.DateTimeFormat(undefined, { ...TIME_OPTIONS, timeZone }),
+    };
+    clockFormatCache.set(timeZone, cached);
+  }
+  return cached;
+};
+
 /* pgqueue dashboard — no-build-step vanilla JS SPA.
  * Routes:  /            queues overview
  *          /queues/:q          queue detail (workers, jobs, crons)
@@ -165,28 +218,15 @@ export const isSuggestionResponseCurrent = (view, requestId, prefix) =>
  *          /queues/:q/jobs/:id job detail (payload/result, retry/abort)
  * Data refreshes every 5s while visible; navigation uses pushState.
  */
-const startDashboard = () => {
-  "use strict";
-
+export const startDashboard = (moduleUrl = import.meta.url) => {
   const ROOT = document.querySelector('meta[name="pgqueue-root"]')?.content || "";
   const DASHBOARD_USER = document.querySelector('meta[name="pgqueue-user"]')?.content || "anonymous";
   const AUTH_ENABLED = document.querySelector('meta[name="pgqueue-auth-enabled"]')?.content === "true";
   // The fingerprint the shell loaded this module with, `app.mjs?v=…`. `/static/` files are cached for an hour, and the
   // templates stamp every URL they link with it so an upgrade replaces them at once. The breadcrumb logo is the one
   // asset linked from here, and its bare URL was a cache entry no upgrade invalidated: the old logo, for up to an hour.
-  const ASSET_VERSION = new URL(import.meta.url).searchParams.get("v");
+  const ASSET_VERSION = new URL(moduleUrl).searchParams.get("v");
   const ASSET_QUERY = ASSET_VERSION ? `?v=${encodeURIComponent(ASSET_VERSION)}` : "";
-  // The engine can report a zone it then refuses: V8 resolves `Etc/Unknown` where it cannot detect one (an empty `TZ`,
-  // some minimal containers), and the formatters below threw on it while this module loaded, leaving the page on
-  // "Loading…" for good.
-  const usableTimeZone = (zone) => {
-    try {
-      new Intl.DateTimeFormat(undefined, { timeZone: zone });
-      return zone;
-    } catch {
-      return "UTC";
-    }
-  };
   const DASHBOARD_TIME_ZONE = usableTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   const app = document.getElementById("app");
   // The one live region, kept outside #app by index.html so that no paint replaces it: a region a repaint swaps in, or
@@ -324,38 +364,7 @@ const startDashboard = () => {
       ? '<span class="truncated" title="These statistics are too large to show here.">… truncated</span>'
       : esc(render(worker.stats?.[key]));
 
-  // calendar/numberingSystem are load-bearing: clockText pastes these parts into
-  // a fixed YYYY-MM-DD, and a locale default would render th-TH as Buddhist 2569
-  // or fa-IR in Persian digits, disagreeing with the ISO `datetime=` when()
-  // writes on the same element.
-  /** @type {Intl.DateTimeFormatOptions} */
-  const calendarOptions = {
-    calendar: "gregory",
-    numberingSystem: "latn",
-  };
-
-  /** @type {Intl.DateTimeFormatOptions} */
-  const dateOptions = {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    ...calendarOptions,
-  };
-
-  /** @type {Intl.DateTimeFormatOptions} */
-  const timeOptions = {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-    ...calendarOptions,
-  };
-
   // A timestamp is printed in two zones: the browser's for its text, UTC for its title.
-  const clockFormats = (timeZone) => ({
-    date: new Intl.DateTimeFormat(undefined, { ...dateOptions, timeZone }),
-    time: new Intl.DateTimeFormat(undefined, { ...timeOptions, timeZone }),
-  });
   const localClock = clockFormats(DASHBOARD_TIME_ZONE);
   const utcClock = clockFormats("UTC");
 

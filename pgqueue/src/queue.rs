@@ -280,6 +280,18 @@ impl Drop for QueueDoneSubscription {
 const LISTENER_RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
 const LISTENER_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListenerReconnect {
+    pub(crate) initial: Duration,
+    pub(crate) max: Duration,
+}
+
+impl Default for ListenerReconnect {
+    fn default() -> Self {
+        Self { initial: LISTENER_RECONNECT_INITIAL_DELAY, max: LISTENER_RECONNECT_MAX_DELAY }
+    }
+}
+
 /// How the notification listener proves that a session with nothing to say is still there.
 ///
 /// A `LISTEN` session that receives nothing sends nothing, and sqlx sets no TCP keepalive, so a connection a NAT or
@@ -340,6 +352,7 @@ impl QueueNotifyListener {
         let connect_options = (*database.pool().connect_options()).clone();
         let pool = listener_pool(&connect_options);
         let probe = database.listener_probe();
+        let reconnect = database.listener_reconnect();
         let notify_channel = database.notify_channel().to_string();
         let done_channel = database.done_channel().to_string();
 
@@ -373,7 +386,7 @@ impl QueueNotifyListener {
                     None
                 }
             };
-            let mut reconnect_delay = LISTENER_RECONNECT_INITIAL_DELAY;
+            let mut reconnect_delay = reconnect.initial;
             loop {
                 // Every lost session ends up here for a fresh subscription, one that merely disconnected included.
                 // Polling covers the notifications lost while it is rebuilt.
@@ -381,14 +394,14 @@ impl QueueNotifyListener {
                     tokio::time::sleep(reconnect_delay).await;
                     match connect_notify_listener(&pool, &notify_channel, &done_channel, probe.timeout).await {
                         Ok(reconnected) => {
-                            reconnect_delay = LISTENER_RECONNECT_INITIAL_DELAY;
+                            reconnect_delay = reconnect.initial;
                             listener = Some(reconnected);
                             connected_flag.store(true, Ordering::Release);
                             health_tx.send_replace(None);
                             let _ = wakeup_tx.send(());
                         }
                         Err(error) => {
-                            reconnect_delay = (reconnect_delay * 2).min(LISTENER_RECONNECT_MAX_DELAY);
+                            reconnect_delay = (reconnect_delay * 2).min(reconnect.max);
                             health_tx.send_replace(Some(error.to_string()));
                             tracing::warn!(
                                 queue = %queue_name,
@@ -1260,10 +1273,18 @@ impl std::fmt::Debug for Queue {
 mod listener_tests {
     use super::*;
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_dropping_waiters_preserves_other_registrations_for_the_same_job(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
-        let listener = queue.notify_listener();
+    #[tokio::test]
+    async fn test_dropping_waiters_preserves_other_registrations_for_the_same_job() {
+        let (wakeup, _) = broadcast::channel(16);
+        let (health, _) = watch::channel(None);
+        let listener = QueueNotifyListener {
+            wakeup,
+            done: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            connected: Arc::new(AtomicBool::new(false)),
+            health,
+            next_done_key: AtomicU64::new(0),
+            task: tokio::spawn(std::future::pending()),
+        };
         let id = Uuid::now_v7();
         let mut keep = listener.subscribe_done(id);
         let others = (0..1024).map(|_| listener.subscribe_done(id)).collect::<Vec<_>>();
@@ -1284,5 +1305,11 @@ mod listener_tests {
         assert_eq!(keep.try_recv().unwrap().id, id);
         drop(keep);
         assert!(listener.done.lock().unwrap().is_empty());
+
+        // Pin production reconnect defaults since integration tests shorten them.
+        assert_eq!(
+            ListenerReconnect::default(),
+            ListenerReconnect { initial: Duration::from_millis(500), max: Duration::from_secs(5) }
+        );
     }
 }

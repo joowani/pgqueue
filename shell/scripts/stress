@@ -4,13 +4,18 @@ set -euo pipefail
 
 # prek runs this suite on push and in CI, never on commit, which has to stay fast.
 
-# Source rather than run, to reuse its `DATABASE_URL` and its `cd` to the repository root.
-# shellcheck source=shell/scripts/migrate
-source "${BASH_SOURCE[0]%/*}/migrate"
+cd "${BASH_SOURCE[0]%/*}/../.."
+export DATABASE_URL="${DATABASE_URL:-postgres://pgqueue:pgqueue@localhost:${PGQUEUE_POSTGRES_PORT:-3532}/pgqueue}"
 
-# The `#[ignore]`d tier: sustained-load tests that assert the library's invariants under real contention and run for
-# seconds to tens of seconds each. Every case creates its own concurrent workload; running cases in parallel only adds
-# machine-dependent contention between independent databases. Forward arguments so a run can be narrowed, as in
-# `shell/scripts/stress dedupe`. `--tests` leaves the doctests out: none is a stress test, so building them only
-# costs time, and under `--ignored` rustdoc would compile and run any `ignore` example.
-cargo test --locked --workspace --all-features --tests -- --ignored --test-threads=1 "$@"
+# Run `up` even when PostgreSQL already answers, so a change to `compose.yaml` recreates the container, as in CI.
+docker compose up -d --wait postgres
+
+# The `#[ignore]`d tier: sustained-load tests that assert invariants under contention, each against its own database
+# with a bounded pool (<= 12 connections, well under Compose's `max_connections = 300`). Capping at 4 threads keeps
+# cross-database contention low while cutting wall time substantially. Reuse `cargo llvm-cov`'s already-compiled
+# `integration` binary (`--no-report`) so push and CI do not compile and link the crate a second time; every ignored
+# test lives in `integration`, so no other test binary or doctest needs to run.
+cpus="$(getconf _NPROCESSORS_ONLN)"
+stress_threads="${STRESS_TEST_THREADS:-$((cpus < 4 ? cpus : 4))}"
+cargo llvm-cov --locked --quiet --no-report --workspace --test integration --all-features -- \
+    --ignored --test-threads="${stress_threads}" "$@"

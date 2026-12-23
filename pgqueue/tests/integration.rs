@@ -26,6 +26,8 @@ mod cron_test;
 mod dashboard_test;
 #[path = "job_test.rs"]
 mod job_test;
+#[path = "macro_pass_test.rs"]
+pub mod macro_pass_test;
 #[path = "queue_test.rs"]
 mod queue_test;
 #[path = "robustness_test.rs"]
@@ -172,8 +174,10 @@ pub fn init_tracing() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // Keep `pgqueue=trace` so coverage exercises every internal trace/debug event while silencing noisy
+        // sqlx/hyper/tokio wire logs across hundreds of tests.
         let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::level_filters::LevelFilter::TRACE)
+            .with_env_filter(tracing_subscriber::EnvFilter::new("warn,pgqueue=trace"))
             .with_test_writer()
             .try_init();
     });
@@ -741,6 +745,21 @@ pub async fn expect_silence(listener: &mut sqlx::postgres::PgListener, what: &st
     assert!(tokio::time::timeout(Duration::from_millis(300), listener.recv()).await.is_err(), "{what} must not notify");
 }
 
+/// Asserts that no notification was committed on `channel` ahead of a sentinel `pg_notify`. Because PostgreSQL
+/// delivers `NOTIFY` in strict commit order, seeing the sentinel next proves nothing earlier notified, in ~1ms
+/// instead of sleeping 300ms.
+pub async fn assert_no_notification_before_sentinel(
+    pool: &PgPool,
+    listener: &mut sqlx::postgres::PgListener,
+    channel: &str,
+    what: &str,
+) {
+    const SENTINEL: &str = "__pgqueue_test_sentinel__";
+    sqlx::query("SELECT pg_notify($1, $2)").bind(channel).bind(SENTINEL).execute(pool).await.expect("send sentinel");
+    let notification = expect_notification(listener, "sentinel notification").await;
+    assert_eq!(notification.payload(), SENTINEL, "{what} must not notify, got {:?}", notification.payload());
+}
+
 /// How many backends of this test's database are queued for an advisory lock.
 pub async fn advisory_lock_waiters(pool: &PgPool) -> i64 {
     sqlx::query_scalar::<_, i64>(
@@ -808,25 +827,29 @@ pub fn admin_url() -> String {
 /// path costs. They use `pg_stat_statements`, which `compose.yaml` preloads.
 pub struct Stats {
     conn: PgConnection,
-    dbname: String,
+    dbid: i64,
 }
 
 impl Stats {
     /// Fails on a server without `pg_stat_statements`. Skipping there read as a
     /// pass, and nothing else covers the statement counts these tests assert.
     ///
-    /// `CREATE EXTENSION IF NOT EXISTS` is not concurrency-safe — the extension
-    /// is cluster-wide and the tests that want it run in parallel, so two of
-    /// them racing fail one on `pg_extension_name_index` (or on `tuple
-    /// concurrently updated`). So its error is ignored, and reading the view
-    /// decides.
+    /// Probes the view first so parallel tests avoid taking `pg_extension` catalog locks with
+    /// `CREATE EXTENSION IF NOT EXISTS` on every call; falls back to installing it once if missing.
     pub async fn new(dbname: &str) -> Self {
         let mut conn = PgConnection::connect(&admin_url()).await.unwrap();
-        let _ = sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").execute(&mut conn).await;
-        sqlx::query("SELECT count(*) FROM pg_stat_statements").execute(&mut conn).await.expect(
-            "these tests count statements with pg_stat_statements, which the server must preload as compose.yaml does",
-        );
-        Self { conn, dbname: dbname.to_string() }
+        if sqlx::query("SELECT 1 FROM pg_stat_statements LIMIT 1").fetch_optional(&mut conn).await.is_err() {
+            let _ = sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").execute(&mut conn).await;
+            sqlx::query("SELECT 1 FROM pg_stat_statements LIMIT 1").fetch_optional(&mut conn).await.expect(
+                "these tests count statements with pg_stat_statements, which the server must preload as compose.yaml does",
+            );
+        }
+        let dbid = sqlx::query_scalar::<_, i64>("SELECT oid::bigint FROM pg_database WHERE datname = $1")
+            .bind(dbname)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        Self { conn, dbid }
     }
 
     /// Counts executions from `pattern` onwards. `pg_stat_statements_reset` is
@@ -863,12 +886,11 @@ impl Stats {
     /// Total executions of statements matching `pattern` in the test database.
     pub async fn calls(&mut self, pattern: &str) -> i64 {
         sqlx::query_scalar(
-            "SELECT COALESCE(sum(s.calls), 0)::bigint
-             FROM pg_stat_statements s
-             JOIN pg_database d ON d.oid = s.dbid
-             WHERE d.datname = $1 AND s.query LIKE $2",
+            "SELECT COALESCE(sum(calls), 0)::bigint
+             FROM pg_stat_statements
+             WHERE dbid = $1::oid AND query LIKE $2",
         )
-        .bind(&self.dbname)
+        .bind(self.dbid)
         .bind(pattern)
         .fetch_one(&mut self.conn)
         .await

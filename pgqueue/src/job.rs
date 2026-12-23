@@ -3332,8 +3332,7 @@ impl<J: JobType> JobHandle<J> {
         // backs off: short waits stay snappy while long waits settle at the
         // maximum instead of hammering the pool even though completions arrive
         // push-based.
-        const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
-        const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+        let (initial_poll_interval, max_poll_interval) = self.queue.database().wait_poll_intervals();
 
         // Read the outcome first. A retained terminal row needs no notification and
         // remains readable even when PostgreSQL has blocked writes to the table.
@@ -3347,7 +3346,7 @@ impl<J: JobType> JobHandle<J> {
         // loop below carries the wait until it does.
         let mut skip_initial_poll = pre_subscribed.is_some();
         let mut done = pre_subscribed.unwrap_or_else(|| self.queue.notify_listener().subscribe_done(self.id));
-        let mut poll_interval = INITIAL_POLL_INTERVAL;
+        let mut poll_interval = initial_poll_interval;
         // When the poll that last saw this id claimed — `running`, or `aborting` on its way out of a run — was sent. A
         // poll that finds no row cannot tell a purged job from one that never existed, but a wait that watched the row
         // run and *then* found it gone may have watched retention delete a finished job, which is
@@ -3402,7 +3401,7 @@ impl<J: JobType> JobHandle<J> {
                     Err(error) => {
                         tracing::warn!(job.id = %self.id, %error, "job result poll failed; retrying");
                         tokio::time::sleep(poll_interval).await;
-                        poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
+                        poll_interval = (poll_interval * 2).min(max_poll_interval);
                         continue 'poll;
                     }
                 };
@@ -3449,7 +3448,7 @@ impl<J: JobType> JobHandle<J> {
                 false
             };
             let poll_deadline = tokio::time::sleep(poll_interval);
-            poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
+            poll_interval = (poll_interval * 2).min(max_poll_interval);
             tokio::pin!(poll_deadline);
             loop {
                 tokio::select! {

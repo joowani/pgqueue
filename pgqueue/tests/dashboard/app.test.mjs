@@ -20,6 +20,7 @@ import {
   parseJsonExactly,
   parseRoute,
   resetCursor,
+  startDashboard,
 } from "../../dashboard/app.mjs";
 
 // A fetch stub's successful response, with both of the readers a real `Response` has: the detail views read the body as
@@ -535,7 +536,11 @@ const bootDashboard = async (t, { tag, path, fetch, root = "", selection = null,
       else delete globalThis[key];
     });
   }
-  await import(`../../dashboard/app.mjs?${tag}`);
+  if (tag.startsWith("v=")) {
+    await import(`../../dashboard/app.mjs?${tag}`);
+  } else {
+    startDashboard(`http://localhost/static/app.mjs?${tag}`);
+  }
   await settle();
   return page;
 };

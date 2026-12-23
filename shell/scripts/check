@@ -6,7 +6,7 @@ cd "${BASH_SOURCE[0]%/*}/../.."
 
 # Each check is a function, so prek can run it as its own hook, scoped to the files it reads. Name checks to run only
 # those, as in `shell/scripts/check fmt clippy`; with no arguments, every check runs, cheapest first.
-checks=(parity migrations width fmt audit clippy)
+checks=(parity migrations width fmt audit clippy clippy-features)
 
 # CI installs the exact versions pinned in .tool-versions and validates them strictly. Locally, allow patch drift
 # (major for nodejs, major.minor for all other tools) so Homebrew and cargo installs stay unpinned across machines,
@@ -114,6 +114,7 @@ use strict;
 use warnings;
 my $bad = 0;
 for my $path (@ARGV) {
+    next unless -e $path;
     open(my $file, '<:encoding(UTF-8)', $path) or die "$path: $!";
     my ($kind) = $path =~ /\.(md|rs|mjs|js|css|toml|ya?ml|sql)$/;
     $kind //= 'sh';
@@ -161,7 +162,10 @@ audit() {
         -u GIT_ALTERNATE_OBJECT_DIRECTORIES cargo audit --deny yanked
 }
 
-clippy() {
+maybe_clean_target() {
+    # CI runners start clean; skip walking the target tree there.
+    [[ "${CI:-}" == true ]] && return 0
+
     # Cargo never removes stale artifacts, so the target directory only grows. Past the size limit, start it over and
     # let clippy rebuild what it needs. Set CARGO_TARGET_LIMIT_GB to change the limit. Measure the directory that
     # `cargo clean` empties, which CARGO_TARGET_DIR moves.
@@ -172,13 +176,20 @@ clippy() {
             "${limit_gb}"
         cargo clean
     fi
+}
 
-    # Lint each build users can get on its own, since compiling tests enables a test-only feature they never get: the
-    # default one, and the one with the dashboard, which docs.rs builds too. Neither compiles the tests, so neither
-    # pulls in the dev-dependency that turns the test-only feature on.
-    cargo clippy --locked --quiet --workspace --lib --bins -- -D warnings
-    cargo clippy --locked --quiet --package pgqueue --lib --bins --features dashboard -- -D warnings
+clippy() {
+    maybe_clean_target
     cargo clippy --locked --quiet --workspace --all-targets --all-features -- -D warnings
+}
+
+# Lint each build users can get on its own, since compiling tests enables a test-only feature they never get: the
+# default one, and the one with the dashboard, which docs.rs builds too. Neither compiles the tests, so neither
+# pulls in the dev-dependency that turns the test-only feature on. Runs on push and in CI to keep commits fast.
+clippy_features() {
+    maybe_clean_target
+    cargo clippy --locked --quiet --workspace --lib --bins -- -D warnings
+    cargo clippy --locked --quiet --package pgqueue --lib --features dashboard -- -D warnings
 }
 
 if (( $# == 0 )); then
@@ -190,5 +201,5 @@ for check in "$@"; do
         echo "unknown check $check; expected one of: ${checks[*]}" >&2
         exit 2
     fi
-    "$check"
+    "${check//-/_}"
 done

@@ -202,6 +202,7 @@ pub(crate) struct RoundCache<T> {
     /// concurrent request raced past the not-yet-written cache and took a
     /// pooled connection of its own.
     round: Arc<tokio::sync::Semaphore>,
+    wait_timeout: Duration,
 }
 
 /// One published round.
@@ -231,12 +232,18 @@ impl<T: Clone> RoundAnswer<T> {
 }
 
 impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
+    #[cfg(test)]
     fn new(ttl: Duration, deliver_late: fn(&T) -> bool) -> Self {
+        Self::with_wait_timeout(ttl, ROUND_WAIT_TIMEOUT, deliver_late)
+    }
+
+    fn with_wait_timeout(ttl: Duration, wait_timeout: Duration, deliver_late: fn(&T) -> bool) -> Self {
         Self {
             ttl,
             deliver_late,
             published: tokio::sync::watch::channel(None).0,
             round: Arc::new(tokio::sync::Semaphore::new(1)),
+            wait_timeout,
         }
     }
 
@@ -279,6 +286,7 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
         // waiter; the permit only bounds how many rounds run at once.
         if let Ok(permit) = Arc::clone(&self.round).try_acquire_owned() {
             let published = self.published.clone();
+            let wait_timeout = self.wait_timeout;
             // Here, before this caller's wait below starts: timed inside the
             // task instead, a round that a busy runtime started late could
             // outlast that wait and still not be counted slow.
@@ -297,7 +305,7 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
                     published.send_replace(Some(RoundAnswer {
                         at,
                         value,
-                        slow: at.duration_since(started) >= ROUND_WAIT_TIMEOUT,
+                        slow: at.duration_since(started) >= wait_timeout,
                         delivered: Arc::default(),
                     }));
                 }
@@ -309,7 +317,7 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
         if late.is_some() {
             return late;
         }
-        tokio::time::timeout(ROUND_WAIT_TIMEOUT, published.changed()).await.ok()?.ok()?;
+        tokio::time::timeout(self.wait_timeout, published.changed()).await.ok()?.ok()?;
         // Whatever that round published is the newest answer there is, so it is
         // taken without re-testing the TTL: a round slower than the TTL would
         // otherwise be rejected the instant it landed, leaving this caller
@@ -569,6 +577,8 @@ pub struct Dashboard {
     /// [`DEFAULT_REQUEST_TIMEOUT`] unless a test overrode it, on the same terms: it exists so that a test can see an
     /// action refused a held lock without waiting out half a minute.
     action_lock_wait: Duration,
+    /// [`ROUND_WAIT_TIMEOUT`] unless a test overrode it.
+    round_wait_timeout: Duration,
 }
 
 enum DashboardAuthentication {
@@ -616,6 +626,7 @@ impl Dashboard {
             health_probe_ttl: HEALTH_PROBE_TTL,
             queue_signals_ttl: QUEUE_SIGNALS_TTL,
             action_lock_wait: DEFAULT_REQUEST_TIMEOUT,
+            round_wait_timeout: ROUND_WAIT_TIMEOUT,
         }
     }
 
@@ -639,6 +650,13 @@ impl Dashboard {
     #[cfg(feature = "_test")]
     pub(crate) fn with_action_lock_wait(mut self, wait: Duration) -> Self {
         self.action_lock_wait = wait;
+        self
+    }
+
+    /// The same, for how long `/health` and `/api/queues` wait on a single-flight round before answering 503.
+    #[cfg(feature = "_test")]
+    pub(crate) fn with_round_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.round_wait_timeout = timeout;
         self
     }
 
@@ -957,8 +975,12 @@ impl Dashboard {
         let state = Arc::new(DashboardState {
             queues,
             worker_health,
-            health_probe: RoundCache::new(self.health_probe_ttl, |healthy| *healthy),
-            queue_signals: RoundCache::new(self.queue_signals_ttl, Result::is_ok),
+            health_probe: RoundCache::with_wait_timeout(self.health_probe_ttl, self.round_wait_timeout, |h| *h),
+            queue_signals: RoundCache::with_wait_timeout(
+                self.queue_signals_ttl,
+                self.round_wait_timeout,
+                Result::is_ok,
+            ),
             action_lock_wait: self.action_lock_wait,
         });
 

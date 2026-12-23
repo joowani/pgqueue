@@ -21,7 +21,7 @@ use crate::job::{
     duration_to_ms, duration_to_ms_checked, truncate_stored_error, validate_duration, validate_json_document,
     validate_nonzero_duration,
 };
-use crate::queue::{ListenerProbe, QueueCounters, QueueCounts, QueueNotifyListener, QueueStats};
+use crate::queue::{ListenerProbe, ListenerReconnect, QueueCounters, QueueCounts, QueueNotifyListener, QueueStats};
 use crate::sweeper::{SWEPT, Sweeper, swept_marker};
 use crate::worker::{WorkerCursor, WorkerInfo};
 
@@ -426,7 +426,7 @@ impl PoolConnectionGuard {
 
     async fn guarded_query<T>(
         &mut self,
-        begin: &'static str,
+        begin: impl sqlx::SqlSafeStr,
         query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
     ) -> Result<T, sqlx::Error> {
         let mut tx = self.begin_transaction_with(begin).await?;
@@ -500,45 +500,21 @@ mod connection_guard_tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_cancelled_begin_preserves_autocommit_on_the_shared_pool(pool: PgPool) {
+    async fn test_connection_guard_handles_cancellation_outcomes_and_reuse(pool: PgPool) {
         let queue = connect_single_connection_queue(&pool).await;
+
+        // 1. Disarmed transaction reuses its connection on drop.
+        let original_pid =
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
         let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
-        let original_pid =
-            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(connection.connection()).await.unwrap();
-        let mut gate = pool.begin().await.unwrap();
-        sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293401)").execute(&mut *gate).await.unwrap();
-
-        // Park a statement ahead of BEGIN on this connection. SQLx sends BEGIN but cannot finish reading its response
-        // until the gate opens, so cancellation always hits transaction startup regardless of machine speed.
-        poll_once_and_cancel(sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293401)").execute(connection.connection()))
-            .await;
-        poll_once_and_cancel(connection.begin_transaction()).await;
+        let mut transaction = connection.begin_transaction().await.unwrap();
+        transaction.disarm();
+        drop(transaction);
         drop(connection);
-        gate.rollback().await.unwrap();
+        let reused_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
+        assert_eq!(reused_pid, original_pid, "a disarmed transaction must return its connection to the pool on drop");
 
-        let worker_id = Uuid::now_v7();
-        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
-        let visible = sqlx::query_scalar::<_, i64>(
-            "-- noinspection SqlResolve
-             SELECT count(*) FROM pgqueue.workers WHERE id = $1",
-        )
-        .bind(worker_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(visible, 1, "a successful heartbeat must commit and be visible from another connection");
-        let replacement_pid =
-            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
-        assert_ne!(replacement_pid, original_pid, "cancelled BEGIN must discard its connection");
-        queue.pool().close().await;
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_completed_begin_preserves_transaction_outcomes_and_connection_reuse(pool: PgPool) {
-        let queue = connect_single_connection_queue(&pool).await;
-        let original_pid =
-            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
-
+        // 2. Completed begin preserves commit, rollback, and uncommitted-drop semantics & connection reuse.
         for outcome in ["commit", "rollback", "drop"] {
             let worker_id = Uuid::now_v7();
             let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
@@ -586,23 +562,42 @@ mod connection_guard_tests {
             .unwrap();
             assert!(lease, "the pooled connection must return to autocommit after {outcome}");
         }
-        queue.pool().close().await;
-    }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_cancelled_transaction_behind_a_lock_does_not_pin_its_pool_slot(pool: PgPool) {
-        let queue = connect_single_connection_queue(&pool).await;
+        // 3. Cancelled BEGIN discards its connection and preserves autocommit on the shared pool.
+        let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
+        let before_cancel_pid =
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(connection.connection()).await.unwrap();
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293401)").execute(&mut *gate).await.unwrap();
+        poll_once_and_cancel(sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293401)").execute(connection.connection()))
+            .await;
+        poll_once_and_cancel(connection.begin_transaction()).await;
+        drop(connection);
+        gate.rollback().await.unwrap();
+
+        let worker_id = Uuid::now_v7();
+        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
+        let visible = sqlx::query_scalar::<_, i64>(
+            "-- noinspection SqlResolve
+             SELECT count(*) FROM pgqueue.workers WHERE id = $1",
+        )
+        .bind(worker_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(visible, 1, "a successful heartbeat must commit and be visible from another connection");
+        let replacement_pid =
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
+        assert_ne!(replacement_pid, before_cancel_pid, "cancelled BEGIN must discard its connection");
+
+        // 4. Cancelled transaction behind a lock does not pin its pool slot.
         let mut gate = pool.begin().await.unwrap();
         sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293402)").execute(&mut *gate).await.unwrap();
-
         let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
         let mut transaction = connection.begin_transaction().await.unwrap();
         poll_once_and_cancel(sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293402)").execute(&mut *transaction)).await;
         drop(transaction);
         drop(connection);
-
-        // Even while `gate` still holds the lock, the single-connection pool must recover its slot instead of hanging
-        // in SQLx's unbounded `return_to_pool` ping.
         let one = tokio::time::timeout(
             Duration::from_secs(3),
             sqlx::query_scalar::<_, i32>("SELECT 1::integer").fetch_one(queue.pool()),
@@ -613,23 +608,6 @@ mod connection_guard_tests {
         assert_eq!(one, 1);
 
         gate.rollback().await.unwrap();
-        queue.pool().close().await;
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_disarmed_transaction_reuses_connection_on_drop(pool: PgPool) {
-        let queue = connect_single_connection_queue(&pool).await;
-        let original_pid =
-            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
-
-        let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
-        let mut transaction = connection.begin_transaction().await.unwrap();
-        transaction.disarm();
-        drop(transaction);
-        drop(connection);
-
-        let reused_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
-        assert_eq!(reused_pid, original_pid, "a disarmed transaction must return its connection to the pool on drop");
         queue.pool().close().await;
     }
 }
@@ -1049,6 +1027,18 @@ pub(crate) struct Database {
     /// How the notification listener proves an idle session is still there. The default outside this crate's own
     /// tests, which shorten it with `set_listener_probe` before the listener starts.
     listener_probe: std::sync::OnceLock<ListenerProbe>,
+    /// Reconnect delay bounds for the notification listener; overridden only in tests.
+    listener_reconnect: std::sync::OnceLock<ListenerReconnect>,
+    #[cfg(feature = "_test")]
+    worker_lock_timeout_ms: AtomicU64,
+    #[cfg(feature = "_test")]
+    waiter_lock_timeout_ms: AtomicU64,
+    #[cfg(feature = "_test")]
+    recovery_io_timeout_ms: AtomicU64,
+    #[cfg(feature = "_test")]
+    wait_initial_poll_ms: AtomicU64,
+    #[cfg(feature = "_test")]
+    wait_max_poll_ms: AtomicU64,
     /// The enqueue wakeup throttle: at most one notification per window from
     /// this handle, or every one when `None`.
     notify_throttle: Option<Duration>,
@@ -1448,7 +1438,26 @@ struct RecoveryContext {
     notify_channel: String,
     done_channel: String,
     claim_lock_key: i32,
+    #[cfg(feature = "_test")]
+    io_timeout: Duration,
 }
+
+impl RecoveryContext {
+    fn io_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            self.io_timeout
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            RECOVERY_IO_TIMEOUT
+        }
+    }
+}
+
+const RECOVERY_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const WAIT_INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WAIT_MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The `error` stored on a row the resolver reclaims, so the dashboard shows
 /// why the occurrence moved back to `queued` without ever reporting a result.
@@ -1587,8 +1596,11 @@ const WAITER_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 /// A caller can drop a long wait just as easily as an untimed one. Use the same short server
 /// lock timeout for both until the caller's own remaining time is shorter. Only a refusal at
 /// that final deadline ends the wait.
-fn waiter_lock_deadline(deadline: Option<tokio::time::Instant>) -> Option<tokio::time::Instant> {
-    deadline.filter(|at| at.saturating_duration_since(tokio::time::Instant::now()) <= WAITER_LOCK_TIMEOUT)
+fn waiter_lock_deadline(
+    deadline: Option<tokio::time::Instant>,
+    waiter_timeout: Duration,
+) -> Option<tokio::time::Instant> {
+    deadline.filter(|at| at.saturating_duration_since(tokio::time::Instant::now()) <= waiter_timeout)
 }
 
 /// Bounds every lock wait in `transaction` by the time left until `deadline`, unless the session's own
@@ -1876,9 +1888,16 @@ mod lock_wait_bound_tests {
     use super::*;
     use crate::Queue;
 
+    fn keyed_job() -> JobRequest {
+        let mut job = JobRequest::new("keyed", serde_json::json!({}));
+        job.dedupe_key = Some("held".into());
+        job
+    }
+
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_claim_recovery_only_defers_the_locked_attempt_it_still_owns(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+    async fn test_lock_wait_bounds_for_recovery_enqueue_operator_actions_and_shutdown(pool: PgPool) {
+        // 1. Claim recovery only defers the locked attempt it still owns.
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).name("recovery").connect().await.unwrap();
         let context = queue.database().recovery_context();
         let worker = Uuid::now_v7();
         let mut claims = Vec::new();
@@ -1895,15 +1914,17 @@ mod lock_wait_bound_tests {
             claims.push(DatabaseUnacknowledgedClaim { id, attempts: 1, started_at: Some(started_at.to_jiff()) });
         }
         let id = claims[0].id;
-        // The second claim rolled back and this worker reclaimed it with the same attempt number.
         sqlx::query("UPDATE pgqueue.jobs SET started_at = started_at + interval '1 second' WHERE id = $1")
             .bind(claims[1].id)
             .execute(&pool)
             .await
             .unwrap();
         let mut holder = pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM pgqueue.jobs FOR UPDATE").execute(&mut *holder).await.unwrap();
-        // On the second pass only the single locked claim is left. It must still be skipped.
+        sqlx::query("SELECT id FROM pgqueue.jobs WHERE queue = $1 FOR UPDATE")
+            .bind(queue.name())
+            .execute(&mut *holder)
+            .await
+            .unwrap();
         for _ in 0..2 {
             let resolved = requeue_unacknowledged_claims(&context, worker, &mut claims, true, false, &mut None).await;
             assert_eq!(resolved.unwrap(), Some(0));
@@ -1911,87 +1932,67 @@ mod lock_wait_bound_tests {
             assert_eq!(claims[0].id, id);
         }
         holder.rollback().await.unwrap();
-    }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_claim_recovery_preserves_a_shorter_advisory_lock_timeout(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let mut context = queue.database().recovery_context();
+        // 2. Claim recovery preserves a shorter session advisory lock_timeout.
+        let mut short_ctx = queue.database().recovery_context();
         let worker_id = Uuid::now_v7();
         let mut holder = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")
-            .bind(context.claim_lock_key)
+            .bind(short_ctx.claim_lock_key)
             .bind(worker_id.to_string())
             .execute(&mut *holder)
             .await
             .unwrap();
-        // A 250ms override would hit statement_timeout instead of yielding to the in-flight claim.
         let options =
             pool.connect_options().as_ref().clone().options([("lock_timeout", "20ms"), ("statement_timeout", "180ms")]);
-        context.pool = PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
-        let mut claims = vec![DatabaseUnacknowledgedClaim { id: Uuid::now_v7(), attempts: 1, started_at: None }];
+        short_ctx.pool = PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let mut short_claims = vec![DatabaseUnacknowledgedClaim { id: Uuid::now_v7(), attempts: 1, started_at: None }];
         assert_eq!(
-            requeue_unacknowledged_claims(&context, worker_id, &mut claims, false, false, &mut None).await.unwrap(),
+            requeue_unacknowledged_claims(&short_ctx, worker_id, &mut short_claims, false, false, &mut None)
+                .await
+                .unwrap(),
             None
         );
-        assert_eq!(claims.len(), 1);
+        assert_eq!(short_claims.len(), 1);
         holder.rollback().await.unwrap();
-    }
+        short_ctx.pool.close().await;
 
-    fn keyed_job() -> JobRequest {
-        let mut job = JobRequest::new("keyed", serde_json::json!({}));
-        job.dedupe_key = Some("held".into());
-        job
-    }
-
-    /// Called without the client-side timer `Queue::enqueue_and_wait` wraps it in, so only the server's bound can end
-    /// the lock wait, and its refusal must read as the deadline it is rather than as a database error.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_a_keyed_enqueue_refused_its_lock_at_the_deadline_reports_a_wait_timeout(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        // 3. Keyed enqueue refused its lock at the deadline reports WaitTimeout (and passed deadlines skip the lock).
+        let enqueue_q =
+            Queue::builder("postgres://unused").pool(pool.clone()).name("enq-bound").connect().await.unwrap();
         let mut holder = pool.begin().await.unwrap();
-        queue.database().enqueue_raw_delayed_in_result(&mut holder, keyed_job(), None).await.unwrap();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        enqueue_q.database().enqueue_raw_delayed_in_result(&mut holder, keyed_job(), None).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(75);
         let refused = tokio::time::timeout(
             Duration::from_secs(10),
-            queue.database().enqueue_raw_delayed_with_id(keyed_job(), None, true, Some(deadline), None),
+            enqueue_q.database().enqueue_raw_delayed_with_id(keyed_job(), None, true, Some(deadline), None),
         )
         .await
         .expect("nothing on the server ended the lock wait at the deadline");
         assert!(matches!(refused, Err(Error::WaitTimeout)), "the refusal must read as the deadline");
-
-        // A deadline already behind it sends no lock call at all.
         let late = tokio::time::timeout(
             Duration::from_secs(10),
-            queue.database().enqueue_raw_delayed_with_id(keyed_job(), None, true, Some(deadline), None),
+            enqueue_q.database().enqueue_raw_delayed_with_id(keyed_job(), None, true, Some(deadline), None),
         )
         .await
         .expect("a passed deadline waited for the lock");
         assert!(matches!(late, Err(Error::WaitTimeout)), "a passed deadline must not wait for the lock");
         holder.rollback().await.unwrap();
-    }
 
-    /// The dashboard's Abort and Retry, called without the request deadline its limiter enforces on the client, so
-    /// only the server's bound can end their lock waits: the abort's on a job row another transaction holds, the
-    /// retry's on a dedupe key a caller transaction holds by having enqueued the same key. Each is refused at the
-    /// deadline and changes nothing, and a deadline already behind the call sends no statement at all.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_operator_actions_refused_their_lock_at_the_deadline_change_nothing(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let database = queue.database();
+        // 4. Operator abort and retry refused their locks at the deadline change nothing.
+        let op_q = Queue::builder("postgres://unused").pool(pool.clone()).name("op-bound").connect().await.unwrap();
+        let database = op_q.database();
         let Ok(DatabaseEnqueueResult::Inserted(job)) = database.enqueue_raw_delayed_result(keyed_job(), None).await
         else {
             panic!("the job was not enqueued");
         };
-
         let mut holder = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
             .bind(job)
             .execute(&mut *holder)
             .await
             .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(75);
         let refused =
             tokio::time::timeout(Duration::from_secs(10), database.abort_within(job, "operator", Some(deadline)))
                 .await
@@ -2008,7 +2009,7 @@ mod lock_wait_bound_tests {
         assert!(database.abort(job, "operator").await.unwrap(), "the retried job has to be terminal");
         let mut holder = pool.begin().await.unwrap();
         database.enqueue_raw_delayed_in_result(&mut holder, keyed_job(), None).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(75);
         let refused = tokio::time::timeout(
             Duration::from_secs(10),
             database.retry_job_occurrence_within(job, "operator", Some(deadline)),
@@ -2025,27 +2026,28 @@ mod lock_wait_bound_tests {
         assert!(matches!(late, Err(Error::WaitTimeout)), "a passed deadline must not wait for the lock");
         holder.rollback().await.unwrap();
         assert_eq!(database.job(job).await.unwrap().unwrap().retried_at, None, "a refused retry marked its source");
-        let rows = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs").fetch_one(&pool).await.unwrap();
+        let rows = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs WHERE queue = $1")
+            .bind(op_q.name())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(rows, 1, "a refused retry created its occurrence");
-    }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_shutdown_reuses_a_busy_session_when_new_connections_are_refused(pool: PgPool) {
+        // 5. Shutdown reuses a busy session when new connections are refused.
         let options = pool.connect_options().as_ref().clone();
         let shared = PgPoolOptions::new().max_connections(2).connect_with(options.clone()).await.unwrap();
-        let queue = Queue::builder("postgres://unused").pool(shared.clone()).connect().await.unwrap();
-        let database = queue.database();
+        let sd_q = Queue::builder("postgres://unused").pool(shared.clone()).name("sd-reuse").connect().await.unwrap();
+        let sd_db = sd_q.database();
         let id = Uuid::now_v7();
         let stats = serde_json::json!({});
-        database.write_worker_info(id, stats.clone(), None, Duration::from_secs(60), LeaseIntake::Open).await.unwrap();
+        sd_db.write_worker_info(id, stats.clone(), None, Duration::from_secs(60), LeaseIntake::Open).await.unwrap();
 
-        // Leave one healthy session in use and an empty slot that PostgreSQL refuses to fill.
         let held = shared.acquire().await.unwrap();
         shared.acquire().await.unwrap().close().await.unwrap();
         shared.set_connect_options(options.database(&format!("absent_{id}")));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut close = std::pin::pin!(database.stop_worker_intake(id, deadline));
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut close).await.is_err());
+        let mut close = std::pin::pin!(sd_db.stop_worker_intake(id, deadline));
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut close).await.is_err());
         drop(held);
         tokio::time::timeout_at(deadline, close).await.unwrap().unwrap();
 
@@ -2059,7 +2061,7 @@ mod lock_wait_bound_tests {
         })
         .await
         .unwrap();
-        let mut expire = std::pin::pin!(database.write_worker_lease_within(
+        let mut expire = std::pin::pin!(sd_db.write_worker_lease_within(
             id,
             stats,
             None,
@@ -2067,7 +2069,7 @@ mod lock_wait_bound_tests {
             LeaseIntake::Closed,
             Duration::from_secs(1),
         ));
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut expire).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut expire).await.is_err());
         drop(held);
         tokio::time::timeout(Duration::from_secs(5), expire).await.unwrap().unwrap();
 
@@ -2371,6 +2373,17 @@ impl Database {
             counters: std::sync::Arc::new(QueueCounters::default()),
             notify_listener: std::sync::OnceLock::new(),
             listener_probe: std::sync::OnceLock::new(),
+            listener_reconnect: std::sync::OnceLock::new(),
+            #[cfg(feature = "_test")]
+            worker_lock_timeout_ms: AtomicU64::new(WORKER_LOCK_TIMEOUT.as_millis() as u64),
+            #[cfg(feature = "_test")]
+            waiter_lock_timeout_ms: AtomicU64::new(WAITER_LOCK_TIMEOUT.as_millis() as u64),
+            #[cfg(feature = "_test")]
+            recovery_io_timeout_ms: AtomicU64::new(RECOVERY_IO_TIMEOUT.as_millis() as u64),
+            #[cfg(feature = "_test")]
+            wait_initial_poll_ms: AtomicU64::new(WAIT_INITIAL_POLL_INTERVAL.as_millis() as u64),
+            #[cfg(feature = "_test")]
+            wait_max_poll_ms: AtomicU64::new(WAIT_MAX_POLL_INTERVAL.as_millis() as u64),
             notify_throttle,
             last_notify_ms: AtomicU64::new(NEVER_NOTIFIED),
             notify_clock: Instant::now(),
@@ -2473,10 +2486,101 @@ impl Database {
         self.listener_probe.get().copied().unwrap_or_default()
     }
 
+    pub(crate) fn listener_reconnect(&self) -> ListenerReconnect {
+        self.listener_reconnect.get().copied().unwrap_or_default()
+    }
+
     /// Shortens the listener's liveness probe for a test. Only before the listener starts: answers `false` once it has.
     #[cfg(feature = "_test")]
     pub(crate) fn set_listener_probe(&self, probe: ListenerProbe) -> bool {
         self.notify_listener.get().is_none() && self.listener_probe.set(probe).is_ok()
+    }
+
+    /// Shortens the listener's reconnect backoff for a test. Only before the listener starts: answers `false` once it
+    /// has.
+    #[cfg(feature = "_test")]
+    pub(crate) fn set_listener_reconnect(&self, reconnect: ListenerReconnect) -> bool {
+        self.notify_listener.get().is_none() && self.listener_reconnect.set(reconnect).is_ok()
+    }
+
+    pub(crate) fn worker_lock_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            Duration::from_millis(self.worker_lock_timeout_ms.load(Ordering::Relaxed))
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            WORKER_LOCK_TIMEOUT
+        }
+    }
+
+    pub(crate) fn waiter_lock_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            Duration::from_millis(self.waiter_lock_timeout_ms.load(Ordering::Relaxed))
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            WAITER_LOCK_TIMEOUT
+        }
+    }
+
+    pub(crate) fn wait_poll_intervals(&self) -> (Duration, Duration) {
+        #[cfg(feature = "_test")]
+        {
+            (
+                Duration::from_millis(self.wait_initial_poll_ms.load(Ordering::Relaxed)),
+                Duration::from_millis(self.wait_max_poll_ms.load(Ordering::Relaxed)),
+            )
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            (WAIT_INITIAL_POLL_INTERVAL, WAIT_MAX_POLL_INTERVAL)
+        }
+    }
+
+    #[cfg(feature = "_test")]
+    pub(crate) fn set_lock_timeouts(&self, worker: Duration, waiter: Duration) {
+        self.worker_lock_timeout_ms.store(duration_to_ms(worker) as u64, Ordering::Relaxed);
+        self.waiter_lock_timeout_ms.store(duration_to_ms(waiter) as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "_test")]
+    pub(crate) fn set_recovery_io_timeout(&self, timeout: Duration) {
+        self.recovery_io_timeout_ms.store(duration_to_ms(timeout) as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "_test")]
+    pub(crate) fn set_wait_poll_intervals(&self, initial: Duration, max: Duration) {
+        self.wait_initial_poll_ms.store(duration_to_ms(initial) as u64, Ordering::Relaxed);
+        self.wait_max_poll_ms.store(duration_to_ms(max) as u64, Ordering::Relaxed);
+    }
+
+    fn begin_worker_sql(&self) -> Cow<'static, str> {
+        let timeout = self.worker_lock_timeout();
+        if timeout == WORKER_LOCK_TIMEOUT {
+            Cow::Borrowed(BEGIN_WORKER_TRANSACTION_SQL.as_str())
+        } else {
+            Cow::Owned(begin_sql(IDLE_TRANSACTION_TIMEOUT, Some(timeout)))
+        }
+    }
+
+    fn begin_waiter_sql(&self) -> Cow<'static, str> {
+        let timeout = self.waiter_lock_timeout();
+        if timeout == WAITER_LOCK_TIMEOUT {
+            Cow::Borrowed(BEGIN_WAITER_TRANSACTION_SQL.as_str())
+        } else {
+            Cow::Owned(begin_sql(IDLE_TRANSACTION_TIMEOUT, Some(timeout)))
+        }
+    }
+
+    fn begin_claim_sql(&self) -> Cow<'static, str> {
+        let timeout = self.worker_lock_timeout();
+        if timeout == WORKER_LOCK_TIMEOUT {
+            Cow::Borrowed(BEGIN_CLAIM_TRANSACTION_SQL.as_str())
+        } else {
+            Cow::Owned(format!("{}; SET LOCAL enable_sort = off", begin_sql(IDLE_TRANSACTION_TIMEOUT, Some(timeout))))
+        }
     }
 
     pub(crate) fn sweeper(self: &std::sync::Arc<Self>) -> Sweeper {
@@ -2495,6 +2599,8 @@ impl Database {
             notify_channel: self.notify_channel.clone(),
             done_channel: self.done_channel.clone(),
             claim_lock_key: self.claim_resolution_lock_key,
+            #[cfg(feature = "_test")]
+            io_timeout: Duration::from_millis(self.recovery_io_timeout_ms.load(Ordering::Relaxed)),
         }
     }
 
@@ -2585,7 +2691,7 @@ impl Database {
                 connection.disarm();
                 return Err(Error::WaitTimeout);
             }
-            let limit = remaining.min(session_budget).min(WAITER_LOCK_TIMEOUT);
+            let limit = remaining.min(session_budget).min(self.waiter_lock_timeout());
             let limit_ms = duration_to_ms(limit).clamp(1, i64::from(i32::MAX)) as i32;
             let sent_limit = Duration::from_millis(limit_ms as u64);
             let error = match self.call_enqueue(&job, delay, awaited, id, Some(limit_ms), connection.connection()).await
@@ -2965,7 +3071,7 @@ impl Database {
         )
         .bind(id)
         .bind(&self.name);
-        let deadline = waiter_lock_deadline(deadline);
+        let deadline = waiter_lock_deadline(deadline, self.waiter_lock_timeout());
         match self.query_with_deadline(deadline, async move |conn| query.execute(conn).await).await {
             Err(error) if deadline.is_none() && is_lock_refusal(&error) => Ok(false),
             result => result.map(|write| write.rows_affected() != 0),
@@ -4420,7 +4526,8 @@ impl Database {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<DatabaseJobOutcome>, Error> {
         // A fixed-slice refusal is a failed poll. Let wait_inner apply its usual backoff.
-        let deadline = waiter_lock_deadline(deadline);
+        let waiter_timeout = self.waiter_lock_timeout();
+        let deadline = waiter_lock_deadline(deadline, waiter_timeout);
         if deadline.is_none() {
             let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
             let outcome = sqlx::query_as::<_, DatabaseJobOutcome>(
@@ -4429,7 +4536,7 @@ impl Database {
             .bind(id)
             .bind(&self.name)
             .bind(for_waiter)
-            .bind(WAITER_LOCK_TIMEOUT.as_millis() as i32)
+            .bind(waiter_timeout.as_millis() as i32)
             .fetch_optional(connection.connection())
             .await;
             return match outcome {
@@ -4757,7 +4864,8 @@ impl Database {
         }
 
         let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-        let mut transaction = connection.begin_transaction_with(BEGIN_CLAIM_TRANSACTION_SQL.as_str()).await?;
+        let begin_claim_sql = self.begin_claim_sql();
+        let mut transaction = connection.begin_transaction_with(sqlx::AssertSqlSafe(begin_claim_sql.clone())).await?;
         let claim = sqlx::query(DEQUEUE_CLAIM_SQL)
             .bind(&self.name)
             .bind(self.priorities.0)
@@ -4883,7 +4991,7 @@ impl Database {
             // Keep the same slot through the probe. Returning it between transactions lets
             // a stalled pool release ping block both the probe and recovery of these claims.
             let probe = connection
-                .guarded_query(&BEGIN_CLAIM_TRANSACTION_SQL, async move |conn| probe.fetch_one(conn).await)
+                .guarded_query(sqlx::AssertSqlSafe(begin_claim_sql), async move |conn| probe.fetch_one(conn).await)
                 .await;
             // The claim, or the failure of the rows it could not read, is already durable. A probe that fails now must
             // not turn it into an error: that would orphan the jobs in hand and leave the failures out of the stats.
@@ -4989,7 +5097,7 @@ impl Database {
         .bind(SWEPT)
         .bind(swept_marker())
         .bind(&self.done_channel)
-        .bind(WORKER_LOCK_TIMEOUT.as_millis() as i32)
+        .bind(self.worker_lock_timeout().as_millis() as i32)
         .fetch_all(connection.connection())
         .await;
         let rows = match rows {
@@ -5436,10 +5544,10 @@ impl Database {
         // dashboard reads like worker queries. A waiter without an imminent deadline uses
         // a shorter slice and can retry. Neither fixed bound needs an extra round trip.
         let Some(at) = deadline else {
-            return Ok(connection.guarded_query(&BEGIN_WAITER_TRANSACTION_SQL, query).await?);
+            return Ok(connection.guarded_query(sqlx::AssertSqlSafe(self.begin_waiter_sql()), query).await?);
         };
-        if at.saturating_duration_since(tokio::time::Instant::now()) >= WORKER_LOCK_TIMEOUT {
-            return Ok(connection.guarded_query(&BEGIN_WORKER_TRANSACTION_SQL, query).await?);
+        if at.saturating_duration_since(tokio::time::Instant::now()) >= self.worker_lock_timeout() {
+            return Ok(connection.guarded_query(sqlx::AssertSqlSafe(self.begin_worker_sql()), query).await?);
         }
         let bound = WriteDeadline { at, exceeded: "query exceeded its lock deadline" };
         match bounded_write(&mut connection, bound, None, query).await {
@@ -5455,7 +5563,7 @@ impl Database {
         query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
     ) -> Result<T, sqlx::Error> {
         let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-        connection.guarded_query(&BEGIN_WORKER_TRANSACTION_SQL, query).await
+        connection.guarded_query(sqlx::AssertSqlSafe(self.begin_worker_sql()), query).await
     }
 
     /// A custom consumer chooses its own lock policy. Worker retries and shutdown also
@@ -5975,9 +6083,10 @@ async fn take_claim_resolution_lock(
 /// between operations so a large batch that keeps making progress can finish. Callers discard failed connections
 /// through SQLx's bounded close-on-drop path instead of its potentially unbounded rollback and ping cleanup.
 async fn recovery_io<T>(
+    timeout: Duration,
     operation: impl std::future::Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, sqlx::Error> {
-    match tokio::time::timeout(Duration::from_secs(10), operation).await {
+    match tokio::time::timeout(timeout, operation).await {
         Ok(result) => result,
         Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -6013,15 +6122,17 @@ async fn requeue_unacknowledged_claims(
         Some(connection) => connection,
         None => PoolConnectionGuard::new(context.pool.acquire().await?),
     };
+    let io_timeout = context.io_timeout();
     // Keep the connection guard armed through COMMIT, including cancellation after BEGIN succeeds.
     let mut transaction =
-        recovery_io(connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
+        recovery_io(io_timeout, connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
     // Use the same bound for the advisory lock and each subsequent row lock. Holding the
     // exclusive gate while waiting for a locked job would also block this worker's claims.
     // A server can keep waiting after the client closes, so the bound has to be the transaction's.
-    recovery_io(limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
-    if !recovery_io(take_claim_resolution_lock(&mut transaction, context.claim_lock_key, worker_id)).await? {
-        recovery_io(transaction.rollback()).await?;
+    recovery_io(io_timeout, limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
+    if !recovery_io(io_timeout, take_claim_resolution_lock(&mut transaction, context.claim_lock_key, worker_id)).await?
+    {
+        recovery_io(io_timeout, transaction.rollback()).await?;
         // Claims remain pending. Even after a successful rollback, a silent release ping could retain the only pool
         // slot and prevent their next pass from starting, so keep this connection on the bounded close path too.
         return Ok(None);
@@ -6032,6 +6143,7 @@ async fn requeue_unacknowledged_claims(
     let mut available = HashSet::new();
     if skip_locked {
         let owned = recovery_io(
+            io_timeout,
             sqlx::query_as::<_, (Uuid, bool)>(
                 "WITH owned AS MATERIALIZED (
                      SELECT j.id, j.attempts, j.started_at
@@ -6067,6 +6179,7 @@ async fn requeue_unacknowledged_claims(
     }
     for claim in claims.iter().filter(|claim| !skip_locked || available.contains(&claim.id)) {
         let row = recovery_io(
+            io_timeout,
             sqlx::query_as::<_, RequeueResult>(REQUEUE_GUARDED_SQL)
                 .bind(claim.id)
                 // The attempt never ran, so its original schedule stands.
@@ -6101,21 +6214,24 @@ async fn requeue_unacknowledged_claims(
             // no-ops below — but a refund refused at the attempt ceiling
             // leaves a row this claim still owns, which must finish rather
             // than sit `running` under an owner that never learned of it.
-            if recovery_io(abort_unsettled_claim(
-                &mut transaction,
-                &context.queue,
-                &context.done_channel,
-                Some(worker_id),
-                claim,
-                UNACKNOWLEDGED_CLAIM_ERROR,
-            ))
+            if recovery_io(
+                io_timeout,
+                abort_unsettled_claim(
+                    &mut transaction,
+                    &context.queue,
+                    &context.done_channel,
+                    Some(worker_id),
+                    claim,
+                    UNACKNOWLEDGED_CLAIM_ERROR,
+                ),
+            )
             .await?
             {
                 aborted += 1;
             }
         }
     }
-    recovery_io(transaction.commit()).await?;
+    recovery_io(io_timeout, transaction.commit()).await?;
     // A partial pass needs the pool again, just like a deferred pass above. A silent release
     // ping must not hold its last slot while the remaining claims still need recovery.
     if skipped.is_empty() {
@@ -6385,11 +6501,13 @@ async fn resolve_dropped_attempt(
     retry_delay_ms: i64,
     claim: &DatabaseUnacknowledgedClaim,
 ) -> Result<DroppedAttemptResolution, sqlx::Error> {
+    let io_timeout = context.io_timeout();
     let mut connection = PoolConnectionGuard::new(context.pool.acquire().await?);
     let mut transaction =
-        recovery_io(connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
-    recovery_io(limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
+        recovery_io(io_timeout, connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
+    recovery_io(io_timeout, limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
     let row = recovery_io(
+        io_timeout,
         sqlx::query_as::<_, RequeueResult>(REQUEUE_GUARDED_SQL)
             .bind(claim.id)
             .bind(retry_delay_ms)
@@ -6413,21 +6531,24 @@ async fn resolve_dropped_attempt(
     .await?;
     let resolution = if row.requeued {
         DroppedAttemptResolution::Requeued
-    } else if recovery_io(abort_unsettled_claim(
-        &mut transaction,
-        &context.queue,
-        &context.done_channel,
-        worker_id,
-        claim,
-        DROPPED_ATTEMPT_ERROR,
-    ))
+    } else if recovery_io(
+        io_timeout,
+        abort_unsettled_claim(
+            &mut transaction,
+            &context.queue,
+            &context.done_channel,
+            worker_id,
+            claim,
+            DROPPED_ATTEMPT_ERROR,
+        ),
+    )
     .await?
     {
         DroppedAttemptResolution::Aborted
     } else {
         DroppedAttemptResolution::Unchanged
     };
-    recovery_io(transaction.commit()).await?;
+    recovery_io(io_timeout, transaction.commit()).await?;
     connection.disarm();
     Ok(resolution)
 }
@@ -6516,14 +6637,13 @@ mod correctness_tests {
     use crate::{JobRetention, Queue};
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_abort_stuck_abandoned_batch_ignores_running_row_with_stale_swept_markers(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let worker_id = Uuid::now_v7();
-        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
-        let id = queue.enqueue_raw(JobRequest::new("stale-marker", Value::Null)).await.unwrap().job_id();
-        let claimed = queue.database().dequeue_consumer(1, worker_id).await.unwrap().remove(0);
-
-        // Simulate stale sweeper markers remaining on a healthy running row.
+    async fn test_database_batch_shutdown_intake_and_recovery_correctness(pool: PgPool) {
+        // 1. Phase-two abort ignores running rows with stale swept markers.
+        let q1 = Queue::builder("postgres://unused").pool(pool.clone()).name("stale").connect().await.unwrap();
+        let w1 = Uuid::now_v7();
+        q1.consumer(w1).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let id = q1.enqueue_raw(JobRequest::new("stale-marker", Value::Null)).await.unwrap().job_id();
+        let claimed = q1.database().dequeue_consumer(1, w1).await.unwrap().remove(0);
         sqlx::query("UPDATE pgqueue.jobs SET error = $2, result = $3 WHERE id = $1")
             .bind(id)
             .bind(SWEPT)
@@ -6531,7 +6651,6 @@ mod correctness_tests {
             .execute(&pool)
             .await
             .unwrap();
-
         let stuck = DatabaseStuckJob {
             id: claimed.id,
             name: claimed.name.clone(),
@@ -6545,68 +6664,30 @@ mod correctness_tests {
             swept: true,
             owner_gone: true,
         };
-        let aborted = queue.database().abort_stuck_abandoned_batch(&[&stuck]).await.unwrap();
+        let aborted = q1.database().abort_stuck_abandoned_batch(&[&stuck]).await.unwrap();
         assert!(aborted.is_empty(), "phase two must never abort a running row bypassing phase one");
-        let row = queue.fetch_job(id).await.unwrap().unwrap();
-        assert_eq!(row.status, JobStatus::Running);
-    }
+        assert_eq!(q1.fetch_job(id).await.unwrap().unwrap().status, JobStatus::Running);
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_requeue_unacknowledged_claims_skip_locked_handles_null_started_at(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let worker_id = Uuid::now_v7();
-        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
-        let id = queue.enqueue_raw(JobRequest::new("null-started", Value::Null)).await.unwrap().job_id();
-        let claimed = queue.database().dequeue_consumer(1, worker_id).await.unwrap().remove(0);
-
-        // Simulate a row that violates `jobs_active_started_at_check` by dropping the constraint.
-        sqlx::raw_sql("ALTER TABLE pgqueue.jobs DROP CONSTRAINT jobs_active_started_at_check")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE pgqueue.jobs SET started_at = NULL WHERE id = $1").bind(id).execute(&pool).await.unwrap();
-
-        let mut claims =
-            vec![DatabaseUnacknowledgedClaim { id: claimed.id, attempts: claimed.attempts, started_at: None }];
-        let requeued = requeue_unacknowledged_claims(
-            &queue.database().recovery_context(),
-            worker_id,
-            &mut claims,
-            true,
-            false,
-            &mut None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(requeued, Some(1));
-        assert!(claims.is_empty(), "a row with NULL started_at must not be stuck as skipped forever");
-    }
-
-    /// A shutdown requeue also closes the worker's intake. Waiting for a lease row another session held, it timed out
-    /// with the refund undone, and the sweeper later aborted a job that had no attempt to spare.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_shutdown_requeues_do_not_wait_for_a_locked_lease(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let worker_id = Uuid::now_v7();
-        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        // 2. Shutdown requeues do not wait for a locked worker lease row.
+        let q2 = Queue::builder("postgres://unused").pool(pool.clone()).name("locked-lease").connect().await.unwrap();
+        let w2 = Uuid::now_v7();
+        q2.consumer(w2).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
         for _ in 0..2 {
-            queue.enqueue_raw(JobRequest::new("locked-lease", Value::Null)).await.unwrap();
+            q2.enqueue_raw(JobRequest::new("locked-lease", Value::Null)).await.unwrap();
         }
-        let claimed = queue.database().dequeue_consumer(2, worker_id).await.unwrap();
+        let claimed = q2.database().dequeue_consumer(2, w2).await.unwrap();
         let refund = |job: &JobRow| (job.id, job.attempts, "cancelled");
-
         let mut holder = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM pgqueue.workers WHERE id = $1 FOR UPDATE")
-            .bind(worker_id)
+            .bind(w2)
             .execute(&mut *holder)
             .await
             .unwrap();
         let (one, batch) = tokio::time::timeout(Duration::from_secs(5), async {
             (
-                queue.database().requeue_shutdown(&claimed[0], "cancelled", FinalizeMode::Consumer).await.unwrap(),
-                queue
-                    .database()
-                    .requeue_shutdown_batch(&[refund(&claimed[1])], worker_id, FinalizeMode::Consumer, None)
+                q2.database().requeue_shutdown(&claimed[0], "cancelled", FinalizeMode::Consumer).await.unwrap(),
+                q2.database()
+                    .requeue_shutdown_batch(&[refund(&claimed[1])], w2, FinalizeMode::Consumer, None)
                     .await
                     .unwrap(),
             )
@@ -6616,28 +6697,22 @@ mod correctness_tests {
         assert!(one);
         assert_eq!(batch, std::collections::HashSet::from([(claimed[1].id, claimed[1].attempts)]));
         holder.rollback().await.unwrap();
-
         for job in &claimed {
-            let row = queue.fetch_job(job.id).await.unwrap().unwrap();
+            let row = q2.fetch_job(job.id).await.unwrap().unwrap();
             assert_eq!((row.status, row.refunds), (JobStatus::Queued, 1));
         }
-    }
 
-    /// The batch does everything the single requeue does: it closes the worker's intake, wakes other workers for the
-    /// jobs it gave back, counts them, and leaves a job claimed again since alone, even beside that newer claim.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_a_shutdown_batch_closes_intake_wakes_workers_and_leaves_a_newer_claim_alone(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let worker_id = Uuid::now_v7();
-        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        // 3. Shutdown batch closes intake, wakes workers, counts retries, and leaves newer claims alone.
+        let q3 = Queue::builder("postgres://unused").pool(pool.clone()).name("sd-batch").connect().await.unwrap();
+        let w3 = Uuid::now_v7();
+        q3.consumer(w3).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
         for _ in 0..2 {
-            queue.enqueue_raw(JobRequest::new("shutdown-batch", Value::Null)).await.unwrap();
+            q3.enqueue_raw(JobRequest::new("shutdown-batch", Value::Null)).await.unwrap();
         }
-        let claimed = queue.database().dequeue_consumer(2, worker_id).await.unwrap();
+        let claimed = q3.database().dequeue_consumer(2, w3).await.unwrap();
         let mut wakeups = sqlx::postgres::PgListener::connect_with(&pool).await.unwrap();
-        wakeups.listen(&queue.database().notify_channel).await.unwrap();
-
-        let requeued = queue
+        wakeups.listen(&q3.database().notify_channel).await.unwrap();
+        let requeued = q3
             .database()
             .requeue_shutdown_batch(
                 &[
@@ -6645,78 +6720,66 @@ mod correctness_tests {
                     (claimed[0].id, claimed[0].attempts, "cancelled"),
                     (claimed[1].id, claimed[1].attempts - 1, "stale"),
                 ],
-                worker_id,
+                w3,
                 FinalizeMode::Consumer,
                 None,
             )
             .await
             .unwrap();
         assert_eq!(requeued, std::collections::HashSet::from([(claimed[0].id, claimed[0].attempts)]));
-        assert_eq!(queue.fetch_job(claimed[0].id).await.unwrap().unwrap().error.as_deref(), Some("cancelled"));
-        assert_eq!(queue.fetch_job(claimed[1].id).await.unwrap().unwrap().status, JobStatus::Running);
-        assert_eq!(queue.stats().retried, 1);
+        assert_eq!(q3.fetch_job(claimed[0].id).await.unwrap().unwrap().error.as_deref(), Some("cancelled"));
+        assert_eq!(q3.fetch_job(claimed[1].id).await.unwrap().unwrap().status, JobStatus::Running);
+        assert_eq!(q3.stats().retried, 1);
         tokio::time::timeout(Duration::from_secs(5), wakeups.recv()).await.expect("no worker was woken").unwrap();
         let accepting = sqlx::query_scalar::<_, bool>("SELECT accepting FROM pgqueue.workers WHERE id = $1")
-            .bind(worker_id)
+            .bind(w3)
             .fetch_one(&pool)
             .await
             .unwrap();
         assert!(!accepting, "the stopping worker's intake stayed open");
-    }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_closed_intake_dequeue_does_not_lock_queued_jobs(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        // 4. Closed-intake dequeue does not lock queued jobs.
+        let q4 = Queue::builder("postgres://unused").pool(pool.clone()).name("no-lock").connect().await.unwrap();
         let closed_worker = Uuid::now_v7();
         let healthy_worker = Uuid::now_v7();
-        queue.consumer(healthy_worker).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
-        let id = queue.enqueue_raw(JobRequest::new("no-lock", Value::Null)).await.unwrap().job_id();
-
-        // Run DEQUEUE_CLAIM_SQL inside an open transaction for a worker without a live lease.
+        q4.consumer(healthy_worker).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let id = q4.enqueue_raw(JobRequest::new("no-lock", Value::Null)).await.unwrap().job_id();
         let mut tx = pool.begin().await.unwrap();
         let rows = sqlx::query(DEQUEUE_CLAIM_SQL)
-            .bind(queue.name())
+            .bind(q4.name())
             .bind(i16::MIN)
             .bind(i16::MAX)
             .bind(10_i64)
             .bind(closed_worker)
             .bind(true)
-            .bind(queue.database().claim_resolution_lock_key)
+            .bind(q4.database().claim_resolution_lock_key)
             .fetch_all(&mut *tx)
             .await
             .unwrap();
         assert!(rows.is_empty());
-
-        // While that transaction is still open, a healthy worker must still be able to claim the queued job.
-        let claimed = queue.database().dequeue_consumer(1, healthy_worker).await.unwrap();
+        let claimed = q4.database().dequeue_consumer(1, healthy_worker).await.unwrap();
         assert_eq!(claimed.len(), 1, "a closed-intake dequeue must not hold FOR UPDATE locks on queued rows");
         assert_eq!(claimed[0].id, id);
         tx.rollback().await.unwrap();
-    }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_finish_batch_handles_mixed_outcomes_delete_immediately_and_skip_locked(pool: PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let worker_id = Uuid::now_v7();
-        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
-
-        let retained = queue.enqueue_raw(JobRequest::new("retained", Value::Null)).await.unwrap().job_id();
+        // 5. finish_batch handles mixed outcomes, DeleteImmediately, and SKIP LOCKED.
+        let q5 = Queue::builder("postgres://unused").pool(pool.clone()).name("finish-batch").connect().await.unwrap();
+        let w5 = Uuid::now_v7();
+        q5.consumer(w5).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let retained = q5.enqueue_raw(JobRequest::new("retained", Value::Null)).await.unwrap().job_id();
         let mut ephemeral_req = JobRequest::new("ephemeral", Value::Null);
         ephemeral_req.config.retention = JobRetention::DeleteImmediately;
-        let ephemeral = queue.enqueue_raw(ephemeral_req).await.unwrap().job_id();
-        let failed = queue.enqueue_raw(JobRequest::new("failed", Value::Null)).await.unwrap().job_id();
-        let locked = queue.enqueue_raw(JobRequest::new("locked", Value::Null)).await.unwrap().job_id();
-
-        let claimed = queue.database().dequeue_consumer(4, worker_id).await.unwrap();
+        let ephemeral = q5.enqueue_raw(ephemeral_req).await.unwrap().job_id();
+        let failed = q5.enqueue_raw(JobRequest::new("failed", Value::Null)).await.unwrap().job_id();
+        let locked = q5.enqueue_raw(JobRequest::new("locked", Value::Null)).await.unwrap().job_id();
+        let claimed = q5.database().dequeue_consumer(4, w5).await.unwrap();
         assert_eq!(claimed.len(), 4);
-
         let mut holder = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM pgqueue.jobs WHERE id = $1 FOR UPDATE")
             .bind(locked)
             .fetch_one(&mut *holder)
             .await
             .unwrap();
-
         let items = [
             DatabaseFinishBatchItem {
                 id: retained,
@@ -6747,20 +6810,37 @@ mod correctness_tests {
                 error: None,
             },
         ];
-        let finished = queue.database().finish_batch(worker_id, &items).await.unwrap();
+        let finished = q5.database().finish_batch(w5, &items).await.unwrap();
         let settled: HashSet<_> = finished.into_iter().collect();
         assert_eq!(settled, HashSet::from([(retained, 1), (ephemeral, 1), (failed, 1)]));
-
         holder.rollback().await.unwrap();
-
-        let retained_row = queue.fetch_job(retained).await.unwrap().unwrap();
+        let retained_row = q5.fetch_job(retained).await.unwrap().unwrap();
         assert_eq!(retained_row.status, JobStatus::Complete);
         assert_eq!(retained_row.result, Some(serde_json::json!({"ok": true})));
-        assert!(queue.fetch_job(ephemeral).await.unwrap().is_none(), "DeleteImmediately row must be deleted");
-        let failed_row = queue.fetch_job(failed).await.unwrap().unwrap();
+        assert!(q5.fetch_job(ephemeral).await.unwrap().is_none(), "DeleteImmediately row must be deleted");
+        let failed_row = q5.fetch_job(failed).await.unwrap().unwrap();
         assert_eq!(failed_row.status, JobStatus::Failed);
         assert_eq!(failed_row.error.as_deref(), Some("boom"));
-        let locked_row = queue.fetch_job(locked).await.unwrap().unwrap();
-        assert_eq!(locked_row.status, JobStatus::Running, "locked row must be skipped for single-row fallback");
+        assert_eq!(q5.fetch_job(locked).await.unwrap().unwrap().status, JobStatus::Running);
+
+        // 6. Runs last: drops `jobs_active_started_at_check` to verify NULL started_at under SKIP LOCKED.
+        let q6 = Queue::builder("postgres://unused").pool(pool.clone()).name("null-started").connect().await.unwrap();
+        let w6 = Uuid::now_v7();
+        q6.consumer(w6).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
+        let id = q6.enqueue_raw(JobRequest::new("null-started", Value::Null)).await.unwrap().job_id();
+        let claimed = q6.database().dequeue_consumer(1, w6).await.unwrap().remove(0);
+        sqlx::raw_sql("ALTER TABLE pgqueue.jobs DROP CONSTRAINT jobs_active_started_at_check")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pgqueue.jobs SET started_at = NULL WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+        let mut claims =
+            vec![DatabaseUnacknowledgedClaim { id: claimed.id, attempts: claimed.attempts, started_at: None }];
+        let requeued =
+            requeue_unacknowledged_claims(&q6.database().recovery_context(), w6, &mut claims, true, false, &mut None)
+                .await
+                .unwrap();
+        assert_eq!(requeued, Some(1));
+        assert!(claims.is_empty(), "a row with NULL started_at must not be stuck as skipped forever");
     }
 }

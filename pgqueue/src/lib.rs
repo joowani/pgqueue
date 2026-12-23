@@ -524,6 +524,11 @@ pub mod __test_support {
         crate::dashboard::ROUND_WAIT_TIMEOUT
     }
 
+    /// Overrides how long a request waits for the cached round it is riding on before answering 503.
+    pub fn dashboard_round_wait_timeout_override(dashboard: Dashboard, timeout: Duration) -> Dashboard {
+        dashboard.with_round_wait_timeout(timeout)
+    }
+
     /// Overrides how long one sweep pass may stay in flight before it is
     /// abandoned and leadership released, so a test can wedge a pass without
     /// waiting out the shipped one-minute bound.
@@ -543,6 +548,14 @@ pub mod __test_support {
     /// bound.
     pub fn worker_finalize_deadline(builder: WorkerBuilder, deadline: Duration) -> WorkerBuilder {
         builder.with_finalize_deadline(deadline)
+    }
+
+    /// Overrides the worker's shutdown and finalization-retry bounds for tests.
+    pub use crate::worker::WorkerShutdownTimeouts;
+
+    /// Configures test-only shutdown and finalization-retry bounds on a [`WorkerBuilder`].
+    pub fn worker_shutdown_timeouts(builder: WorkerBuilder, timeouts: WorkerShutdownTimeouts) -> WorkerBuilder {
+        builder.with_shutdown_timeouts(timeouts)
     }
 
     /// One heartbeat of a worker's own heartbeat loop, on a connection opened for it, held to `deadline` as that loop
@@ -723,6 +736,27 @@ pub mod __test_support {
     /// listener starts: answers `false` once it has.
     pub fn set_listener_probe(queue: &Queue, idle: Duration, timeout: Duration) -> bool {
         queue.database().set_listener_probe(crate::queue::ListenerProbe { idle, timeout })
+    }
+
+    /// Shortens the notification listener's initial and maximum reconnect backoff delays for tests. Only before the
+    /// listener starts: answers `false` once it has.
+    pub fn set_listener_reconnect_delays(queue: &Queue, initial: Duration, max: Duration) -> bool {
+        queue.database().set_listener_reconnect(crate::queue::ListenerReconnect { initial, max })
+    }
+
+    /// Shortens the worker and waiter lock-wait timeouts used by `queue` for tests.
+    pub fn set_lock_timeouts(queue: &Queue, worker: Duration, waiter: Duration) {
+        queue.database().set_lock_timeouts(worker, waiter);
+    }
+
+    /// Shortens the per-operation I/O timeout for unacknowledged-claim recovery on `queue` for tests.
+    pub fn set_recovery_io_timeout(queue: &Queue, timeout: Duration) {
+        queue.database().set_recovery_io_timeout(timeout);
+    }
+
+    /// Shortens the initial and maximum fallback poll intervals used by [`crate::JobHandle::wait`] for tests.
+    pub fn set_wait_poll_intervals(queue: &Queue, initial: Duration, max: Duration) {
+        queue.database().set_wait_poll_intervals(initial, max);
     }
 
     /// The notification listener's health watch: `None` while subscribed, the

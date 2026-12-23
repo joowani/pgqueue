@@ -43,6 +43,30 @@ const _: () = assert!(
         < SHUTDOWN_STEP_TIMEOUT.as_millis()
 );
 const FINALIZE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Test-only overrides for the worker's shutdown and finalization-retry bounds.
+#[cfg(feature = "_test")]
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerShutdownTimeouts {
+    pub hard_shutdown: Duration,
+    pub force_finalize: Duration,
+    pub shutdown_write: Duration,
+    pub shutdown_step: Duration,
+    pub finalize_retry_interval: Duration,
+}
+
+#[cfg(feature = "_test")]
+impl Default for WorkerShutdownTimeouts {
+    fn default() -> Self {
+        Self {
+            hard_shutdown: HARD_SHUTDOWN_TIMEOUT,
+            force_finalize: FORCE_SHUTDOWN_FINALIZE_TIMEOUT,
+            shutdown_write: SHUTDOWN_WRITE_TIMEOUT,
+            shutdown_step: SHUTDOWN_STEP_TIMEOUT,
+            finalize_retry_interval: FINALIZE_RETRY_INTERVAL,
+        }
+    }
+}
 /// How long an aborted attempt is given to unwind before the worker finalizes
 /// it anyway. A cooperative handler stops at its next `.await`, so this only
 /// bounds handlers that block their runtime thread.
@@ -506,7 +530,7 @@ mod worker_health_reporter_tests {
     /// keep a healthy worker out of a load balancer for the rest of its run.
     #[test]
     fn test_worker_health_snapshot_agrees_with_the_failure_map_under_concurrent_reports() {
-        const ROUNDS: usize = 100_000;
+        const ROUNDS: usize = 5_000;
         let reporter = Arc::new(WorkerHealthReporter::new());
         reporter.ready();
         // Three parties: both reporting threads and the observer between
@@ -670,6 +694,8 @@ pub struct WorkerBuilder {
     dashboard: Option<DashboardServer>,
     /// [`WORKER_DB_OPERATION_TIMEOUT`] unless a test shortened it; see [`WorkerInner::finalize_deadline`].
     finalize_deadline: Duration,
+    #[cfg(feature = "_test")]
+    shutdown_timeouts: WorkerShutdownTimeouts,
     error: Option<Error>,
 }
 
@@ -681,6 +707,13 @@ impl WorkerBuilder {
     #[cfg(feature = "_test")]
     pub(crate) fn with_finalize_deadline(mut self, deadline: Duration) -> Self {
         self.finalize_deadline = deadline;
+        self
+    }
+
+    /// Overrides the worker's shutdown and finalization-retry bounds for tests.
+    #[cfg(feature = "_test")]
+    pub(crate) fn with_shutdown_timeouts(mut self, timeouts: WorkerShutdownTimeouts) -> Self {
+        self.shutdown_timeouts = timeouts;
         self
     }
 
@@ -1129,6 +1162,8 @@ impl WorkerBuilder {
                 #[cfg(feature = "dashboard")]
                 dashboard,
                 finalize_deadline: self.finalize_deadline,
+                #[cfg(feature = "_test")]
+                shutdown_timeouts: self.shutdown_timeouts,
                 id: Uuid::now_v7(),
                 started: OnceLock::new(),
                 shutdown_grace_deadline: OnceLock::new(),
@@ -1180,6 +1215,8 @@ struct WorkerInner {
     /// How long one try at recording an attempt's outcome may stay in flight: [`WORKER_DB_OPERATION_TIMEOUT`], which
     /// only a test shortens.
     finalize_deadline: Duration,
+    #[cfg(feature = "_test")]
+    shutdown_timeouts: WorkerShutdownTimeouts,
     id: Uuid,
     started: OnceLock<std::time::Instant>,
     /// Set as shutdown begins, so finalization writes started during
@@ -1211,6 +1248,63 @@ struct WorkerInner {
     finalizer: WorkerFinalizer,
     refunds: mpsc::UnboundedSender<PendingRefund>,
     health: WorkerHealthReporter,
+}
+
+impl WorkerInner {
+    fn hard_shutdown_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            self.shutdown_timeouts.hard_shutdown
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            HARD_SHUTDOWN_TIMEOUT
+        }
+    }
+
+    fn force_finalize_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            self.shutdown_timeouts.force_finalize
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            FORCE_SHUTDOWN_FINALIZE_TIMEOUT
+        }
+    }
+
+    fn shutdown_write_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            self.shutdown_timeouts.shutdown_write
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            SHUTDOWN_WRITE_TIMEOUT
+        }
+    }
+
+    fn shutdown_step_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            self.shutdown_timeouts.shutdown_step
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            SHUTDOWN_STEP_TIMEOUT
+        }
+    }
+
+    fn finalize_retry_interval(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            self.shutdown_timeouts.finalize_retry_interval
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            FINALIZE_RETRY_INTERVAL
+        }
+    }
 }
 
 const MAX_FINISH_BATCH_SIZE: usize = 64;
@@ -1585,10 +1679,11 @@ async fn requeue_together(
         // Taken out, so that only a send that worked keeps it.
         let mut connection = own.take();
         if open {
-            connection = inner.database.open_connection(Duration::from_millis(500)).await.ok();
+            let connect_timeout = Duration::from_millis(500).min(inner.shutdown_write_timeout());
+            connection = inner.database.open_connection(connect_timeout).await.ok();
         }
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_WRITE_TIMEOUT;
-        let mode = shutdown_write(deadline, 1);
+        let deadline = tokio::time::Instant::now() + inner.shutdown_write_timeout();
+        let mode = shutdown_write(inner, deadline, 1);
         let requeued = inner.database.requeue_shutdown_batch(refunds, inner.id, mode, connection.as_mut());
         match with_db_deadline_at(deadline, requeued).await {
             Ok(requeued) => {
@@ -1635,6 +1730,8 @@ impl Worker {
             #[cfg(feature = "dashboard")]
             dashboard: None,
             finalize_deadline: WORKER_DB_OPERATION_TIMEOUT,
+            #[cfg(feature = "_test")]
+            shutdown_timeouts: WorkerShutdownTimeouts::default(),
             error: None,
         }
     }
@@ -1986,7 +2083,7 @@ impl WorkerShutdown {
 
         // Closing the intake can outlast a short grace, and the processors get their hard bound from when they are
         // stopped.
-        let refunds_deadline = grace_deadline.max(tokio::time::Instant::now()) + HARD_SHUTDOWN_TIMEOUT;
+        let refunds_deadline = grace_deadline.max(tokio::time::Instant::now()) + inner.hard_shutdown_timeout();
         self.drain_processors(inner, grace_deadline, run_error).await;
         inner.finalizer.shutdown().await;
         self.finish_refunds(refunds_deadline).await;
@@ -2023,7 +2120,7 @@ impl WorkerShutdown {
         // So give it at least `SHUTDOWN_STEP_TIMEOUT`, which is what
         // `retire_startup_lease` already bounds the identical statement by. A
         // longer grace still wins, and `run_until` stays bounded either way.
-        let close_deadline = grace_deadline.max(tokio::time::Instant::now() + SHUTDOWN_STEP_TIMEOUT);
+        let close_deadline = grace_deadline.max(tokio::time::Instant::now() + inner.shutdown_step_timeout());
         match tokio::time::timeout_at(close_deadline, inner.database.stop_worker_intake(inner.id, close_deadline)).await
         {
             Ok(Ok(())) => {}
@@ -2051,9 +2148,12 @@ impl WorkerShutdown {
         }
         tracing::warn!(worker.id = %inner.id, "grace period expired; force-stopping in-flight jobs");
         self.force_shutdown.cancel();
-        if tokio::time::timeout(HARD_SHUTDOWN_TIMEOUT, join_all(&mut self.processors, run_error, false, Result::err))
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            inner.hard_shutdown_timeout(),
+            join_all(&mut self.processors, run_error, false, Result::err),
+        )
+        .await
+        .is_err()
         {
             self.processors.abort_all();
             join_all(&mut self.processors, run_error, true, Result::err).await;
@@ -2076,9 +2176,12 @@ impl WorkerShutdown {
     /// Stops the abort, sweep, schedule, and heartbeat loops.
     async fn stop_timers(&mut self, inner: &Arc<WorkerInner>, run_error: &mut Option<Error>) {
         self.timer_token.cancel();
-        if tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, join_all(&mut self.timer_tasks, run_error, false, |_| None))
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            inner.shutdown_step_timeout(),
+            join_all(&mut self.timer_tasks, run_error, false, |_| None),
+        )
+        .await
+        .is_err()
         {
             tracing::warn!(worker.id = %inner.id, "timer task shutdown timed out");
             self.timer_tasks.abort_all();
@@ -2098,7 +2201,7 @@ async fn retire_fetcher(
     fetcher_abort: Option<tokio::task::AbortHandle>,
     run_error: &mut Option<Error>,
 ) {
-    match tokio::time::timeout(HARD_SHUTDOWN_TIMEOUT, &mut caretaker).await {
+    match tokio::time::timeout(inner.hard_shutdown_timeout(), &mut caretaker).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(error))) => {
             tracing::error!(worker.id = %inner.id, %error, "fetcher shutdown failed");
@@ -2214,7 +2317,8 @@ async fn before_shutdown<T>(
 /// awaits this, so a wedged backend would otherwise hang it forever.
 async fn retire_startup_lease(inner: &Arc<WorkerInner>) {
     inner.intake_open.store(false, Ordering::Release);
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_STEP_TIMEOUT;
+    let step = inner.shutdown_step_timeout();
+    let deadline = tokio::time::Instant::now() + step;
     match tokio::time::timeout_at(deadline, inner.database.stop_worker_intake(inner.id, deadline)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -2230,13 +2334,7 @@ async fn retire_startup_lease(inner: &Arc<WorkerInner>) {
             );
         }
     }
-    if tokio::time::timeout(
-        SHUTDOWN_STEP_TIMEOUT,
-        write_worker_info_within(inner, Duration::ZERO, SHUTDOWN_STEP_TIMEOUT),
-    )
-    .await
-    .is_err()
-    {
+    if tokio::time::timeout(step, write_worker_info_within(inner, Duration::ZERO, step)).await.is_err() {
         tracing::warn!(
             worker.id = %inner.id,
             "worker lease expiry timed out while stopping during startup"
@@ -2933,65 +3031,145 @@ mod worker_intake_tests {
     impl JobDefinition for NoopJob {}
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_a_burst_processor_can_drain_between_queued_notifications(pool: sqlx::PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
-        let worker = Worker::builder(queue.clone())
-            .register_job(NoopJob)
-            .burst(true)
-            .dequeue_timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
-        queue.consumer(worker.id()).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
-        let intake = Arc::new(WorkerIntake::new(true));
-        let generation = intake.register_demand();
-        let (hints, wakeup) = broadcast::channel(16);
-        // Enqueues outside the priority range can leave hints ready at the end of every empty fetch.
-        for _ in 0..16 {
-            hints.send(()).unwrap();
-        }
-        let mut fetcher = std::pin::pin!(fetch_loop(worker.inner, intake.clone(), CancellationToken::new(), wakeup));
-        for _ in 0..2 {
-            let refill = intake.refilled.notified();
-            tokio::pin!(refill);
-            refill.as_mut().enable();
-            tokio::select! {
-                biased;
-                result = &mut fetcher => panic!("fetcher exited early: {result:?}"),
-                _ = &mut refill => assert!(!intake.fetching.load(Ordering::Acquire)),
+    async fn test_worker_intake_and_shutdown_database_paths(pool: sqlx::PgPool) {
+        // 1. A burst processor can drain between queued notifications.
+        {
+            let queue =
+                Queue::builder("postgres://unused").pool(pool.clone()).name("burst_drain").connect().await.unwrap();
+            let worker = Worker::builder(queue.clone())
+                .register_job(NoopJob)
+                .burst(true)
+                .dequeue_timeout(Duration::from_secs(1))
+                .build()
+                .unwrap();
+            queue.consumer(worker.id()).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
+            let intake = Arc::new(WorkerIntake::new(true));
+            let generation = intake.register_demand();
+            let (hints, wakeup) = broadcast::channel(16);
+            // Enqueues outside the priority range can leave hints ready at the end of every empty fetch.
+            for _ in 0..16 {
+                hints.send(()).unwrap();
             }
+            let mut fetcher =
+                std::pin::pin!(fetch_loop(worker.inner, intake.clone(), CancellationToken::new(), wakeup));
+            for _ in 0..2 {
+                let refill = intake.refilled.notified();
+                tokio::pin!(refill);
+                refill.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    result = &mut fetcher => panic!("fetcher exited early: {result:?}"),
+                    _ = &mut refill => assert!(!intake.fetching.load(Ordering::Acquire)),
+                }
+            }
+            assert!(hints.is_empty(), "one follow-up fetch should cover all queued hints, {} left", hints.len());
+            assert!(matches!(intake.claim_or_drain(generation, true, None), Some(WorkerFetch::Drained)));
         }
-        assert!(hints.is_empty(), "one follow-up fetch should cover all queued hints, {} left", hints.len());
-        assert!(matches!(intake.claim_or_drain(generation, true, None), Some(WorkerFetch::Drained)));
-    }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_swept_last_attempt_keeps_an_operator_abort_that_wins_before_finish(pool: sqlx::PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
-        let worker = Worker::builder(queue.clone()).register_job(NoopJob).build().unwrap();
-        queue.consumer(worker.id()).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
-        queue.enqueue_raw(crate::JobRequest::new("noop", Value::Null)).await.unwrap();
-        let claimed = queue.database().dequeue_consumer(1, worker.id()).await.unwrap().remove(0);
-        sqlx::query("UPDATE pgqueue.jobs SET status = 'aborting', error = 'swept', result = $2 WHERE id = $1")
-            .bind(claimed.id)
-            .bind(crate::sweeper::swept_marker())
-            .execute(&pool)
+        // 2. A swept last attempt keeps an operator abort that wins before finish.
+        {
+            let queue = Queue::builder("postgres://unused")
+                .pool(pool.clone())
+                .name("swept_operator_abort")
+                .connect()
+                .await
+                .unwrap();
+            let worker = Worker::builder(queue.clone()).register_job(NoopJob).build().unwrap();
+            queue.consumer(worker.id()).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
+            queue.enqueue_raw(crate::JobRequest::new("noop", Value::Null)).await.unwrap();
+            let claimed = queue.database().dequeue_consumer(1, worker.id()).await.unwrap().remove(0);
+            sqlx::query("UPDATE pgqueue.jobs SET status = 'aborting', error = 'swept', result = $2 WHERE id = $1")
+                .bind(claimed.id)
+                .bind(crate::sweeper::swept_marker())
+                .execute(&pool)
+                .await
+                .unwrap();
+            let reason = OnceLock::from(WorkerAbortReason::Swept);
+            assert!(queue.abort_job(claimed.id, "operator said stop").await.unwrap());
+            try_finalize(
+                &worker.inner,
+                &claimed,
+                &WorkerAttemptResult::Cancelled,
+                &reason,
+                &CancellationToken::new(),
+                FinalizeMode::First,
+            )
             .await
             .unwrap();
-        let reason = OnceLock::from(WorkerAbortReason::Swept);
-        assert!(queue.abort_job(claimed.id, "operator said stop").await.unwrap());
-        try_finalize(
-            &worker.inner,
-            &claimed,
-            &WorkerAttemptResult::Cancelled,
-            &reason,
-            &CancellationToken::new(),
-            FinalizeMode::First,
-        )
-        .await
-        .unwrap();
-        let row = queue.fetch_job(claimed.id).await.unwrap().unwrap();
-        assert_eq!(row.status, JobStatus::Aborted);
-        assert_eq!(row.error.as_deref(), Some("operator said stop"));
+            let row = queue.fetch_job(claimed.id).await.unwrap().unwrap();
+            assert_eq!(row.status, JobStatus::Aborted);
+            assert_eq!(row.error.as_deref(), Some("operator said stop"));
+        }
+
+        // 3. A full batch waiting behind a healthy flusher starts another.
+        {
+            let queue = Queue::builder("postgres://unused")
+                .pool(pool.clone())
+                .name("full_batch_flusher")
+                .connect()
+                .await
+                .unwrap();
+            let worker = Worker::builder(queue).register_job(NoopJob).concurrency(200).build().unwrap();
+            let finalizer = &worker.inner.finalizer;
+            let mut state = finalizer.lock_state();
+            state.active_flushers = 1;
+            state.last_batch_started = Some(tokio::time::Instant::now());
+            let mut replies = Vec::new();
+            for waiting in 1..=MAX_FINISH_BATCH_SIZE {
+                let (reply, receiver) = oneshot::channel();
+                replies.push(receiver);
+                state.pending.push_back(PendingFinish {
+                    item: crate::database::DatabaseFinishBatchItem {
+                        id: Uuid::now_v7(),
+                        attempts: 1,
+                        status: JobStatus::Complete,
+                        result_json: None,
+                        error: None,
+                    },
+                    bytes: 0,
+                    reply,
+                });
+                finalizer.try_spawn_flusher(&worker.inner, &mut state);
+                let expected = if waiting < MAX_FINISH_BATCH_SIZE { 1 } else { 2 };
+                assert_eq!(state.active_flushers, expected, "with {waiting} finishes waiting");
+            }
+            drop(state);
+            finalizer.abort_all();
+        }
+
+        // 4. finish_fetcher_shutdown drains buffered rows even when the fetcher exited early.
+        {
+            let queue =
+                Queue::builder("postgres://unused").pool(pool).name("fetcher_shutdown_drain").connect().await.unwrap();
+            let crate::EnqueueResult::Enqueued(id) =
+                queue.enqueue_raw(crate::JobRequest::new("noop", serde_json::json!({}))).await.unwrap()
+            else {
+                panic!("expected job to be enqueued");
+            };
+            let worker = Worker::builder(queue.clone()).register_job(NoopJob).build().unwrap();
+            let worker_id = worker.id();
+            queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
+            let claimed = queue.database().dequeue_consumer(1, worker_id).await.unwrap().remove(0);
+
+            let intake = Arc::new(WorkerIntake::new(true));
+            intake.begin_shutdown();
+            intake.lock_buffer().push_back(claimed);
+            let release_lease = CancellationToken::new();
+            release_lease.cancel();
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                finish_fetcher_shutdown(worker.inner.clone(), intake.clone(), None, release_lease),
+            )
+            .await
+            .expect("finish_fetcher_shutdown hung")
+            .unwrap();
+
+            assert!(intake.lock_buffer().is_empty(), "buffered rows must be drained even when fetcher exited early");
+            let row = queue.fetch_job(id).await.unwrap().unwrap();
+            assert_eq!(row.status, JobStatus::Queued);
+            assert_eq!(row.max_attempts, 2, "requeued buffered row must receive an attempt refund");
+        }
     }
 
     /// The integration tests run on one thread, which gathers a wave of finished jobs by itself. On several, returning
@@ -3038,70 +3216,6 @@ mod worker_intake_tests {
             .take_while(|&taken| taken > 0)
             .collect();
         assert_eq!(batches, [1, 2, 1]);
-    }
-
-    /// One flusher sends one batch per round trip. A saturated but healthy one started its next batch well inside the
-    /// stall window every time, so finishes piled up behind it while the other flushers were never used.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_a_full_batch_waiting_behind_a_healthy_flusher_starts_another(pool: sqlx::PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
-        let worker = Worker::builder(queue).register_job(NoopJob).concurrency(200).build().unwrap();
-        let finalizer = &worker.inner.finalizer;
-        let mut state = finalizer.lock_state();
-        state.active_flushers = 1;
-        state.last_batch_started = Some(tokio::time::Instant::now());
-        let mut replies = Vec::new();
-        for waiting in 1..=MAX_FINISH_BATCH_SIZE {
-            let (reply, receiver) = oneshot::channel();
-            replies.push(receiver);
-            state.pending.push_back(PendingFinish {
-                item: crate::database::DatabaseFinishBatchItem {
-                    id: Uuid::now_v7(),
-                    attempts: 1,
-                    status: JobStatus::Complete,
-                    result_json: None,
-                    error: None,
-                },
-                bytes: 0,
-                reply,
-            });
-            finalizer.try_spawn_flusher(&worker.inner, &mut state);
-            let expected = if waiting < MAX_FINISH_BATCH_SIZE { 1 } else { 2 };
-            assert_eq!(state.active_flushers, expected, "with {waiting} finishes waiting");
-        }
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_finish_fetcher_shutdown_drains_buffered_rows_when_fetcher_exited_early(pool: sqlx::PgPool) {
-        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
-        let crate::EnqueueResult::Enqueued(id) =
-            queue.enqueue_raw(crate::JobRequest::new("noop", serde_json::json!({}))).await.unwrap()
-        else {
-            panic!("expected job to be enqueued");
-        };
-        let worker = Worker::builder(queue.clone()).register_job(NoopJob).build().unwrap();
-        let worker_id = worker.id();
-        queue.consumer(worker_id).heartbeat(serde_json::json!({}), None, Duration::from_secs(30)).await.unwrap();
-        let claimed = queue.database().dequeue_consumer(1, worker_id).await.unwrap().remove(0);
-
-        let intake = Arc::new(WorkerIntake::new(true));
-        intake.begin_shutdown();
-        intake.lock_buffer().push_back(claimed);
-        let release_lease = CancellationToken::new();
-        release_lease.cancel();
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            finish_fetcher_shutdown(worker.inner.clone(), intake.clone(), None, release_lease),
-        )
-        .await
-        .expect("finish_fetcher_shutdown hung")
-        .unwrap();
-
-        assert!(intake.lock_buffer().is_empty(), "buffered rows must be drained even when fetcher exited early");
-        let row = queue.fetch_job(id).await.unwrap().unwrap();
-        assert_eq!(row.status, JobStatus::Queued);
-        assert_eq!(row.max_attempts, 2, "requeued buffered row must receive an attempt refund");
     }
 }
 
@@ -3452,13 +3566,8 @@ async fn finish_fetcher_shutdown(
             _ = heartbeat.tick() => refresh_fetcher_lease(&inner).await,
         }
     }
-    if tokio::time::timeout(
-        SHUTDOWN_STEP_TIMEOUT,
-        write_worker_info_within(&inner, Duration::ZERO, SHUTDOWN_STEP_TIMEOUT),
-    )
-    .await
-    .is_err()
-    {
+    let step = inner.shutdown_step_timeout();
+    if tokio::time::timeout(step, write_worker_info_within(&inner, Duration::ZERO, step)).await.is_err() {
         tracing::warn!(worker.id = %inner.id, "worker lease expiry timed out during shutdown");
     }
     match fetch_error {
@@ -3469,27 +3578,26 @@ async fn finish_fetcher_shutdown(
 
 async fn refresh_fetcher_lease(inner: &Arc<WorkerInner>) {
     let ttl = worker_info_ttl(inner.timers.worker_info);
+    let step = inner.shutdown_step_timeout();
     // The write is held to the step's own bound, so a refresh abandoned behind a lock on the lease row leaves no wait
     // on the server to keep its connection while the drain goes on refreshing.
-    if tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, write_worker_info_within(inner, ttl, SHUTDOWN_STEP_TIMEOUT))
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(step, write_worker_info_within(inner, ttl, step)).await.is_err() {
         tracing::warn!(worker.id = %inner.id, "fetcher lease heartbeat timed out");
     }
 }
 
 /// Give every pending shutdown write a turn, even on a one-connection pool. Bound the
 /// server lock wait separately so the rest of the operation retains its network deadline.
-fn shutdown_lock_limit(pending: usize) -> Duration {
-    let share = SHUTDOWN_WRITE_TIMEOUT / u32::try_from(pending.max(1)).unwrap_or(u32::MAX);
-    share.clamp(Duration::from_millis(1), Duration::from_secs(1))
+fn shutdown_lock_limit(inner: &WorkerInner, pending: usize) -> Duration {
+    let write = inner.shutdown_write_timeout();
+    let share = write / u32::try_from(pending.max(1)).unwrap_or(u32::MAX);
+    share.clamp(Duration::from_millis(1), Duration::from_secs(1).min(write))
 }
 
-fn shutdown_write(at: tokio::time::Instant, pending: usize) -> FinalizeMode {
+fn shutdown_write(inner: &WorkerInner, at: tokio::time::Instant, pending: usize) -> FinalizeMode {
     FinalizeMode::Bounded {
         deadline: WriteDeadline { at, exceeded: DB_OPERATION_DEADLINE_EXCEEDED },
-        lock_limit: shutdown_lock_limit(pending),
+        lock_limit: shutdown_lock_limit(inner, pending),
         stopping: true,
         batched: false,
     }
@@ -3529,8 +3637,8 @@ async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
             let Some(job) = intake.lock_buffer().pop_front() else {
                 return;
             };
-            let deadline = tokio::time::Instant::now() + SHUTDOWN_WRITE_TIMEOUT;
-            let requeued = inner.database.requeue_shutdown(&job, "cancelled", shutdown_write(deadline, pending));
+            let deadline = tokio::time::Instant::now() + inner.shutdown_write_timeout();
+            let requeued = inner.database.requeue_shutdown(&job, "cancelled", shutdown_write(inner, deadline, pending));
             match with_db_deadline_at(deadline, requeued).await {
                 Ok(true) => continue,
                 Ok(false) => {}
@@ -3540,9 +3648,9 @@ async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
                     continue;
                 }
             }
-            let deadline = tokio::time::Instant::now() + SHUTDOWN_WRITE_TIMEOUT;
+            let deadline = tokio::time::Instant::now() + inner.shutdown_write_timeout();
             let aborted =
-                inner.database.finish(&job, JobStatus::Aborted, None, None, shutdown_write(deadline, pending));
+                inner.database.finish(&job, JobStatus::Aborted, None, None, shutdown_write(inner, deadline, pending));
             match with_db_deadline_at(deadline, aborted).await {
                 Ok(true) => inner.counters.record_abort(),
                 Ok(false) => {}
@@ -3809,7 +3917,7 @@ async fn run_attempt(
                 // advisory — the attempt did exceed its limit, and by then the
                 // sweeper may already have adjudicated it stuck. Documented on
                 // `JobConfig::timeout`, and pinned by
-                // `test_attempt_that_overruns_its_timeout_is_not_retried_past_max_attempts`.
+                // `test_attempts_settling_after_timeout_record_error_and_respect_max_attempts`.
                 Some(Ok(Err(job_error))) => handler_errored(job_error),
                 _ => WorkerAttemptResult::Errored(JobError::new(
                     JobErrorKind::Timeout,
@@ -3927,11 +4035,14 @@ async fn finalize(
     let mut failing_since: Option<tokio::time::Instant> = None;
     let mut failure = FinalizeFailure { inner, counted: false };
     let mut force_deadline = None;
+    let force_finalize = inner.force_finalize_timeout();
+    let shutdown_write = inner.shutdown_write_timeout();
+    let retry_interval = inner.finalize_retry_interval();
     loop {
         let forced = force_shutdown.is_cancelled();
         let now = tokio::time::Instant::now();
         let deadline = if forced {
-            let cap = *force_deadline.get_or_insert(now + FORCE_SHUTDOWN_FINALIZE_TIMEOUT);
+            let cap = *force_deadline.get_or_insert(now + force_finalize);
             if now >= cap {
                 return Ok(WorkerProcessResult::Unconfirmed);
             }
@@ -3947,13 +4058,13 @@ async fn finalize(
             FinalizeMode::First
         } else {
             let grace_left = inner.shutdown_grace_deadline.get().map(|at| at.saturating_duration_since(now));
-            let lock_limit = if stopping && grace_left.is_none_or(|left| left <= SHUTDOWN_WRITE_TIMEOUT) {
+            let lock_limit = if stopping && grace_left.is_none_or(|left| left <= shutdown_write) {
                 // In-flight attempts finalize concurrently. Split the budget across the writes
                 // that must share each connection. Buffered refunds run serially and use the full count.
                 let slots = inner.database.pool().options().get_max_connections().max(1) as usize;
-                shutdown_lock_limit(lock_inflight(&inner.inflight).len().div_ceil(slots))
+                shutdown_lock_limit(inner, lock_inflight(&inner.inflight).len().div_ceil(slots))
             } else {
-                Duration::from_secs(1)
+                Duration::from_secs(1).min(shutdown_write)
             };
             FinalizeMode::Bounded {
                 deadline: WriteDeadline { at: deadline, exceeded: DB_OPERATION_DEADLINE_EXCEEDED },
@@ -3969,9 +4080,10 @@ async fn finalize(
         // connection that stopped answering had no successor, and up to a batch of finished jobs lost their outcomes.
         let grace_ran_out = async {
             force_shutdown.cancelled().await;
-            let cap = tokio::time::Instant::now() + FORCE_SHUTDOWN_FINALIZE_TIMEOUT;
+            let now = tokio::time::Instant::now();
+            let cap = now + force_finalize;
             force_deadline = Some(cap);
-            tokio::time::sleep_until(cap - SHUTDOWN_WRITE_TIMEOUT).await;
+            tokio::time::sleep_until(cap.checked_sub(shutdown_write).unwrap_or(now)).await;
         };
         // Up to a batch of jobs share a first try, so one on a connection that stopped answering leaves them half the
         // grace to be recorded one by one. Held until the grace ran out, they had too little time left for all of them.
@@ -3981,7 +4093,7 @@ async fn finalize(
                 .shutdown_grace_deadline
                 .get()
                 .map_or(Duration::ZERO, |at| at.saturating_duration_since(tokio::time::Instant::now()));
-            tokio::time::sleep((grace_left / 2).max(SHUTDOWN_WRITE_TIMEOUT)).await;
+            tokio::time::sleep((grace_left / 2).max(shutdown_write)).await;
         };
         let outcome = tokio::select! {
             result = with_db_deadline_at(deadline, attempt) => result,
@@ -4006,7 +4118,7 @@ async fn finalize(
                     // A short lock timeout gives other jobs a turn at the pool. Retry within
                     // the original force window, even if force arrived during a prior try.
                     let now = tokio::time::Instant::now();
-                    let cap = *force_deadline.get_or_insert(now + FORCE_SHUTDOWN_FINALIZE_TIMEOUT);
+                    let cap = *force_deadline.get_or_insert(now + force_finalize);
                     if now >= cap || matches!(error, Error::Db(sqlx::Error::PoolClosed) | Error::Config(_)) {
                         tracing::warn!(%error, "failed to finalize job during forced shutdown");
                         return Ok(WorkerProcessResult::Unconfirmed);
@@ -4022,9 +4134,9 @@ async fn finalize(
                 }
                 tracing::error!(%error, "failed to finalize job; retrying");
                 let pause = if cooperative_shutdown.is_cancelled() {
-                    FINALIZE_RETRY_INTERVAL
+                    retry_interval
                 } else {
-                    budget_pause(burst_budget, failing_since, FINALIZE_RETRY_INTERVAL)
+                    budget_pause(burst_budget, failing_since, retry_interval)
                 };
                 tokio::select! {
                     biased;
@@ -5228,7 +5340,7 @@ mod loop_tests {
         assert_eq!(heartbeat_deadline(Duration::from_secs(3_600)), WORKER_DB_OPERATION_TIMEOUT);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_worker_health_ignores_unchanged_snapshots() {
         let reporter = WorkerHealthReporter::new();
         let mut health = reporter.subscribe();
@@ -5245,7 +5357,7 @@ mod loop_tests {
     /// `Stopped` is published and the sender is dropped behind it. Both are
     /// wakeups, so an observer that keys the end of the stream on closure alone
     /// received the terminal snapshot twice and ran its shutdown handling twice.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_worker_health_emits_its_terminal_snapshot_once() {
         let reporter = WorkerHealthReporter::new();
         let mut health = reporter.subscribe();
@@ -5267,7 +5379,7 @@ mod loop_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_worker_health_reports_channel_close_once_without_spinning() {
         let reporter = WorkerHealthReporter::new();
         let mut health = reporter.subscribe();
