@@ -23,12 +23,18 @@ docker compose exec -T postgres psql --username=pgqueue --dbname=pgqueue -Atc "S
 cpus="$(getconf _NPROCESSORS_ONLN)"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$((cpus < 12 ? cpus : 12))}"
 
-# Tests with timing assertions must leave room for a machine busy with the rest of the suite. Forward arguments so a run
-# can be narrowed, as in `shell/scripts/test dedupe`; the coverage floor is for the whole suite, so a narrowed run skips
-# the report. The `#[ignore]`d stress tier runs through `shell/scripts/stress`.
-if (( $# == 0 )); then
-    coverage=(--fail-under-lines 90)
-else
-    coverage=(--no-report)
+test=(cargo llvm-cov --locked --quiet --workspace --all-features --doctests --no-report)
+
+# Forward arguments so a run can be narrowed, as in `shell/scripts/test dedupe`; the coverage floor is for the whole
+# suite, so a narrowed run skips the report. The `#[ignore]`d stress tier runs through `shell/scripts/stress`.
+if (( $# > 0 )); then
+    exec "${test[@]}" -- "$@"
 fi
-cargo llvm-cov --locked --quiet --workspace --all-features --doctests "${coverage[@]}" -- "$@"
+
+# The macro diagnostics compile a project of their own, which takes every CPU of a CI runner for a minute. They run
+# after the rest, whose timing assertions leave room for a machine busy with the suite, but not for that.
+compiles=job_test::macros::
+cargo llvm-cov clean --workspace
+"${test[@]}" -- --skip "${compiles}"
+"${test[@]}" -- "${compiles}"
+cargo llvm-cov report --doctests --fail-under-lines 90

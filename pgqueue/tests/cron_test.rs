@@ -345,18 +345,27 @@ async fn test_cron_publishes_each_occurrence_at_most_once_across_workers_and_rew
     .await;
     stop_run(&shutdown_b, run_b).await;
 
-    let fired = counter.load(Ordering::SeqCst);
-    let (published, occurrences, completed) = sqlx::query_as::<_, (i64, i64, i64)>(
-        r#"SELECT count(*), count(DISTINCT scheduled_at),
-                  count(*) FILTER (WHERE status = 'complete')
-           FROM pgqueue.jobs
-           WHERE queue = $1 AND name = 'tick' AND kind = 'cron'"#,
+    // A handler counts its run before the worker records the job as complete.
+    let (published, occurrences) = wait_for_some(
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        "the cron runs and the completed cron jobs never matched",
+        || async {
+            let fired = counter.load(Ordering::SeqCst);
+            let (published, occurrences, completed) = sqlx::query_as::<_, (i64, i64, i64)>(
+                r#"SELECT count(*), count(DISTINCT scheduled_at),
+                          count(*) FILTER (WHERE status = 'complete')
+                   FROM pgqueue.jobs
+                   WHERE queue = $1 AND name = 'tick' AND kind = 'cron'"#,
+            )
+            .bind(db.queue.name())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            (completed == i64::from(fired)).then_some((published, occurrences))
+        },
     )
-    .bind(db.queue.name())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(completed, i64::from(fired));
+    .await;
     assert_eq!(published, occurrences, "two workers published the same occurrence more than once");
 
     // Dynamic `revision = 0` runs and claims its occurrence; rewinding the cursor to the same instant

@@ -2507,7 +2507,7 @@ async fn test_burst_gives_up_a_locked_row_on_its_dequeue_timeout_whatever_its_po
 async fn test_burst_fails_when_finalization_cron_or_lease_writes_fail(pool: PgPool) {
     let db = TestDb::new(pool_with_max(&pool, 4).await).await;
 
-    // 1. Persistent finalization failure ends the burst inside `dequeue_timeout` without sleeping a full 1s retry.
+    // 1. Persistent finalization failure ends the burst on its `dequeue_timeout`, not a retry interval later.
     let handle = db.queue.enqueue(repro_noop::job(())).await.unwrap().unwrap();
     fail_every_finalization(&db.queue).await;
     let worker = pgqueue::__test_support::worker_shutdown_timeouts(
@@ -2522,8 +2522,8 @@ async fn test_burst_fails_when_finalization_cron_or_lease_writes_fail(pool: PgPo
             force_finalize: Duration::from_millis(300),
             hard_shutdown: Duration::from_millis(600),
             shutdown_step: Duration::from_millis(200),
-            // Keep the production 1s retry interval so the timing bound below verifies burst caps it.
-            ..WorkerShutdownTimeouts::default()
+            // Far above the time bound below, which verifies that a burst caps it.
+            finalize_retry_interval: Duration::from_secs(30),
         },
     )
     .build()
@@ -2550,8 +2550,8 @@ async fn test_burst_fails_when_finalization_cron_or_lease_writes_fail(pool: PgPo
         "the burst must report the failure that ended it: {error}"
     );
     assert!(
-        first_failure.elapsed() < Duration::from_millis(900),
-        "burst finalization retry pause overshot dequeue_timeout by sleeping a full 1s: {:?}",
+        first_failure.elapsed() < Duration::from_secs(15),
+        "burst finalization retry pause overshot dequeue_timeout by a full retry interval: {:?}",
         first_failure.elapsed()
     );
     assert_eq!(handle.fetch_job().await.unwrap().status, JobStatus::Running);
@@ -4623,8 +4623,12 @@ async fn test_startup_lease_retirement_and_zero_shutdown_grace(pool: PgPool) {
     let db = TestDb::new(pool_with_max(&pool, 8).await).await;
 
     // 1. A zero shutdown grace must still durably close an idle worker's intake.
-    let zero_worker =
-        test_worker(db.queue.clone()).register_job(repro_noop).shutdown_grace(Duration::ZERO).build().unwrap();
+    let zero_worker = pgqueue::__test_support::worker_shutdown_timeouts(
+        test_worker(db.queue.clone()).register_job(repro_noop).shutdown_grace(Duration::ZERO),
+        WorkerShutdownTimeouts { shutdown_step: Duration::from_secs(10), ..WorkerShutdownTimeouts::default() },
+    )
+    .build()
+    .unwrap();
     let zero_id = zero_worker.id();
     let token = CancellationToken::new();
     let run = tokio::spawn(zero_worker.run_until(token.clone()));
@@ -6547,8 +6551,10 @@ async fn check_finalization_releases_pool_slot(pool: &PgPool, silence: bool) {
     pgqueue::__test_support::set_lock_timeouts(&worker_queue, Duration::from_millis(250), Duration::from_millis(250));
     let state = HandlerGate::default();
     let handle = db.queue.enqueue(succeeds_during_abort::job(())).await.unwrap().unwrap();
-    // Keep the worker lease alive while waiting for a replacement connection; 600ms comfortably exceeds the 250ms
-    // server lock timeout so `silence = false` hits the server bound while `silence = true` hits the finalize deadline.
+    // Keep the worker lease alive while waiting for a replacement connection. The 2s deadline exceeds both the 250ms
+    // the first write waits on the row and the 1s a retry does, so `silence = false` hits the server bound while
+    // `silence = true` hits the finalize deadline. A deadline shorter than a retry's wait closes the connection on
+    // every try, and on a busy machine the second job never gets to open another before the first job's next one.
     let worker = pgqueue::__test_support::worker_shutdown_timeouts(
         pgqueue::__test_support::worker_finalize_deadline(
             test_worker(worker_queue)
@@ -6557,7 +6563,7 @@ async fn check_finalization_releases_pool_slot(pool: &PgPool, silence: bool) {
                 .timers(WorkerTimers { worker_info: Duration::from_secs(30), ..test_timers() })
                 .state(state.clone())
                 .concurrency(2),
-            Duration::from_millis(600),
+            Duration::from_secs(2),
         ),
         WorkerShutdownTimeouts {
             finalize_retry_interval: Duration::from_millis(150),
@@ -6593,7 +6599,7 @@ async fn check_finalization_releases_pool_slot(pool: &PgPool, silence: bool) {
     }
     // The worker must be able to claim and settle a second job before the operator lets go of the first.
     let other = db.queue.enqueue(registration_collision_a::job(())).await.unwrap().unwrap();
-    assert_eq!(wait_terminal(&db.queue, other.id(), 8).await.status, JobStatus::Complete);
+    assert_eq!(wait_terminal(&db.queue, other.id(), 30).await.status, JobStatus::Complete);
 
     operator.rollback().await.unwrap();
     assert_eq!(wait_terminal(&db.queue, handle.id(), 10).await.status, JobStatus::Complete);
@@ -6947,10 +6953,10 @@ async fn test_a_refused_shutdown_refund_does_not_take_the_others_with_it(pool: P
     sqlx::raw_sql(sqlx::AssertSqlSafe(refuse_refund)).execute(&pool).await.unwrap();
 
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_write: Duration::from_millis(200),
-        force_finalize: Duration::from_millis(400),
-        hard_shutdown: Duration::from_millis(800),
-        shutdown_step: Duration::from_millis(200),
+        shutdown_write: Duration::from_millis(750),
+        force_finalize: Duration::from_millis(2000),
+        hard_shutdown: Duration::from_millis(4000),
+        shutdown_step: Duration::from_millis(750),
         finalize_retry_interval: Duration::from_millis(50),
     };
     assert_eq!(refunds_of_a_forced_shutdown(&pool, &db.queue, ATTEMPTS, timeouts, || {}).await, ATTEMPTS as i64 - 1);
@@ -7659,8 +7665,9 @@ async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_jobs_ar
         WorkerShutdownTimeouts {
             shutdown_write: Duration::from_millis(200),
             force_finalize: Duration::from_millis(500),
-            hard_shutdown: Duration::from_millis(1500),
-            shutdown_step: Duration::from_millis(200),
+            hard_shutdown: Duration::from_secs(4),
+            // The test waits for the intake to close, which a worker tries only once.
+            shutdown_step: Duration::from_secs(3),
             finalize_retry_interval: Duration::from_millis(50),
         },
     )
