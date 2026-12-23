@@ -887,6 +887,53 @@ async fn test_cron_template_revision_preserves_a_due_fire_once_cursor(pool: PgPo
     assert_eq!(meta, serde_json::json!({ "template": 2 }));
 }
 
+/// Releases before 0.5 skipped December for a schedule on the month's last day or weekday, and stored the January run.
+/// Nothing recomputed it, so the upgrade that fixed the calculation still missed that December.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_cron_startup_brings_a_late_cursor_back_to_the_next_occurrence(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let expression = "0 0 L 12 *";
+    let options = |revision| skip_options(revision, Duration::from_secs(60));
+    let counter = Arc::new(AtomicU32::new(0));
+    for key in ["conflicting", "unchanged", "revised"] {
+        register_dynamic_schedule(&db, expression, key, options(1), counter.clone()).await;
+    }
+    let next = schedule_cursor(&pool, db.queue.name(), "unchanged").await.unwrap();
+    let late = next + SignedDuration::from_hours(31 * 24);
+    sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = $2 WHERE queue = $1")
+        .bind(db.queue.name())
+        .bind(late.to_sqlx())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let worker = Worker::builder(db.queue.clone())
+        .schedule_cron_with_options(
+            expression,
+            dynamic_tick::job(()).dedupe_key("conflicting"),
+            skip_options(1, Duration::from_secs(61)),
+        )
+        .schedule_cron_with_options(expression, dynamic_tick::job(()).dedupe_key("unchanged"), options(1))
+        .schedule_cron_with_options(expression, dynamic_tick::job(()).dedupe_key("revised"), options(2))
+        .state(counter)
+        .timers(timers())
+        .build()
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(shutdown.clone()));
+    // A scheduling pass follows the startup reconciliation of the whole registry.
+    wait_for_scheduling_passes(&db.database, 1).await;
+    stop_run(&shutdown, run).await;
+
+    for (key, expected) in [
+        ("unchanged", next),
+        ("revised", next),
+        ("conflicting", late),
+    ] {
+        assert_eq!(schedule_cursor(&pool, db.queue.name(), key).await, Some(expected), "{key}");
+    }
+}
+
 /// `reconcile_cron` writes the definition, immediately reads it back, and
 /// compared the two with a Rust `!=` — but `jsonb` stores numbers as `numeric`,
 /// so `serde_json`'s exponent form is expanded on the way out and re-parses as

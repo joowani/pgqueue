@@ -2995,10 +2995,11 @@ impl Database {
     }
 
     /// Exact matches need no write or new cursor. Concurrent startups may share these rows.
-    /// Leave locked rows to reconciliation so a lasting conflict still reaches worker health.
+    /// Leave locked rows to reconciliation so a lasting conflict still reaches worker health, and rows whose cursor is
+    /// later than the schedule's next occurrence, which [`Self::reconcile_cron`] corrects.
     pub(crate) async fn matching_crons(&self, entries: &[JobCronEntry]) -> Result<Vec<String>, Error> {
-        let query = sqlx::query_scalar::<_, String>(
-            "SELECT s.dedupe_key
+        let query = sqlx::query_as::<_, (String, jiff_sqlx::Timestamp, jiff_sqlx::Timestamp)>(
+            "SELECT s.dedupe_key, s.next_run_at, now()
              FROM unnest($2::text[], $3::text[], $4::text[], $5::bigint[], $6::jsonb[], $7::text[], $8::bigint[])
                   AS c(dedupe_key, name, expression, revision, definition, misfire_policy, grace_ms)
              JOIN pgqueue.cron_schedules s USING (dedupe_key, name, expression, revision, definition, misfire_policy)
@@ -3013,9 +3014,21 @@ impl Database {
         .bind(entries.iter().map(|e| &e.definition).collect::<Vec<_>>())
         .bind(entries.iter().map(|e| e.options.misfire.kind()).collect::<Vec<_>>())
         .bind(entries.iter().map(|e| e.options.misfire.grace_ms()).collect::<Vec<_>>());
-        Ok(self.worker_query(async move |conn| query.fetch_all(conn).await).await?)
+        let mut stored = self.worker_query(async move |conn| query.fetch_all(conn).await).await?;
+        stored.retain(|(key, next_run_at, now)| {
+            entries.iter().find(|entry| entry.dedupe_key == *key).is_some_and(|entry| {
+                entry.next_occurrence(now.to_jiff()).is_ok_and(|next| next_run_at.to_jiff() <= next)
+            })
+        });
+        Ok(stored.into_iter().map(|(key, ..)| key).collect())
     }
 
+    /// Stores the entry's definition, unless the row holds this revision or a higher one.
+    ///
+    /// A cursor later than the next occurrence is brought back to it, even at an unchanged revision. Scheduling never
+    /// leaves one, but releases before 0.5 did: their `cronexpr` skipped December for a schedule on the month's last
+    /// day or weekday, and the January cursor they stored would skip that December again. A cursor brought back to an
+    /// occurrence a peer has just published is harmless, since the occurrence is already claimed.
     pub(crate) async fn reconcile_cron(
         &self,
         entry: &JobCronEntry,
@@ -3033,7 +3046,7 @@ impl Database {
         limit_transaction_lock_wait(tx.as_transaction_mut(), wait).await?;
         let upserted = sqlx::query(
             r#"
-            INSERT INTO pgqueue.cron_schedules (
+            INSERT INTO pgqueue.cron_schedules AS stored (
                 queue, dedupe_key, name, expression, definition, revision,
                 misfire_policy, grace_ms, next_run_at
             )
@@ -3046,12 +3059,18 @@ impl Database {
                 misfire_policy = EXCLUDED.misfire_policy,
                 grace_ms = EXCLUDED.grace_ms,
                 next_run_at = CASE
-                    WHEN pgqueue.cron_schedules.expression = EXCLUDED.expression
-                    THEN pgqueue.cron_schedules.next_run_at
+                    WHEN stored.expression = EXCLUDED.expression
+                    THEN LEAST(stored.next_run_at, EXCLUDED.next_run_at)
                     ELSE EXCLUDED.next_run_at
                 END,
                 updated_at = now()
-            WHERE pgqueue.cron_schedules.revision < EXCLUDED.revision
+            WHERE stored.revision < EXCLUDED.revision
+               OR (stored.next_run_at > EXCLUDED.next_run_at
+                   AND (stored.name, stored.expression, stored.definition,
+                        stored.revision, stored.misfire_policy, stored.grace_ms)
+                       IS NOT DISTINCT FROM
+                       (EXCLUDED.name, EXCLUDED.expression, EXCLUDED.definition,
+                        EXCLUDED.revision, EXCLUDED.misfire_policy, EXCLUDED.grace_ms))
             "#,
         )
         .bind(&self.name)
