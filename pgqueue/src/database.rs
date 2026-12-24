@@ -11,8 +11,9 @@ use serde_json::Value;
 use sqlx::error::BoxDynError;
 use sqlx::migrate::Migrate;
 use sqlx::pool::PoolConnection;
-use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions, PgTypeInfo, PgValueRef};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgTypeInfo, PgValueRef};
 use sqlx::{ConnectOptions, Connection, Decode, Postgres, Transaction, Type};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::job::{
@@ -885,6 +886,10 @@ pub(crate) struct Database {
     /// tests can lower it, rather than fill a shared server's lock table on the way to the real one.
     dedupe_lock_budget: std::sync::atomic::AtomicI64,
     claim_resolution_lock_key: i32,
+    /// The worker of each background resolver of unacknowledged claims; see [`spawn_unacknowledged_claim_resolver`].
+    claim_recoveries: watch::Sender<Vec<Uuid>>,
+    /// The runtime this queue was connected on, the last one a [`Recovery`] turns to.
+    runtime: Option<tokio::runtime::Handle>,
     sweep_lock_key: i64,
     priorities: (i16, i16),
     sweep_grace: Duration,
@@ -1303,6 +1308,7 @@ struct DatabaseRequeueGuards {
 /// One claim whose dequeue COMMIT was sent but never acknowledged: the server
 /// may have committed it, so the row may be `running` under a worker that
 /// never learned it owns it.
+#[derive(Clone)]
 pub(crate) struct DatabaseUnacknowledgedClaim {
     pub(crate) id: Uuid,
     pub(crate) attempts: i32,
@@ -1322,6 +1328,8 @@ struct RecoveryContext {
     notify_channel: String,
     done_channel: String,
     claim_lock_key: i32,
+    claim_recoveries: watch::Sender<Vec<Uuid>>,
+    runtime: Option<tokio::runtime::Handle>,
     #[cfg(feature = "_test")]
     io_timeout: Duration,
 }
@@ -2213,10 +2221,13 @@ impl Database {
         let pool = match options.pool {
             Some(pool) => pool,
             None => {
+                // PgBouncer refuses a connection over this startup parameter, which sqlx sends by default for the sake
+                // of PostgreSQL versions before 12.
+                let connect_options = options.url.parse::<PgConnectOptions>()?.extra_float_digits(None);
                 PgPoolOptions::new()
                     .min_connections(options.min_connections)
                     .max_connections(options.max_connections)
-                    .connect(&options.url)
+                    .connect_with(connect_options)
                     .await?
             }
         };
@@ -2276,6 +2287,8 @@ impl Database {
                 server.max_connections,
             )),
             claim_resolution_lock_key: claim_resolution_lock_key(&server.database),
+            claim_recoveries: watch::Sender::default(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             sweep_lock_key: sweep_lock_key(&server.database, &options.name),
             pool,
             name: options.name,
@@ -2511,9 +2524,46 @@ impl Database {
             notify_channel: self.notify_channel.clone(),
             done_channel: self.done_channel.clone(),
             claim_lock_key: self.claim_resolution_lock_key,
+            claim_recoveries: self.claim_recoveries.clone(),
+            runtime: self.runtime.clone(),
             #[cfg(feature = "_test")]
             io_timeout: Duration::from_millis(self.recovery_io_timeout_ms.load(Ordering::Relaxed)),
         }
+    }
+
+    /// Whether claims of `worker_id` whose COMMIT was never acknowledged are still being resolved.
+    pub(crate) fn is_recovering_claims(&self, worker_id: Uuid) -> bool {
+        self.claim_recoveries.borrow().contains(&worker_id)
+    }
+
+    /// Waits until [`Database::is_recovering_claims`] is over for `worker_id`.
+    pub(crate) async fn wait_for_recovered_claims(&self, worker_id: Uuid) {
+        // Fails only once the sender is dropped, and `self` holds it.
+        let _ = self.claim_recoveries.subscribe().wait_for(|workers| !workers.contains(&worker_id)).await;
+    }
+
+    /// Whether a claim of `worker_id` is open on the server, which holds its jobs locked and `queued` until it ends.
+    ///
+    /// Told by the advisory lock every claim takes ([`DEQUEUE_CLAIM_SQL`]). A worker makes one claim at a time, so
+    /// between two of them it can only be one cut off before its COMMIT, on a connection the server has yet to give up.
+    pub(crate) async fn is_claim_open(&self, worker_id: Uuid) -> Result<bool, Error> {
+        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let open = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks
+                 WHERE locktype = 'advisory' AND objsubid = 2
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND classid = ($1::int & 4294967295)::oid
+                   AND objid = (hashtext($2) & 4294967295)::oid
+             )",
+        )
+        .bind(self.claim_resolution_lock_key)
+        .bind(worker_id.to_string());
+        let open = connection
+            .guarded_query(BEGIN_BOUNDED_TRANSACTION_SQL.as_str(), async move |conn| open.fetch_one(conn).await)
+            .await?;
+        connection.disarm();
+        Ok(open)
     }
 
     /// Resolves `claims` in the foreground, retrying while a claim transaction of `worker_id` is still in flight
@@ -5648,7 +5698,8 @@ pub(crate) const DEQUEUE_CLAIM_SQL: &str = r#"
                 WHERE worker.id = $5 AND worker.queue = $1
                   AND worker.accepting AND worker.expires_at > clock_timestamp()
             ) THEN pg_try_advisory_xact_lock_shared($7, hashtext($5::text))
-            ELSE false
+            -- False, and tells the probe that follows in this transaction why the claim took nothing.
+            ELSE set_config('pgqueue.claim_refused', 'lease', true) IS NULL
         END AS locked
     ),
     candidates AS (
@@ -5683,6 +5734,11 @@ pub(crate) const DEQUEUE_CLAIM_SQL: &str = r#"
 /// Checks whether a worker's intake lease is still open and whether matching queued work remains
 /// ready after an empty or underfilled dequeue.
 ///
+/// A claim that found the lease closed says so itself (`pgqueue.claim_refused`), and counts as closed whatever the
+/// lease looks like here. Judged only here, a lease that lapsed between `BEGIN` and the claim, or was renewed right
+/// after it, passed for open. The ready work then looked locked by someone else, and a burst gave it up as such and
+/// reported a drained queue.
+///
 /// The claim's `ORDER BY` keeps the job read on the claim's own index, in a transaction that rules out a sort
 /// ([`BEGIN_CLAIM_TRANSACTION_SQL`]), and an `EXISTS` would strip it. With no order to keep, statistics that promise
 /// ready work make a scan that stops at the first match look cheapest, and with nothing ready, that scan reads the
@@ -5693,7 +5749,7 @@ const DEQUEUE_PROBE_SQL: &str = r#"
             SELECT 1 FROM pgqueue.workers
             WHERE id = $2 AND queue = $1
               AND accepting AND expires_at > now()
-        ) AS intake_open,
+        ) AND current_setting('pgqueue.claim_refused', true) IS DISTINCT FROM 'lease' AS intake_open,
         (
             SELECT job.id FROM pgqueue.jobs job
             WHERE job.queue = $1 AND job.status = 'queued'
@@ -6269,19 +6325,12 @@ async fn requeue_unacknowledged_claims(
 /// Detached, because the fetch loop that hit the commit error may itself be
 /// cancelled by shutdown while this is still retrying; a resolver that dies
 /// with the process is covered by lease expiry, which is the recovery path a
-/// crashed worker already has. A missing runtime — a drop during runtime
-/// teardown — is that same process exit, so it only logs: lease expiry is
-/// already the answer.
+/// crashed worker already has.
 fn spawn_unacknowledged_claim_resolver(
     context: RecoveryContext,
     worker_id: Uuid,
     claims: Vec<DatabaseUnacknowledgedClaim>,
 ) {
-    const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
-    const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
-    // How long a deferral stays a debug-level detail, and how often a persisting one is reported after that.
-    const DEFERRAL_WARN_AFTER: Duration = Duration::from_secs(30);
-    const DEFERRAL_WARN_EVERY: Duration = Duration::from_secs(300);
     if claims.is_empty() {
         return;
     }
@@ -6291,144 +6340,219 @@ fn spawn_unacknowledged_claim_resolver(
         job.count = claims.len(),
         "dequeue commit outcome is unknown; resolving the claims in the background"
     );
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!(
-            queue = %context.queue,
-            worker.id = %worker_id,
-            "no runtime to resolve unacknowledged dequeue claims on; lease expiry will recover them"
-        );
-        return;
-    };
-    runtime.spawn(async move {
-        let mut delay = INITIAL_RETRY_DELAY;
-        let deferred_since = tokio::time::Instant::now();
-        let mut deferral_reported_at: Option<tokio::time::Instant> = None;
-        // Each refund takes at least one round trip under the worker's exclusive gate.
-        // Bound each transaction and reduce its size if even a skip-locked retry fails,
-        // so a transaction timeout cannot undo the same entire batch indefinitely.
-        let mut pending = VecDeque::from(claims);
-        const MAX_CHUNK: usize = 64;
-        let mut limit = MAX_CHUNK;
-        let mut connection = None;
-        let mut acquired = tokio::time::Instant::now();
-        let mut left_in_pass = pending.len();
-        let mut refunded = 0;
-        let mut skip_locked = false;
-        loop {
-            let count = left_in_pass.min(limit);
-            let mut batch = pending.drain(..count).collect::<Vec<_>>();
-            // Reuse the connection for consecutive successful chunks, but yield the pool
-            // slot between passes and periodically during a long recovery.
-            if connection.is_none() || acquired.elapsed() >= CLAIM_RESOLUTION_LOCK_WAIT {
-                connection = None;
-                acquired = tokio::time::Instant::now();
-            }
-            let outcome = requeue_unacknowledged_claims(
-                &context,
-                worker_id,
-                &mut batch,
-                skip_locked,
-                !pending.is_empty(),
-                &mut connection,
-            )
-            .await;
-            let settled = count - batch.len();
-            // A failed or deferred transaction leaves this batch intact. A commit keeps
-            // only skipped claims. In either case let other claims go first on retry.
-            pending.extend(batch);
-            match outcome {
-                Ok(Some(requeued)) => {
-                    refunded += requeued;
-                    if pending.is_empty() {
-                        tracing::warn!(
-                            queue = %context.queue,
-                            worker.id = %worker_id,
-                            job.count = refunded,
-                            "resolved unacknowledged dequeue claims"
-                        );
-                        return;
-                    }
-                    if settled > 0 {
-                        delay = INITIAL_RETRY_DELAY;
-                        // Probe a larger batch only after a whole chunk has succeeded.
-                        if settled == limit {
-                            limit = (limit + 1).min(MAX_CHUNK);
-                        }
-                    }
-                    left_in_pass -= count;
-                    if left_in_pass > 0 {
-                        continue;
-                    }
-                    tracing::debug!(worker.id = %worker_id, pending = pending.len(), "retrying locked claims");
-                }
-                // A claim of this worker was still in flight past the pass's bounded wait. Not a failure while it is
-                // brief: the pass is ordered behind such claims by design. One that persists is a claim stuck open —
-                // the server ends one left idle in transaction within half a minute (see
-                // `BEGIN_BOUNDED_TRANSACTION_SQL`), but one blocked writing its rows to a client that is gone lasts
-                // until TCP gives up on it, many minutes on — and meanwhile the rows being resolved sit `running`
-                // under a live lease, holding their dedupe keys, so it is reported, though not on every retry.
-                Ok(None) => {
-                    let deferred = deferred_since.elapsed();
-                    if deferred >= DEFERRAL_WARN_AFTER
-                        && deferral_reported_at.is_none_or(|reported| reported.elapsed() >= DEFERRAL_WARN_EVERY)
-                    {
-                        deferral_reported_at = Some(tokio::time::Instant::now());
-                        tracing::warn!(
-                            queue = %context.queue,
-                            worker.id = %worker_id,
-                            job.count = pending.len(),
-                            deferred_secs = deferred.as_secs(),
-                            "unacknowledged dequeue claims are still unresolved: a dequeue claim of this worker has \
-                             stayed open; retrying"
-                        );
-                    } else {
-                        tracing::debug!(
-                            queue = %context.queue,
-                            worker.id = %worker_id,
-                            job.count = pending.len(),
-                            "a dequeue claim of this worker is still in flight; retrying its resolution"
-                        );
-                    }
-                }
-                // A closed pool never reopens: the process is tearing this
-                // queue down, and the retry loop would spin against it until
-                // exit. Lease expiry is the recovery a dead process already
-                // has, and it covers this one.
-                Err(sqlx::Error::PoolClosed) => {
+    context.claim_recoveries.send_modify(|workers| workers.push(worker_id));
+    let listed = ClaimRecovery { workers: context.claim_recoveries.clone(), worker_id };
+    Recovery::spawn(&context.clone(), None, move || {
+        let _ = &listed;
+        resolve_unacknowledged_claims(context.clone(), worker_id, claims.clone())
+    });
+}
+
+async fn resolve_unacknowledged_claims(
+    context: RecoveryContext,
+    worker_id: Uuid,
+    claims: Vec<DatabaseUnacknowledgedClaim>,
+) {
+    const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+    const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+    // How long a deferral stays a debug-level detail, and how often a persisting one is reported after that.
+    const DEFERRAL_WARN_AFTER: Duration = Duration::from_secs(30);
+    const DEFERRAL_WARN_EVERY: Duration = Duration::from_secs(300);
+    let mut delay = INITIAL_RETRY_DELAY;
+    let deferred_since = tokio::time::Instant::now();
+    let mut deferral_reported_at: Option<tokio::time::Instant> = None;
+    // Each refund takes at least one round trip under the worker's exclusive gate.
+    // Bound each transaction and reduce its size if even a skip-locked retry fails,
+    // so a transaction timeout cannot undo the same entire batch indefinitely.
+    let mut pending = VecDeque::from(claims);
+    const MAX_CHUNK: usize = 64;
+    let mut limit = MAX_CHUNK;
+    let mut connection = None;
+    let mut acquired = tokio::time::Instant::now();
+    let mut left_in_pass = pending.len();
+    let mut refunded = 0;
+    let mut skip_locked = false;
+    loop {
+        let count = left_in_pass.min(limit);
+        let mut batch = pending.drain(..count).collect::<Vec<_>>();
+        // Reuse the connection for consecutive successful chunks, but yield the pool
+        // slot between passes and periodically during a long recovery.
+        if connection.is_none() || acquired.elapsed() >= CLAIM_RESOLUTION_LOCK_WAIT {
+            connection = None;
+            acquired = tokio::time::Instant::now();
+        }
+        let outcome = requeue_unacknowledged_claims(
+            &context,
+            worker_id,
+            &mut batch,
+            skip_locked,
+            !pending.is_empty(),
+            &mut connection,
+        )
+        .await;
+        let settled = count - batch.len();
+        // A failed or deferred transaction leaves this batch intact. A commit keeps
+        // only skipped claims. In either case let other claims go first on retry.
+        pending.extend(batch);
+        match outcome {
+            Ok(Some(requeued)) => {
+                refunded += requeued;
+                if pending.is_empty() {
                     tracing::warn!(
                         queue = %context.queue,
                         worker.id = %worker_id,
-                        job.count = pending.len(),
-                        "pool closed before unacknowledged dequeue claims resolved; lease expiry will recover them"
+                        job.count = refunded,
+                        "resolved unacknowledged dequeue claims"
                     );
                     return;
                 }
-                Err(error) => {
-                    // A pool acquisition failure says nothing about how many rows fit in a transaction.
-                    let timed_out = match &error {
-                        sqlx::Error::Database(db) => matches!(db.code().as_deref(), Some("25P04" | "57014")),
-                        sqlx::Error::Io(io) => io.kind() == std::io::ErrorKind::TimedOut,
-                        _ => false,
-                    };
-                    if timed_out && count > 1 {
-                        limit = count.div_ceil(2);
+                if settled > 0 {
+                    delay = INITIAL_RETRY_DELAY;
+                    // Probe a larger batch only after a whole chunk has succeeded.
+                    if settled == limit {
+                        limit = (limit + 1).min(MAX_CHUNK);
                     }
-                    skip_locked = true;
+                }
+                left_in_pass -= count;
+                if left_in_pass > 0 {
+                    continue;
+                }
+                tracing::debug!(worker.id = %worker_id, pending = pending.len(), "retrying locked claims");
+            }
+            // A claim of this worker was still in flight past the pass's bounded wait. Not a failure while it is
+            // brief: the pass is ordered behind such claims by design. One that persists is a claim stuck open —
+            // the server ends one left idle in transaction within half a minute (see
+            // `BEGIN_BOUNDED_TRANSACTION_SQL`), but one blocked writing its rows to a client that is gone lasts
+            // until TCP gives up on it, many minutes on — and meanwhile the rows being resolved sit `running`
+            // under a live lease, holding their dedupe keys, so it is reported, though not on every retry.
+            Ok(None) => {
+                let deferred = deferred_since.elapsed();
+                if deferred >= DEFERRAL_WARN_AFTER
+                    && deferral_reported_at.is_none_or(|reported| reported.elapsed() >= DEFERRAL_WARN_EVERY)
+                {
+                    deferral_reported_at = Some(tokio::time::Instant::now());
                     tracing::warn!(
                         queue = %context.queue,
                         worker.id = %worker_id,
                         job.count = pending.len(),
-                        %error,
-                        "failed to resolve unacknowledged dequeue claims; retrying"
+                        deferred_secs = deferred.as_secs(),
+                        "unacknowledged dequeue claims are still unresolved: a dequeue claim of this worker has \
+                         stayed open; retrying"
+                    );
+                } else {
+                    tracing::debug!(
+                        queue = %context.queue,
+                        worker.id = %worker_id,
+                        job.count = pending.len(),
+                        "a dequeue claim of this worker is still in flight; retrying its resolution"
                     );
                 }
             }
-            connection = None;
-            left_in_pass = pending.len();
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(MAX_RETRY_DELAY);
+            // A closed pool never reopens: the process is tearing this
+            // queue down, and the retry loop would spin against it until
+            // exit. Lease expiry is the recovery a dead process already
+            // has, and it covers this one.
+            Err(sqlx::Error::PoolClosed) => {
+                tracing::warn!(
+                    queue = %context.queue,
+                    worker.id = %worker_id,
+                    job.count = pending.len(),
+                    "pool closed before unacknowledged dequeue claims resolved; lease expiry will recover them"
+                );
+                return;
+            }
+            Err(error) => {
+                // A pool acquisition failure says nothing about how many rows fit in a transaction.
+                let timed_out = match &error {
+                    sqlx::Error::Database(db) => matches!(db.code().as_deref(), Some("25P04" | "57014")),
+                    sqlx::Error::Io(io) => io.kind() == std::io::ErrorKind::TimedOut,
+                    _ => false,
+                };
+                if timed_out && count > 1 {
+                    limit = count.div_ceil(2);
+                }
+                skip_locked = true;
+                tracing::warn!(
+                    queue = %context.queue,
+                    worker.id = %worker_id,
+                    job.count = pending.len(),
+                    %error,
+                    "failed to resolve unacknowledged dequeue claims; retrying"
+                );
+            }
         }
-    });
+        connection = None;
+        left_in_pass = pending.len();
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY_DELAY);
+    }
+}
+
+/// A background recovery, on the first runtime that sees it through: the current one, the one the attempt was dequeued
+/// on, or the one the queue was connected on.
+///
+/// A runtime that ends drops its tasks. A recovery that went with a short-lived one was never made up for, because a
+/// lease renewed on another runtime keeps everything else off the job. So the next runtime begins it again, which is
+/// safe because every write is fenced on the attempt.
+struct Recovery {
+    runtimes: VecDeque<tokio::runtime::Handle>,
+    /// Begins the recovery. Taken once it has ended.
+    begin: Option<BeginRecovery>,
+}
+
+type BeginRecovery = Box<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+impl Recovery {
+    fn spawn<F: Future<Output = ()> + Send + 'static>(
+        context: &RecoveryContext,
+        dequeue_runtime: Option<tokio::runtime::Handle>,
+        begin: impl Fn() -> F + Send + 'static,
+    ) {
+        let current = tokio::runtime::Handle::try_current().ok();
+        let runtimes = [current, dequeue_runtime, context.runtime.clone()].into_iter().flatten().collect();
+        Self { runtimes, begin: Some(Box::new(move || Box::pin(begin()))) }.spawn_on_next();
+    }
+
+    fn spawn_on_next(mut self) {
+        let Some(runtime) = self.runtimes.pop_front() else {
+            self.begin.take();
+            tracing::warn!(
+                "no runtime is left to recover a claimed job on; that waits for its worker's lease to expire"
+            );
+            return;
+        };
+        runtime.spawn(async move {
+            let recovery = self.begin.as_ref().map(|begin| begin());
+            if let Some(recovery) = recovery {
+                recovery.await;
+            }
+            self.begin.take();
+        });
+    }
+}
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if let begin @ Some(_) = self.begin.take() {
+            Self { runtimes: std::mem::take(&mut self.runtimes), begin }.spawn_on_next();
+        }
+    }
+}
+
+/// Lists a worker in [`Database::claim_recoveries`] until its resolver ends, even if that is dropped with its runtime.
+struct ClaimRecovery {
+    workers: watch::Sender<Vec<Uuid>>,
+    worker_id: Uuid,
+}
+
+impl Drop for ClaimRecovery {
+    fn drop(&mut self) {
+        self.workers.send_modify(|workers| {
+            if let Some(index) = workers.iter().position(|worker_id| *worker_id == self.worker_id) {
+                workers.swap_remove(index);
+            }
+        });
+    }
 }
 
 /// Owns a dequeue's decoded claims across the window where they can be lost
@@ -6561,17 +6685,14 @@ async fn resolve_dropped_attempt(
 
 /// Resolves a consumer attempt dropped without settlement, in the background
 /// and with the same retry discipline as the unacknowledged-claim resolver: a
-/// resolver that dies with the process is covered by lease expiry, and a
 /// closed pool never reopens, so both bail rather than spin.
 fn spawn_dropped_attempt_resolver(
     context: RecoveryContext,
     worker_id: Option<Uuid>,
     retry_delay_ms: i64,
     claim: DatabaseUnacknowledgedClaim,
-    fallback_runtime: Option<tokio::runtime::Handle>,
+    dequeue_runtime: Option<tokio::runtime::Handle>,
 ) {
-    const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
-    const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
     // `claim`, the raw counter this recovery is fenced on, as every log line names it; `attempt` is reserved for the
     // spent count `JobContext::attempt` reports, which excludes refunded claims.
     tracing::warn!(
@@ -6580,53 +6701,56 @@ fn spawn_dropped_attempt_resolver(
         claim = claim.attempts,
         "attempt dropped without settlement; recovering it in the background"
     );
-    let Some(runtime) = tokio::runtime::Handle::try_current().ok().or(fallback_runtime) else {
-        tracing::warn!(
-            queue = %context.queue,
-            job.id = %claim.id,
-            "no runtime is available to recover a dropped attempt; recovery waits for worker heartbeats to stop"
-        );
-        return;
-    };
-    runtime.spawn(async move {
-        let mut delay = INITIAL_RETRY_DELAY;
-        loop {
-            match resolve_dropped_attempt(&context, worker_id, retry_delay_ms, &claim).await {
-                Ok(resolution) => {
-                    match resolution {
-                        DroppedAttemptResolution::Requeued => context.counters.record_retry(),
-                        DroppedAttemptResolution::Aborted => context.counters.record_abort(),
-                        DroppedAttemptResolution::Unchanged => {}
-                    }
-                    tracing::warn!(
-                        queue = %context.queue,
-                        job.id = %claim.id,
-                        ?resolution,
-                        "recovered a dropped attempt"
-                    );
-                    return;
+    Recovery::spawn(&context.clone(), dequeue_runtime, move || {
+        recover_dropped_attempt(context.clone(), worker_id, retry_delay_ms, claim.clone())
+    });
+}
+
+async fn recover_dropped_attempt(
+    context: RecoveryContext,
+    worker_id: Option<Uuid>,
+    retry_delay_ms: i64,
+    claim: DatabaseUnacknowledgedClaim,
+) {
+    const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+    const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+    let mut delay = INITIAL_RETRY_DELAY;
+    loop {
+        match resolve_dropped_attempt(&context, worker_id, retry_delay_ms, &claim).await {
+            Ok(resolution) => {
+                match resolution {
+                    DroppedAttemptResolution::Requeued => context.counters.record_retry(),
+                    DroppedAttemptResolution::Aborted => context.counters.record_abort(),
+                    DroppedAttemptResolution::Unchanged => {}
                 }
-                Err(sqlx::Error::PoolClosed) => {
-                    tracing::warn!(
-                        queue = %context.queue,
-                        job.id = %claim.id,
-                        "pool closed before a dropped attempt was recovered; lease expiry will recover it"
-                    );
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        queue = %context.queue,
-                        job.id = %claim.id,
-                        %error,
-                        "failed to recover a dropped attempt; retrying"
-                    );
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(MAX_RETRY_DELAY);
-                }
+                tracing::warn!(
+                    queue = %context.queue,
+                    job.id = %claim.id,
+                    ?resolution,
+                    "recovered a dropped attempt"
+                );
+                return;
+            }
+            Err(sqlx::Error::PoolClosed) => {
+                tracing::warn!(
+                    queue = %context.queue,
+                    job.id = %claim.id,
+                    "pool closed before a dropped attempt was recovered; lease expiry will recover it"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    queue = %context.queue,
+                    job.id = %claim.id,
+                    %error,
+                    "failed to recover a dropped attempt; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
             }
         }
-    });
+    }
 }
 
 /// Drops an armed [`UnacknowledgedClaimGuard`] for `claims`, so the crate's
@@ -6767,6 +6891,32 @@ mod correctness_tests {
         assert_eq!(claimed.len(), 1, "a closed-intake dequeue must not hold FOR UPDATE locks on queued rows");
         assert_eq!(claimed[0].id, id);
         tx.rollback().await.unwrap();
+
+        // A lease that lapses while the claim waits for the table was open when the transaction began. The claim takes
+        // nothing for it, so it has to report the intake closed, not the job as locked by someone else.
+        q4.enqueue_raw(JobRequest::new("lapsed-lease", Value::Null)).await.unwrap();
+        let mut table = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *table).await.unwrap();
+        let (batch, ()) = tokio::join!(q4.database().dequeue_worker(1, healthy_worker), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'pgqueue.jobs'::regclass AND NOT granted)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sqlx::query("UPDATE pgqueue.workers SET expires_at = clock_timestamp() WHERE id = $1")
+                .bind(healthy_worker)
+                .execute(&pool)
+                .await
+                .unwrap();
+            table.rollback().await.unwrap();
+        });
+        let batch = batch.unwrap();
+        assert!(batch.jobs.is_empty(), "a claim must not take a job on a lapsed lease");
+        assert!(batch.work_available && !batch.intake_open, "a lapsed lease passed for a locked job");
 
         // 5. finish_batch handles mixed outcomes, DeleteImmediately, and SKIP LOCKED.
         let q5 = Queue::builder("postgres://unused").pool(pool.clone()).name("finish-batch").connect().await.unwrap();

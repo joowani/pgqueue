@@ -286,6 +286,16 @@ impl Sweeper {
     /// just the operations that filled their batch
     /// ([`SweeperReport::unfinished`]) instead of re-issuing every statement.
     pub async fn sweep_operations(&mut self, operations: SweepOperations) -> Result<SweeperReport, Error> {
+        let (report, refused) = self.sweep_past_refusals(operations).await?;
+        refused.map_or(Ok(report), Err)
+    }
+
+    /// [`Sweeper::sweep_operations`] for a drain, which has to know what is left to do after a pass one of whose purges
+    /// the server refused: the first refusal comes beside the report rather than in place of it.
+    pub(crate) async fn sweep_past_refusals(
+        &mut self,
+        operations: SweepOperations,
+    ) -> Result<(SweeperReport, Option<Error>), Error> {
         // The deadline wraps the pass itself, so a wedge is observed here even
         // though the failure counter below only sees passes that return; see
         // `SWEEP_PASS_TIMEOUT` for why expiry releases leadership immediately
@@ -303,7 +313,7 @@ impl Sweeper {
             }
         };
         match &result {
-            Ok(_) => self.failed_passes = 0,
+            Ok((_, None)) => self.failed_passes = 0,
             // Only failures *while holding the lock* count: an error without
             // leadership left nothing held, and the next pass re-contends
             // anyway. Releasing goes through `release`, which closes the
@@ -314,7 +324,7 @@ impl Sweeper {
             // A closed pool never reopens, so its failures are not counted toward the bound but end leadership at
             // once: the dedicated connection is detached from the pool and still answers its probe, so it held the
             // lock, with no sweeping anywhere, for the passes the bound took.
-            Err(_) if self.is_leader() => {
+            Ok((_, Some(_))) | Err(_) if self.is_leader() => {
                 self.failed_passes += 1;
                 if self.failed_passes >= MAX_LEADER_SWEEP_FAILURES || self.database.pool().is_closed() {
                     tracing::warn!(
@@ -324,17 +334,17 @@ impl Sweeper {
                     self.release().await;
                 }
             }
-            Err(_) => {}
+            _ => {}
         }
         result
     }
 
-    async fn sweep_pass(&mut self, operations: SweepOperations) -> Result<SweeperReport, Error> {
+    async fn sweep_pass(&mut self, operations: SweepOperations) -> Result<(SweeperReport, Option<Error>), Error> {
         if !operations.any() {
-            return Ok(SweeperReport { leader: self.is_leader(), ..SweeperReport::default() });
+            return Ok((SweeperReport { leader: self.is_leader(), ..SweeperReport::default() }, None));
         }
         if !self.ensure_leadership().await? {
-            return Ok(SweeperReport::default());
+            return Ok((SweeperReport::default(), None));
         }
 
         let batch_size = self.database.sweep_batch_size();
@@ -372,7 +382,7 @@ impl Sweeper {
             report.unfinished.stuck_jobs = stuck == batch_size as usize && progressed;
         }
 
-        refused.map_or(Ok(report), Err)
+        Ok((report, refused))
     }
 
     /// Deletes one batch of expired terminal job rows.

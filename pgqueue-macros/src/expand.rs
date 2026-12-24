@@ -167,7 +167,7 @@ fn expand(mode: Mode, attrs: JobAttrs, item: TokenStream) -> syn::Result<TokenSt
     // so emitting the use through `quote_spanned!` while the `let` below stayed
     // on `quote!`'s call site split the two apart: `error[E0425]: cannot find
     // value `__result` in this scope`, naming an identifier the user never
-    // wrote. `tests/macros/pass_macro_rules.rs` compiles all three shapes.
+    // wrote. `pass_macro_rules` in `tests/macro_pass_test.rs` compiles all three shapes.
     let result_binding = Ident::new("__result", ret_ty.span());
     let encode_result = quote_spanned! {ret_ty.span()=>
         #runtime::__private::encode_result(#result_binding)
@@ -412,6 +412,10 @@ fn expand(mode: Mode, attrs: JobAttrs, item: TokenStream) -> syn::Result<TokenSt
         struct_ident.set_span(struct_span);
         struct_ident
     };
+    // The generated constructor is named `job`, so for a function of that name `clippy::self_named_constructors`, on by
+    // default, reported it on the user's attribute. Emitted for that one name alone, since under an enclosing `forbid`
+    // of the lint an `allow` is an error of its own.
+    let allow_self_named = if unraw == "job" { quote!(#[allow(clippy::self_named_constructors)]) } else { quote!() };
     Ok(quote! {
         #(#api_attrs)*
         #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug)]
@@ -423,6 +427,7 @@ fn expand(mode: Mode, attrs: JobAttrs, item: TokenStream) -> syn::Result<TokenSt
             #inner
 
             #impl_attrs
+            #allow_self_named
             impl #ident {
                 #job_ctor
 
@@ -1467,7 +1472,7 @@ mod tests {
 
     /// rustc evaluates `#[cfg]` and `#[cfg_attr]` before it invokes an attribute
     /// macro, so a configured-out job never reaches the expansion — there is no
-    /// item-level routing to test, and `tests/macros/pass_cfg.rs` pins that both
+    /// item-level routing to test, and `pass_cfg` in `tests/macro_pass_test.rs` pins that both
     /// configurations compile. A *parameter*, though, keeps its `cfg` into the
     /// macro and can vanish from a signature the expansion has already read, so
     /// that one is refused, in either mode — whatever the `cfg_attr` predicate
@@ -1535,7 +1540,7 @@ mod tests {
     /// item-level `cfg_attr` is always resolved before this macro is invoked —
     /// which is the premise `ItemAttrs::split` records and the reason there is no
     /// routing for it. This calls `expand_job` directly and so pins the fallback
-    /// for tokens that arrive some other way; `tests/macros/pass_cfg.rs` pins the
+    /// for tokens that arrive some other way; `pass_cfg` in `tests/macro_pass_test.rs` pins the
     /// end-to-end behaviour rustc actually produces.
     #[test]
     fn test_cfg_attr_stays_on_the_handler() {
@@ -1647,7 +1652,7 @@ mod tests {
     /// const of either name reinterpreted them as path patterns — which
     /// `#[pgqueue::job] async fn config(...)` triggers for every *other* job in
     /// the same module, pointing the diagnostic at the attribute. The
-    /// `tests/macros/pass_hygiene.rs` case compiles the shadowing scenario.
+    /// `pass_hygiene` module of `tests/macro_pass_test.rs` compiles the shadowing scenario.
     #[test]
     fn test_generated_bindings_are_all_double_underscore_prefixed() {
         for out in [
@@ -1702,7 +1707,7 @@ mod tests {
     /// the job's items get outer copies: an inner `//!` documents the function,
     /// as `///` above it does, and an inner lint level applies to it as an
     /// outer one does (see `test_routes_inner_lint_attributes_like_outer_ones`).
-    /// `tests/macros/pass_hygiene.rs` and `pass_inner_docs.rs` compile the scenario.
+    /// `pass_hygiene` in `tests/macro_pass_test.rs` compiles the scenario.
     #[test]
     fn test_inner_attributes_stay_on_the_handler_body() {
         let out = expand_ok(
@@ -1738,7 +1743,7 @@ mod tests {
     /// never reached the struct that lint fires on, an inner
     /// `#![allow(deprecated)]` never reached the impls that re-mention the
     /// user's types, and an inner `#![expect(...)]` was left unfulfilled there.
-    /// `tests/macros/pass_inner_lint_attrs.rs` and `fail_inner_lint_attrs.rs`
+    /// `pass_inner_lint_attrs` in `tests/macro_pass_test.rs` and `tests/macros/fail_inner_lint_attrs.rs`
     /// compile the scenarios.
     #[test]
     fn test_routes_inner_lint_attributes_like_outer_ones() {
@@ -2049,7 +2054,7 @@ mod tests {
     /// function body, where a reference is as legal as in the handler, so
     /// `impl FromJobContext for &'static Config` works like any other
     /// extractor; every borrowed parameter used to be refused as if it were the
-    /// payload. `tests/macros/pass_static_extractor.rs` compiles and registers
+    /// payload. `pass_static_extractor` in `tests/macro_pass_test.rs` compiles and registers
     /// them.
     #[test]
     fn test_accepts_borrowed_extractors() {
@@ -2263,7 +2268,7 @@ mod tests {
     /// The result binding carries the handler body's span, so rustc treats it
     /// as the user's own statement. Unascribed, a handler returning `()` — the
     /// default — tripped `unit_bindings` on a binding the user never wrote;
-    /// ascribing the return type exempts it. `tests/macros/pass_hygiene.rs`
+    /// ascribing the return type exempts it. `pass_hygiene` in `tests/macro_pass_test.rs`
     /// compiles the scenario under `deny(unit_bindings)`.
     #[test]
     fn test_result_binding_is_ascribed_with_the_return_type() {

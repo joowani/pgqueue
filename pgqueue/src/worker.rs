@@ -42,9 +42,14 @@ const _: () = assert!(
     crate::sweeper::RELEASE_UNLOCK_TIMEOUT.as_millis() + crate::sweeper::RELEASE_CLOSE_TIMEOUT.as_millis()
         < SHUTDOWN_STEP_TIMEOUT.as_millis()
 );
-const FINALIZE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// The pause before a failed dequeue, a failed finalization or a burst's failed cron pass is tried again.
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a burst with nothing else to do waits for its claims on a lost connection to be returned to the queue,
+/// before it fails with [`LOST_CLAIMS_ERROR`]. Twice what the server allows such a transaction to sit idle.
+const LOST_CLAIMS_TIMEOUT: Duration = Duration::from_secs(60);
+const LOST_CLAIMS_ERROR: &str = "jobs claimed on a lost connection could not be returned to the queue";
 
-/// Test-only overrides for the worker's shutdown and finalization-retry bounds.
+/// Test-only overrides for the worker's shutdown bounds and [`RETRY_INTERVAL`].
 #[cfg(feature = "_test")]
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerShutdownTimeouts {
@@ -52,7 +57,7 @@ pub struct WorkerShutdownTimeouts {
     pub force_finalize: Duration,
     pub shutdown_write: Duration,
     pub shutdown_step: Duration,
-    pub finalize_retry_interval: Duration,
+    pub retry_interval: Duration,
 }
 
 #[cfg(feature = "_test")]
@@ -63,7 +68,7 @@ impl Default for WorkerShutdownTimeouts {
             force_finalize: FORCE_SHUTDOWN_FINALIZE_TIMEOUT,
             shutdown_write: SHUTDOWN_WRITE_TIMEOUT,
             shutdown_step: SHUTDOWN_STEP_TIMEOUT,
-            finalize_retry_interval: FINALIZE_RETRY_INTERVAL,
+            retry_interval: RETRY_INTERVAL,
         }
     }
 }
@@ -694,6 +699,8 @@ pub struct WorkerBuilder {
     dashboard: Option<DashboardServer>,
     /// [`WORKER_DB_OPERATION_TIMEOUT`] unless a test shortened it; see [`WorkerInner::finalize_deadline`].
     finalize_deadline: Duration,
+    /// [`LOST_CLAIMS_TIMEOUT`] unless a test shortened it.
+    lost_claims_timeout: Duration,
     #[cfg(feature = "_test")]
     shutdown_timeouts: WorkerShutdownTimeouts,
     error: Option<Error>,
@@ -710,7 +717,14 @@ impl WorkerBuilder {
         self
     }
 
-    /// Overrides the worker's shutdown and finalization-retry bounds for tests.
+    /// Shortens [`LOST_CLAIMS_TIMEOUT`], so a test need not wait a minute for a burst to give up on its claims.
+    #[cfg(feature = "_test")]
+    pub(crate) fn with_lost_claims_timeout(mut self, timeout: Duration) -> Self {
+        self.lost_claims_timeout = timeout;
+        self
+    }
+
+    /// Overrides the worker's shutdown bounds and retry interval for tests.
     #[cfg(feature = "_test")]
     pub(crate) fn with_shutdown_timeouts(mut self, timeouts: WorkerShutdownTimeouts) -> Self {
         self.shutdown_timeouts = timeouts;
@@ -876,7 +890,16 @@ impl WorkerBuilder {
     /// accepting lease nothing is ever claimable, so waiting longer could only
     /// hang — and an attempt outcome that cannot be recorded, which is left
     /// `running` for recovery. Each fails the run rather than reporting a
-    /// drain. Two lease states are deliberately *not* failures: a cron
+    /// drain.
+    ///
+    /// Two waits can outlast the budget before they fail the run. For a due cron
+    /// whose schedule or dedupe key another transaction holds locked, the burst
+    /// waits a minute at a time, and gives up after the first of these that ends
+    /// past the budget. Jobs this worker claimed on a connection that was lost
+    /// before the claim was acknowledged have to return to the queue first, and
+    /// once there is nothing else to do, the burst waits up to a minute for them.
+    ///
+    /// Two lease states are deliberately *not* failures: a cron
     /// superseded by a higher revision is skipped exactly as the continuous
     /// scheduler skips it, and a lease closed by an outside actor while this
     /// worker's heartbeats still land is waited out, because whoever closed
@@ -1162,6 +1185,7 @@ impl WorkerBuilder {
                 #[cfg(feature = "dashboard")]
                 dashboard,
                 finalize_deadline: self.finalize_deadline,
+                lost_claims_timeout: self.lost_claims_timeout,
                 #[cfg(feature = "_test")]
                 shutdown_timeouts: self.shutdown_timeouts,
                 id: Uuid::now_v7(),
@@ -1215,6 +1239,8 @@ struct WorkerInner {
     /// How long one try at recording an attempt's outcome may stay in flight: [`WORKER_DB_OPERATION_TIMEOUT`], which
     /// only a test shortens.
     finalize_deadline: Duration,
+    /// How long a burst waits for its claims on a lost connection; see [`LOST_CLAIMS_TIMEOUT`].
+    lost_claims_timeout: Duration,
     #[cfg(feature = "_test")]
     shutdown_timeouts: WorkerShutdownTimeouts,
     id: Uuid,
@@ -1295,14 +1321,14 @@ impl WorkerInner {
         }
     }
 
-    fn finalize_retry_interval(&self) -> Duration {
+    fn retry_interval(&self) -> Duration {
         #[cfg(feature = "_test")]
         {
-            self.shutdown_timeouts.finalize_retry_interval
+            self.shutdown_timeouts.retry_interval
         }
         #[cfg(not(feature = "_test"))]
         {
-            FINALIZE_RETRY_INTERVAL
+            RETRY_INTERVAL
         }
     }
 }
@@ -1730,6 +1756,7 @@ impl Worker {
             #[cfg(feature = "dashboard")]
             dashboard: None,
             finalize_deadline: WORKER_DB_OPERATION_TIMEOUT,
+            lost_claims_timeout: LOST_CLAIMS_TIMEOUT,
             #[cfg(feature = "_test")]
             shutdown_timeouts: WorkerShutdownTimeouts::default(),
             error: None,
@@ -1948,13 +1975,23 @@ impl Worker {
             #[cfg(not(feature = "dashboard"))]
             let dashboard_exit = std::future::pending::<Error>();
             tokio::pin!(dashboard_exit);
+            let burst_exit = async {
+                wait_for_processors(&mut processors, inner.burst).await?;
+                // A burst that spent its `max_burst_jobs` may leave jobs queued, but not `running`. The process often
+                // ends with it, and a claim still being recovered then cost its job an attempt that never ran, for most
+                // jobs the only one.
+                let recovered = inner.database.wait_for_recovered_claims(inner.id);
+                tokio::time::timeout(inner.lost_claims_timeout, recovered)
+                    .await
+                    .map_err(|_| Error::WorkerTask(LOST_CLAIMS_ERROR))
+            };
 
             tokio::select! {
             _ = wait_for_shutdown_or_drop(&shutdown, &dropped) => {
                 tracing::info!(worker.id = %inner.id, "shutdown requested");
                 None
             }
-            result = wait_for_processors(&mut processors, inner.burst) => {
+            result = burst_exit => {
                 match result {
                     Ok(()) => {
                         tracing::info!(worker.id = %inner.id, "burst complete: queue drained");
@@ -3261,6 +3298,8 @@ async fn fetch_loop(
     // claimable, and the intake-closed arm cannot conclude a drain, so without
     // a bound `run_until` never returned.
     let mut intake_closed_since: Option<tokio::time::Instant> = None;
+    // Burst only: since when this worker has had nothing to do but wait for its claims on a lost connection.
+    let mut recovering_since: Option<tokio::time::Instant> = None;
     loop {
         // Fill demand: batch size = processors currently waiting.
         loop {
@@ -3274,6 +3313,27 @@ async fn fetch_loop(
             let (want, demand_generation) = intake.begin_fetch();
             if want == 0 {
                 break;
+            }
+            // Jobs whose claim the database never acknowledged may be `running` under this worker until its recovery
+            // gives them back, and it holds off the claims it takes meanwhile. A claim cut off before its COMMIT keeps
+            // its jobs locked until the server ends it, and they pass for jobs another transaction has locked. So
+            // nothing a fetch finds, or misses, shows a burst that the queue is drained before then. Read ahead of the
+            // dequeue: a recovery that ends right after one is too late for that dequeue to have seen its jobs.
+            let mut recovering = inner.burst && inner.database.is_recovering_claims(inner.id);
+            // Whether this fetch may give up on locked jobs. Read once: a budget that runs out during the fetch leaves
+            // that to the next one, since this one did not ask about the worker's own claim.
+            let mut out_of_patience = matches!(
+                (unclaimable_budget, unclaimable_since),
+                (Some(budget), Some(since)) if since.elapsed() >= budget
+            );
+            if out_of_patience && !recovering {
+                // Unanswered, it is no reason to give up.
+                recovering = with_db_deadline(inner.database.is_claim_open(inner.id)).await.unwrap_or(true);
+            }
+            // What is locked from here on is locked by someone else, for whom the budget starts over.
+            if !recovering && recovering_since.take().is_some() {
+                unclaimable_since = None;
+                out_of_patience = false;
             }
             let mut fetched = 0usize;
             let dequeue = with_db_deadline(inner.database.dequeue_worker_with_handoff(
@@ -3293,21 +3353,36 @@ async fn fetch_loop(
             // is released now.
             let drained = dequeue.as_ref().is_ok_and(|batch| {
                 batch.intake_open
+                    && !recovering
                     && fetched < want
-                    && (!batch.work_available
-                        || (fetched == 0
-                            && batch.quarantined == 0
-                            && matches!(
-                                (unclaimable_budget, unclaimable_since),
-                                (Some(budget), Some(since)) if since.elapsed() >= budget
-                            )))
+                    && (!batch.work_available || (fetched == 0 && batch.quarantined == 0 && out_of_patience))
             });
             intake.finish_fetch(drained.then_some(demand_generation));
             if dequeue.is_ok() {
                 inner.health.recovered(WorkerComponent::Dequeue);
                 failing_since = None;
             }
+            if dequeue.as_ref().is_ok_and(|batch| fetched > 0 || batch.quarantined > 0) {
+                recovering_since = None;
+            }
             match dequeue {
+                // Not left to the poll interval below, which may be long.
+                Ok(result) if fetched == 0 && result.quarantined == 0 && result.intake_open && recovering => {
+                    retry_max_ms = DEQUEUE_RETRY_INITIAL_MAX_MS;
+                    intake_closed_since = None;
+                    let now = tokio::time::Instant::now();
+                    let since = recovering_since.get_or_insert(now);
+                    if !lock_inflight(&inner.inflight).is_empty() {
+                        // The burst goes on for as long as the job does, so the wait costs nothing yet.
+                        *since = now;
+                    } else if since.elapsed() >= inner.lost_claims_timeout {
+                        return Some(Error::WorkerTask(LOST_CLAIMS_ERROR));
+                    }
+                    if !wait_for_dequeue_retry(&stop, DEQUEUE_RETRY_MAX_MS).await {
+                        drain_on_shutdown(&inner, &intake).await;
+                        return None;
+                    }
+                }
                 Ok(result) if fetched == 0 && result.intake_open && !result.work_available => {
                     retry_max_ms = DEQUEUE_RETRY_INITIAL_MAX_MS;
                     unclaimable_since = None;
@@ -3361,7 +3436,10 @@ async fn fetch_loop(
                     // idle `dequeue_timeout` on top before it acts on this, so
                     // nothing here shortens the patience that was configured.
                     intake_closed_since = None;
-                    unclaimable_since.get_or_insert_with(tokio::time::Instant::now);
+                    let since = *unclaimable_since.get_or_insert_with(tokio::time::Instant::now);
+                    if !out_of_patience && unclaimable_budget.is_some_and(|budget| since.elapsed() >= budget) {
+                        continue;
+                    }
                     if drained || retry_max_ms >= DEQUEUE_RETRY_MAX_MS {
                         break;
                     }
@@ -3455,7 +3533,7 @@ async fn fetch_loop(
                     }
                     // Then ask again, rather than wait below: the fetch that failed may have spent the only
                     // notification its jobs will ever send, and an idle worker left them for a whole `poll_interval`.
-                    let pause = budget_pause(unclaimable_budget, failing_since, Duration::from_secs(1));
+                    let pause = budget_pause(unclaimable_budget, failing_since, inner.retry_interval());
                     if !sleep_unless_stopped(&stop, pause).await {
                         drain_on_shutdown(&inner, &intake).await;
                         return None;
@@ -4047,7 +4125,7 @@ async fn finalize(
     let mut force_deadline = None;
     let force_finalize = inner.force_finalize_timeout();
     let shutdown_write = inner.shutdown_write_timeout();
-    let retry_interval = inner.finalize_retry_interval();
+    let retry_interval = inner.retry_interval();
     loop {
         let forced = force_shutdown.is_cancelled();
         let now = tokio::time::Instant::now();
@@ -4609,7 +4687,6 @@ async fn schedule_burst_crons(
     holder_warned: &mut HashSet<String>,
     state: &mut CronSchedulingState,
 ) -> Result<(), Error> {
-    const RETRY_INTERVAL: Duration = Duration::from_secs(1);
     const FAILED: Error = Error::WorkerTask("burst cron scheduling failed for the whole dequeue timeout");
     // `build` refuses burst mode without a dequeue timeout, so the fallback is
     // unreachable — and fails closed if that ever changes.
@@ -4631,7 +4708,7 @@ async fn schedule_burst_crons(
                 if remaining.is_zero() {
                     return Err(FAILED);
                 }
-                tokio::time::sleep(RETRY_INTERVAL.min(remaining)).await;
+                tokio::time::sleep(inner.retry_interval().min(remaining)).await;
             }
         }
     };
@@ -4675,7 +4752,7 @@ async fn schedule_burst_crons(
         if remaining.is_zero() {
             return Err(FAILED);
         }
-        tokio::time::sleep(RETRY_INTERVAL.min(remaining)).await;
+        tokio::time::sleep(inner.retry_interval().min(remaining)).await;
     }
 }
 
@@ -5117,10 +5194,16 @@ async fn run_sweep_loop_with_drain_time(inner: Arc<WorkerInner>, token: Cancella
                     sweeper.release().await;
                     return;
                 }
-                swept = sweeper.sweep_operations(operations) => swept,
+                swept = sweeper.sweep_past_refusals(operations) => swept,
             };
             match swept {
-                Ok(report) if report.has_more_work() => {
+                Ok((report, refused)) => {
+                    // A refused purge fails the tick, but the rest of the pass was done and may have more to do. Ending
+                    // the drain here recovered one batch of stuck jobs a tick for as long as the refusals lasted.
+                    failure = refused.or(failure);
+                    if !report.has_more_work() {
+                        break;
+                    }
                     if pass == MAX_SWEEP_DRAIN_PASSES {
                         exhausted = Some("passes");
                         break;
@@ -5139,7 +5222,6 @@ async fn run_sweep_loop_with_drain_time(inner: Arc<WorkerInner>, token: Cancella
                         _ = tokio::task::yield_now() => {}
                     }
                 }
-                Ok(_) => break,
                 Err(error) => {
                     failure = Some(error);
                     break;

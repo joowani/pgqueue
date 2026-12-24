@@ -2,8 +2,9 @@
 # Schema: https://www.schemastore.org/prek.json
 # 0.5.4 is the first release that reads `hide_status` and `include_deleted` from this file.
 minimum_prek_version = "0.5.4"
-# A commit runs every hook except the Rust test suites, which take minutes. A push runs every hook, the suites
-# included, exactly as CI's `prek run --all-files --stage pre-push` does, so a push that passes locally passes CI.
+# A commit runs every hook except the dependency audit, the Clippy feature checks, and the Rust test and stress suites,
+# which are slow or need the network. A push runs every hook, exactly as CI's `prek run --all-files --stage pre-push`
+# does, so a push that passes locally passes CI.
 # Install both with `prek install`.
 default_install_hook_types = ["pre-commit", "pre-push"]
 
@@ -144,7 +145,14 @@ id = "quick-check-rust"
 name = "check rust formatting"
 entry = "shell/scripts/check fmt"
 language = "system"
-files = { glob = ["**/*.rs", "**/Cargo.toml", "rustfmt.toml", "rust-toolchain.toml", "shell/scripts/check"] }
+files = { glob = [
+    ".cargo/config.toml",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "rustfmt.toml",
+    "rust-toolchain.toml",
+    "shell/scripts/check",
+] }
 include_deleted = true
 pass_filenames = false
 priority = 4
@@ -168,6 +176,7 @@ name = "run clippy"
 entry = "shell/scripts/check clippy"
 language = "system"
 files = { glob = [
+    ".cargo/config.toml",
     "**/*.rs",
     "**/Cargo.toml",
     "Cargo.lock",
@@ -189,6 +198,7 @@ entry = "shell/scripts/check clippy-features"
 language = "system"
 stages = ["pre-push"]
 files = { glob = [
+    ".cargo/config.toml",
     "**/*.rs",
     "**/Cargo.toml",
     "Cargo.lock",
@@ -212,6 +222,7 @@ entry = "shell/scripts/test"
 language = "system"
 stages = ["pre-push"]
 files = { glob = [
+    ".cargo/config.toml",
     "**/*.rs",
     "**/Cargo.toml",
     "Cargo.lock",
@@ -236,6 +247,7 @@ entry = "shell/scripts/stress"
 language = "system"
 stages = ["pre-push"]
 files = { glob = [
+    ".cargo/config.toml",
     "**/*.rs",
     "**/Cargo.toml",
     "Cargo.lock",

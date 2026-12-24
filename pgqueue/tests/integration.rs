@@ -707,6 +707,22 @@ pub async fn hold_row_lock(pool: &PgPool, id: Uuid) -> sqlx::PgTransaction<'stat
     hold_row_locks(pool, &[id]).await
 }
 
+/// Runs the shipped dequeue claim for `worker_id` inside `transaction`, which the caller keeps open — a claim whose
+/// COMMIT is still in flight — or rolls back, for one whose COMMIT never landed.
+pub async fn claim_in(transaction: &mut sqlx::PgTransaction<'_>, db: &TestDb, worker_id: Uuid) -> Vec<JobRow> {
+    sqlx::query_as::<_, JobRow>(pgqueue::__test_support::dequeue_claim_sql())
+        .bind(db.queue.name())
+        .bind(i16::MIN)
+        .bind(i16::MAX)
+        .bind(1_i64)
+        .bind(worker_id)
+        .bind(true)
+        .bind(pgqueue::__test_support::claim_resolution_lock_key(&db.database))
+        .fetch_all(&mut **transaction)
+        .await
+        .unwrap()
+}
+
 /// How many backends of this test's database wait on a lock of any kind, a row's included, counting only those whose
 /// statement is `LIKE` the `pattern` when one is given. PostgreSQL reports a statement's first 1,024 bytes.
 pub async fn lock_waiters(pool: &PgPool, pattern: Option<&str>) -> i64 {

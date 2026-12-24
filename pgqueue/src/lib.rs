@@ -517,14 +517,6 @@ pub mod __test_support {
         dashboard.with_action_lock_wait(wait)
     }
 
-    /// How long a request waits for the cached round it is riding on before
-    /// answering 503. A test that parks a round and then observes it is racing
-    /// this, so it can bound its own window with it rather than with a fixed
-    /// sleep that has no relationship to it.
-    pub fn dashboard_round_wait_timeout() -> Duration {
-        crate::dashboard::ROUND_WAIT_TIMEOUT
-    }
-
     /// Overrides how long a request waits for the cached round it is riding on before answering 503.
     pub fn dashboard_round_wait_timeout_override(dashboard: Dashboard, timeout: Duration) -> Dashboard {
         dashboard.with_round_wait_timeout(timeout)
@@ -551,10 +543,16 @@ pub mod __test_support {
         builder.with_finalize_deadline(deadline)
     }
 
-    /// Overrides the worker's shutdown and finalization-retry bounds for tests.
+    /// Overrides how long a burst waits for its claims on a lost connection to be returned to the queue, so a test need
+    /// not wait the shipped minute for it to give up.
+    pub fn worker_lost_claims_timeout(builder: WorkerBuilder, timeout: Duration) -> WorkerBuilder {
+        builder.with_lost_claims_timeout(timeout)
+    }
+
+    /// Overrides the worker's shutdown bounds and retry interval for tests.
     pub use crate::worker::WorkerShutdownTimeouts;
 
-    /// Configures test-only shutdown and finalization-retry bounds on a [`WorkerBuilder`].
+    /// Configures test-only shutdown bounds and a retry interval on a [`WorkerBuilder`].
     pub fn worker_shutdown_timeouts(builder: WorkerBuilder, timeouts: WorkerShutdownTimeouts) -> WorkerBuilder {
         builder.with_shutdown_timeouts(timeouts)
     }

@@ -44,8 +44,15 @@ pub mod pass_basic {
         Ok(())
     }
 
+    /// A function that shares the generated constructor's name must not trip `clippy::self_named_constructors`.
+    mod named_job {
+        #[pgqueue::job]
+        pub async fn job(_: ()) {}
+    }
+
     #[test]
     fn test_macro_pass_basic_expansions() {
+        let _ = named_job::job::job(());
         assert_eq!(work::NAME, "work");
         assert_eq!(cleanup::SCHEDULE, "*/5 * * * *");
         assert_eq!(cleanup::CRON_REVISION, 3);

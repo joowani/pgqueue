@@ -65,12 +65,21 @@ test("integers past 2^53 survive a detail response digit for digit", () => {
   assert.equal(duration(body.user_id), "1234567890123456789");
 });
 
+test("fractions and huge numbers keep their digits, and an ordinary one stays a number", () => {
+  const huge = `1${"0".repeat(400)}`;
+  const text = `[0.12345678901234567890,0.0000001,${huge},-9223372036854775809]`;
+  assert.equal(JSON.stringify(parseJsonExactly(text)), text);
+  assert.deepEqual(parseJsonExactly("[1.0,1.50,0.0,-2.5,100,0]"), [1, 1.5, 0, -2.5, 100, 0]);
+});
+
 test("durations use the two largest useful units", () => {
   assert.equal(duration(undefined), "–");
   assert.equal(duration(59_999), "59s");
   assert.equal(duration(61_000), "1m 1s");
   assert.equal(duration(3_661_000), "1h 1m");
   assert.equal(duration(90_000_000), "1d 1h");
+  // A consumer's own statistics can hold anything.
+  assert.equal(duration("soon"), "soon");
 });
 
 test("dashboard URLs preserve the mount root", () => {
@@ -1559,6 +1568,44 @@ test("a server that cannot be reached is named as the cause", async (t) => {
   assert.equal(page.notice.textContent, "Refresh failed: The dashboard server could not be reached.");
 });
 
+test("a server that stops answering is reported once the read runs out of time, and polled again", async (t) => {
+  const limits = [];
+  t.mock.method(AbortSignal, "timeout", (delay) => {
+    const limit = new AbortController();
+    limits.push({ delay, expire: () => limit.abort(new DOMException("timed out", "TimeoutError")) });
+    return limit.signal;
+  });
+  let silent = false;
+  const page = await bootDashboard(t, {
+    tag: "silent-server-test",
+    path: "/",
+    fetch: async (_url, { signal }) => (silent ? stalledRead(signal) : jsonResponse({ queues: [] })),
+  });
+  silent = true;
+  page.poll();
+  await settle();
+  assert.equal(page.notice.hidden, true);
+  assert.ok(limits.at(-1).delay > 30_000, "the page gave up before the server's own time limit");
+  limits.at(-1).expire();
+  await settle();
+  assert.equal(page.notice.textContent, "Refresh failed: The dashboard server did not answer in time.");
+  silent = false;
+  page.poll();
+  await settle();
+  assert.equal(page.notice.hidden, true);
+});
+
+test("a body the server could not parse is printed as it came, not as a string", async (t) => {
+  const id = "44444444-4444-4444-4444-444444444444";
+  const page = await bootDashboard(t, {
+    tag: "unparsed-body-test",
+    path: `/queues/main/jobs/${id}`,
+    fetch: async () => jobBody(id, { payload: '[["a"]]', payload_unparsed: true, result: "text" }),
+  });
+  assert.match(page.markup, /data-scroll-key="job-payload">\[\[&quot;a&quot;\]\]<\/pre>/);
+  assert.match(page.markup, /data-scroll-key="job-result">&quot;text&quot;<\/pre>/);
+});
+
 test("a poll that comes due during a slow render is skipped, not queued", async (t) => {
   let requests = 0;
   let answer = Promise.withResolvers();
@@ -2026,6 +2073,14 @@ test("a 401 sends the browser to sign in only when the dashboard has its own log
     assert.match(page.markup, /<article class="error-banner">unauthorized<\/article>/);
     assert.equal(page.document.title, "Error | PGQueue");
   });
+});
+
+test("signing in after the session ends returns to the page it ended on", async (t) => {
+  const page = await bootDashboard(t, {
+    tag: "session-end-test", root: "/admin", path: "/admin/queues/email%20jobs", auth: true,
+    fetch: async () => failedResponse(401, "unauthorized"),
+  });
+  assert.deepEqual([...new Set(page.assigned)], ["/admin/login?next=%2Fqueues%2Femail%2520jobs"]);
 });
 
 test("a retry that creates a new job opens it", async (t) => {

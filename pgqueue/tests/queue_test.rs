@@ -1229,6 +1229,19 @@ async fn test_connect_migrates_an_existing_schema_without_the_database_create_pr
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}; DROP ROLE {role}"))).execute(&pool).await.unwrap();
 }
 
+/// PgBouncer refuses a connection whose startup names a parameter it does not know, and sqlx sends one by default.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_queue_connected_from_a_url_sends_no_startup_parameter_pgbouncer_refuses(pool: PgPool) {
+    let database: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(&pool).await.unwrap();
+    let admin_url = crate::admin_url();
+    let (prefix, _) = admin_url.rsplit_once('/').unwrap();
+    let queue = Queue::connect(&format!("{prefix}/{database}")).await.unwrap();
+    let sent = "SELECT array_agg(name) FROM pg_settings WHERE source = 'client'
+                AND name NOT IN ('client_encoding', 'DateStyle', 'TimeZone', 'application_name')";
+    let sent: Option<Vec<String>> = sqlx::query_scalar(sent).fetch_one(queue.pool()).await.unwrap();
+    assert_eq!(sent, None);
+}
+
 /// PostgreSQL logs every failing statement, so a fresh install must not probe for its own schema with one.
 #[tokio::test]
 async fn test_connecting_to_a_fresh_database_runs_no_failing_statement() {
@@ -4245,6 +4258,80 @@ async fn test_consumer_capabilities_fence_attempts_and_retry_pool_timeouts(pool:
             "the settled row must release its dedupe key"
         );
     }
+}
+
+/// A consumer's thread may run its own short-lived runtime, and one that ends drops its tasks. The recovery of a claim
+/// lost there, whether its COMMIT was cut off or its attempt was dropped, moves on to a runtime that is still running.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_claims_lost_around_a_short_lived_runtime_are_recovered(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let consumer = leased_consumer(&db.queue, Uuid::now_v7()).await;
+    let short_lived = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let recovered = async |id: Uuid, status: JobStatus, message: &str| {
+        let queue = db.queue.clone();
+        wait_until(Duration::from_secs(10), Duration::from_millis(10), message, move || {
+            let queue = queue.clone();
+            async move { queue.fetch_job(id).await.unwrap().unwrap().status == status }
+        })
+        .await;
+    };
+    for (dequeued_inside, dropped_inside) in [(false, true), (true, false), (true, true)] {
+        let id = db.queue.enqueue_raw(with_config("dropped", |config| config.max_attempts = 1)).await.unwrap().unwrap();
+        let outside = if dequeued_inside { None } else { Some(consumer.dequeue(1).await.unwrap()) };
+        let consumer = consumer.clone();
+        // Off this runtime's threads, so a drop there has no runtime of its own either.
+        let (done, dropped) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = short_lived();
+            let attempts = outside.unwrap_or_else(|| runtime.block_on(consumer.dequeue(1)).unwrap());
+            assert_eq!(attempts.len(), 1);
+            if dropped_inside {
+                runtime.block_on(async move { drop(attempts) });
+            } else {
+                drop(runtime);
+                drop(attempts);
+            }
+            done.send(()).unwrap();
+        });
+        dropped.await.unwrap();
+        let message = format!("not recovered: dequeued inside {dequeued_inside}, dropped inside {dropped_inside}");
+        recovered(id, JobStatus::Aborted, &message).await;
+    }
+
+    // Connected in one that has ended, the queue is no help, but the attempt was dequeued in this one.
+    let connecting = pool.clone();
+    let connect = move || short_lived().block_on(Queue::builder("postgres://unused").pool(connecting).connect());
+    let queue = tokio::task::spawn_blocking(connect).await.unwrap().unwrap();
+    let id = queue.enqueue_raw(with_config("dropped", |config| config.max_attempts = 1)).await.unwrap().unwrap();
+    let attempts = queue.consumer(consumer.worker_id()).dequeue(1).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    let (done, dropped) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        drop(attempts);
+        done.send(()).unwrap();
+    });
+    dropped.await.unwrap();
+    recovered(id, JobStatus::Aborted, "not recovered: connected in a runtime that has ended").await;
+
+    let id = db.queue.enqueue_raw(with_config("cut-off", |config| config.max_attempts = 1)).await.unwrap().unwrap();
+    let job = pgqueue::__test_support::dequeue(&db.queue, 1, consumer.worker_id()).await.unwrap().remove(0);
+    // The recovery is under way, waiting for this lock, when its runtime ends.
+    let lock = hold_row_lock(&pool, id).await;
+    let queue = db.queue.clone();
+    tokio::task::spawn_blocking(move || {
+        short_lived().block_on(async {
+            pgqueue::__test_support::drop_armed_dequeue_claim_guard(
+                &queue,
+                consumer.worker_id(),
+                &[(job.id, job.attempts, job.started_at)],
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+    })
+    .await
+    .unwrap();
+    lock.rollback().await.unwrap();
+    recovered(id, JobStatus::Queued, "the cut-off claim was not recovered").await;
 }
 
 /// Dropping an unsettled [`pgqueue::Attempt`] recovers the job (both on and off the Tokio runtime), while dropping a

@@ -617,7 +617,10 @@ pub struct Consumer {
 /// what the sweeper does at its timeout (see [`Consumer`]). The recovery requeues
 /// the attempt (spending it, with the job's own retry delay) or, when no
 /// attempts remain or an abort landed meanwhile, finishes it aborted; every
-/// transition is guarded, so a row that already moved on is left alone.
+/// transition is guarded, so a row that already moved on is left alone. It runs
+/// on the Tokio runtime the attempt is dropped in. If there is none, or it ends
+/// first, the recovery moves on to the one the attempt was dequeued in, and then
+/// to the one the queue was connected in.
 /// Settling explicitly remains the contract — the drop path is the net under
 /// it, not a way to finish work.
 #[must_use = "an unsettled attempt is requeued by a background recovery task when dropped"]
@@ -810,6 +813,9 @@ impl QueueBuilder {
     /// The pool must connect directly to PostgreSQL or through a session-mode
     /// proxy. Transaction and statement pooling are unsupported because the
     /// listener and sweeper leadership lock depend on PostgreSQL session state.
+    /// PgBouncer also refuses a startup parameter that sqlx sends by default, so
+    /// build such a pool from options with `extra_float_digits(None)`, as a
+    /// queue connected from a URL does.
     pub fn pool(mut self, pool: PgPool) -> Self {
         self.pool = Some(pool);
         self
@@ -904,11 +910,15 @@ impl QueueBuilder {
     /// process's enqueues, not the queue's, reserves the window's one slot
     /// while an enqueue is in flight so concurrent callers agree on a single
     /// notifying commit, and releases the slot when a deduplicated or failed
-    /// enqueue finishes without inserting. A throttled handle also decides on
-    /// its own clock whether a
-    /// scheduled row is due, so a row due within a clock skew of now may wake
-    /// nobody; without a throttle that decision is the server's. Zero
-    /// disables it.
+    /// enqueue finishes without inserting. An enqueue inside your own
+    /// transaction ([`Queue::enqueue_in`], [`Queue::enqueue_batch_in`]) spends
+    /// the slot when it inserts, but its notification goes out only when that
+    /// transaction commits. If it rolls back or commits late, this handle's
+    /// other enqueues in the window have already gone without one, and their
+    /// jobs wait for a poll as above. A throttled handle also decides on
+    /// its own clock whether a scheduled row is due, so a row due within a
+    /// clock skew of now may wake nobody; without a throttle that decision is
+    /// the server's. Zero disables it.
     pub fn notify_throttle(mut self, window: Duration) -> Self {
         self.notify_throttle = Some(window);
         self

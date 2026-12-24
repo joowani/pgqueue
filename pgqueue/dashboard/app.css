@@ -315,17 +315,22 @@ article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(-
    left: its header alone, or nothing, in a shell where nothing else scrolls, so no row, and no way to a job's page,
    could be reached. Here the page scrolls instead, with a floor under the jobs section that leaves its table a few
    rows below the stacked toolbar. `max-content`, not `auto`: the sections carry `min-height: 0`, so an `auto` row gave
-   way and the grid squeezed the workers table rather than overflow. */
+   way and the grid squeezed the workers table rather than overflow. The one table of the overview and of a detail page
+   has a floor too: zoomed to 400%, a small screen left it no room for a row. */
 @media (max-width: 760px), (max-height: 700px) {
   .page-content { overflow-y: auto; }
   /* `contain` stopped a swipe or wheel over any table, even one with nothing to scroll, from moving the page. */
   .table-scroll { overscroll-behavior-y: auto; }
+  .home-page { grid-template-rows: minmax(18rem, 1fr); }
   .queue-page { grid-template-rows: max-content minmax(30rem, 1fr); }
+  .detail-page { grid-template-rows: auto auto minmax(16rem, 1fr); }
 }
 /* Forced colors draw every button and option alike, the pressed status filter and One-Off/Cron switch and the name the
    arrow keys are on included: the colors that set them apart were all replaced. These keep them, in the system's own
-   colors for a selection, with a focus ring that shows on them. */
+   colors for a selection, with a focus ring that shows on them. Pico draws focus as a shadow, which forced colors drop,
+   so everything else needs an outline as well. */
 @media (forced-colors: active) {
+  :focus-visible { outline: 2px solid CanvasText; }
   .segmented button[aria-pressed="true"], .name-suggestions button[aria-selected="true"] { border-color: SelectedItem; background: SelectedItem; color: SelectedItemText; forced-color-adjust: none; }
   .segmented button[aria-pressed="true"]:focus-visible { outline-color: SelectedItemText; }
 }

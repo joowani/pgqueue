@@ -82,3 +82,7 @@ button[type="submit"] {
 /* Collapsed rather than merely invisible, so the usual no-error case does not hold open a gap
    between the heading and the first field. */
 .error:empty { display: none; }
+/* Pico draws focus as a shadow, which forced colors drop. As in app.css. */
+@media (forced-colors: active) {
+  :focus-visible { outline: 2px solid CanvasText; }
+}

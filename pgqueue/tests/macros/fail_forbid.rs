@@ -1,6 +1,6 @@
 //! `missing_docs` fires on the struct the expansion generates, and it is at its default `allow` here, so this job is
 //! refused only if its own `forbid` reaches that struct — lowered to `deny`, as every generated item's copy is.
-//! `pass_hygiene.rs` can only show that the lowering compiles.
+//! `pass_hygiene` in `macro_pass_test.rs` can only show that the lowering compiles.
 //!
 //! A file of its own, because `missing_docs` is a late lint: rustc runs none of those once type checking has failed, so
 //! in `fail.rs` it could never fire.

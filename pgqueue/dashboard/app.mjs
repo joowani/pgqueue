@@ -29,13 +29,13 @@ const COMPACT_UNITS = [
   [10_000, 1e3, "K"],
 ];
 
-// An integer past 2^53, kept exact by `parseJsonExactly`, is not a number: printed as the digits the server sent rather
-// than compared, which would throw.
-const exactInteger = (value) => (typeof value === "object" ? JSON.stringify(value) : null);
+// A number `parseJsonExactly` kept as its digits is not a JavaScript number: printed as those digits rather than
+// compared, which would throw.
+const exactNumber = (value) => (typeof value === "object" ? JSON.stringify(value) : null);
 
 export const compact = (value) => {
   if (value == null) return "–";
-  const exact = exactInteger(value);
+  const exact = exactNumber(value);
   if (exact != null) return exact;
   for (const [floor, scale, unit] of COMPACT_UNITS) {
     if (value >= floor) return `${(value / scale).toFixed(1)}${unit}`;
@@ -43,23 +43,27 @@ export const compact = (value) => {
   return String(value);
 };
 
-// JSON numbers past 2^53 lose digits as JavaScript numbers: a payload's `"user_id": 1234567890123456789` read as
-// 1234567890123456800, and an operator copied the wrong id. Where the browser exposes each number's source text, an
-// unsafe integer is kept as that text instead, which `JSON.stringify` prints verbatim.
-const keepUnsafeIntegers =
+// JSON numbers can lose digits as JavaScript numbers: a payload's `"user_id": 1234567890123456789` read as
+// 1234567890123456800, and an operator copied the wrong id. Where the browser exposes each number's source text, one
+// that would print other digits is kept as that text instead, which `JSON.stringify` prints verbatim. PostgreSQL keeps
+// the zeros a fraction ends in, and those alone are no difference: 1.50 is the number 1.5.
+const keepLossyNumbers =
   typeof JSON.rawJSON === "function"
-    ? (_key, value, context) =>
-        typeof value === "number" && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source ?? "")
-          ? JSON.rawJSON(context.source)
-          : value
+    ? (_key, value, context) => {
+        if (typeof value !== "number" || context?.source === undefined) return value;
+        const digits = /^-?\d+\.\d+$/.test(context.source) ? context.source.replace(/\.?0+$/, "") : context.source;
+        return String(value) === digits ? value : JSON.rawJSON(context.source);
+      }
     : undefined;
 
-export const parseJsonExactly = (text) => JSON.parse(text, keepUnsafeIntegers);
+export const parseJsonExactly = (text) => JSON.parse(text, keepLossyNumbers);
 
 export const duration = (milliseconds) => {
   if (milliseconds == null) return "–";
-  const exact = exactInteger(milliseconds);
+  const exact = exactNumber(milliseconds);
   if (exact != null) return exact;
+  // A consumer writes its own statistics, so an uptime can be anything.
+  if (!Number.isFinite(milliseconds)) return String(milliseconds);
   const seconds = Math.floor(milliseconds / 1000);
   if (seconds < 60) return `${seconds}s`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
@@ -233,6 +237,8 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // one unhidden in the same step that fills it, is often never read out.
   const announcer = document.getElementById("announcer");
   const REFRESH_MS = 5000;
+  // Longer than the 30 seconds the server gives a request by default, so that its own answer comes first.
+  const READ_TIMEOUT_MS = 35000;
   const ACCOUNT_MESSAGE_MS = 10000;
   const SCROLL_IDLE_MS = 150;
   const PRESS_LIMIT_MS = 1000;
@@ -296,26 +302,39 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     pageReads = new AbortController();
   };
 
+  // A server that goes silent, frozen or behind a dropped connection, never fails a read. The read held the single
+  // render slot, so every later poll was skipped and the page kept showing old data with no sign of it. Posts have no
+  // limit, for the reason above.
+  const readSignal = () =>
+    AbortSignal.any?.([pageReads.signal, AbortSignal.timeout(READ_TIMEOUT_MS)]) ?? pageReads.signal;
+
+  // What a failed request throws: `message`, unless the page gave up on the request itself.
+  const requestError = (error, message) => {
+    if (error?.name === "AbortError") return error;
+    return new Error(error?.name === "TimeoutError" ? "The dashboard server did not answer in time." : message);
+  };
+
   const requestJson = async (path, { exact = false, ...options } = {}) => {
     const response = await fetch(`${ROOT}/api${path}`, {
-      signal: options.method === undefined ? pageReads.signal : undefined,
+      signal: options.method === undefined ? readSignal() : undefined,
       ...options,
       // On reads too, not only on the actions that require it: the server answers a request carrying it without a Basic
       // challenge, which the browser would otherwise meet with its own credentials dialog in place of the redirect
       // below.
       headers: { "X-PGQueue-Request": "dashboard", ...options.headers },
     }).catch((error) => {
-      if (error?.name === "AbortError") throw error;
       // The browser's own words for it, "Failed to fetch" or "Load failed", say nothing an operator can act on.
-      throw new Error("The dashboard server could not be reached.");
+      throw requestError(error, "The dashboard server could not be reached.");
     });
     // Without built-in authentication there is no login form to go to: the 401 came from the application's own
     // middleware, so it fails like any other request, and a reload by the user hands the page back to that middleware.
     // Reloading automatically would loop forever behind a middleware that guards only the API.
     if (response.status === 401 && AUTH_ENABLED) {
       // Never resolves, deliberately: the redirect is already under way and no caller should run on. Session expired,
-      // or a password change killed it.
-      window.location.assign(`${ROOT}/login`);
+      // or a password change killed it. Signing in returns to this page.
+      const page = location.pathname.slice(ROOT.length);
+      const next = page.startsWith("/queues/") ? `?next=${encodeURIComponent(page)}` : "";
+      window.location.assign(`${ROOT}/login${next}`);
       return new Promise(() => {});
     }
     if (!response.ok) {
@@ -333,10 +352,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     try {
       return exact ? parseJsonExactly(await response.text()) : await response.json();
     } catch (error) {
-      if (error?.name === "AbortError") throw error;
       // Not JSON, as when the application's own middleware sent an expired session on to its sign-in page. The parser's
       // words for it say nothing an operator can act on.
-      throw new Error("The dashboard server sent an answer this page could not read. Try reloading the page.");
+      throw requestError(error, "The dashboard server sent an answer this page could not read. Try reloading the page.");
     }
   };
 
@@ -410,16 +428,18 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
 
   // A truncated body arrives as the leading characters of the stored JSON, as
   // a string, because the server refuses to move an unbounded payload off the
-  // database. Re-encoding that string as JSON would quote and escape it, so it
-  // is printed as it came, with the cut called out.
+  // database. So does one nested too deeply to print indented, whole. Re-encoding
+  // that string as JSON would quote and escape it, so it is printed as it came,
+  // with a cut called out.
   //
   // `key` names the block for scroll restoration: a page that repaints on every heartbeat — a worker's, a running
   // job's — otherwise threw a long document back to its top each time.
-  const jsonBlock = (value, truncated, key) => {
+  const jsonBlock = (row, field, key) => {
+    const value = row[field];
     const open = `<pre class="blob" data-scroll-key="${esc(key)}">`;
-    return truncated
-      ? `${open}${esc(value)}<span class="truncated">… truncated</span></pre>`
-      : `${open}${value == null ? "–" : esc(JSON.stringify(value, null, 2))}</pre>`;
+    if (row[`${field}_truncated`]) return `${open}${esc(value)}<span class="truncated">… truncated</span></pre>`;
+    if (row[`${field}_unparsed`]) return `${open}${esc(value)}</pre>`;
+    return `${open}${value == null ? "–" : esc(JSON.stringify(value, null, 2))}</pre>`;
   };
 
   // Stored errors are capped at 1 MiB and this route cuts them further for the
@@ -837,7 +857,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         ${detailRow("Started", when(worker.started_at))}
         ${detailRow("Last heartbeat", when(worker.heartbeat_at))}
         ${detailRow("Expires", when(worker.expires_at))}
-        ${detailRow("Metadata", jsonBlock(worker.metadata, worker.metadata_truncated, "worker-metadata"))}
+        ${detailRow("Metadata", jsonBlock(worker, "metadata", "worker-metadata"))}
       </table></div></div>`],
       "detail-page",
     );
@@ -888,9 +908,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         ${detailRow("Last updated", when(job.updated_at))}
         ${detailRow("Worker", `<span class="mono">${esc(job.worker_id ?? "–")}</span>`)}
         ${detailRow("Error", errorBlock(job.error, job.error_truncated))}
-        ${detailRow("Payload", jsonBlock(job.payload, job.payload_truncated, "job-payload"))}
-        ${detailRow("Result", jsonBlock(job.result, job.result_truncated, "job-result"))}
-        ${detailRow("Metadata", jsonBlock(job.meta, job.meta_truncated, "job-meta"))}
+        ${detailRow("Payload", jsonBlock(job, "payload", "job-payload"))}
+        ${detailRow("Result", jsonBlock(job, "result", "job-result"))}
+        ${detailRow("Metadata", jsonBlock(job, "meta", "job-meta"))}
       </table></div></div>`,
       abortDialog(isCron ? "Cron Job" : "Job")],
       "detail-page",

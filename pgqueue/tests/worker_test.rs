@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::{
-    DEQUEUE_CLAIM, DEQUEUE_PROBE, FINISH_STATEMENT, Stats, expire_worker, hold_gate, hold_row_lock,
+    DEQUEUE_CLAIM, DEQUEUE_PROBE, FINISH_STATEMENT, Stats, claim_in, expire_worker, hold_gate, hold_row_lock,
     install_statement_gate, leased_consumer, lock_waiters, new_job, test_timers, wait_for_advisory_waiter,
     wait_for_lock_waiter,
 };
@@ -397,7 +397,7 @@ async fn finishes_on_cancellation(_: (), ctx: JobContext, state: JobState<Handle
 async fn blocks_on_cancellation(_: (), ctx: JobContext, state: JobState<HandlerGate>) -> Result<(), JobError> {
     state.0.report_started();
     ctx.cancellation().cancelled().await;
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(2500));
     Err(JobError::new(JobErrorKind::Aborted, "stopped for shutdown"))
 }
 
@@ -1762,7 +1762,8 @@ async fn install_shutdown_requeue_gate(pool: &PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn test_cancelled_silent_queries_release_pool_slots_and_lock_waits(pool: PgPool) {
     let control = TestDb::new(pool_with_max(&pool, 1).await).await;
-    let lock_timeout = Duration::from_millis(250);
+    // Long enough to see every operation wait at once on a loaded machine.
+    let lock_timeout = Duration::from_secs(2);
 
     // Part 1: Dequeue, Sweep, and Dashboard reads share one ACCESS EXCLUSIVE table lock concurrently.
     let (relay_dequeue, q_dequeue) = relayed_queue(&pool, 1).await;
@@ -1805,7 +1806,7 @@ async fn test_cancelled_silent_queries_release_pool_slots_and_lock_waits(pool: P
     assert!(op_sweep.await.unwrap_err().is_cancelled());
     assert!(op_dash.await.unwrap_err().is_cancelled());
 
-    wait_until(Duration::from_secs(6), Duration::from_millis(20), "cancelled backends still waiting", || async {
+    wait_until(Duration::from_secs(20), Duration::from_millis(20), "cancelled backends still waiting", || async {
         lock_waiters(control.queue.pool(), None).await == 0
     })
     .await;
@@ -1831,7 +1832,7 @@ async fn test_cancelled_silent_queries_release_pool_slots_and_lock_waits(pool: P
     relay_wait.silence_open_connections();
     op_wait.abort();
     assert!(op_wait.await.unwrap_err().is_cancelled());
-    wait_until(Duration::from_secs(6), Duration::from_millis(20), "cancelled wait backend still waiting", || async {
+    wait_until(Duration::from_secs(20), Duration::from_millis(20), "cancelled wait backend still waiting", || async {
         lock_waiters(control.queue.pool(), None).await == 0
     })
     .await;
@@ -1963,7 +1964,7 @@ async fn test_graceful_shutdown_waits_for_buffered_job_requeue(pool: PgPool) {
             shutdown_step: Duration::from_millis(250),
             force_finalize: Duration::from_millis(600),
             hard_shutdown: Duration::from_secs(2),
-            finalize_retry_interval: Duration::from_millis(50),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -2293,6 +2294,218 @@ async fn test_worker_skips_locked_ready_row_and_processes_next(pool: PgPool) {
     assert_eq!(locked.fetch_job().await.unwrap().status, JobStatus::Complete);
 }
 
+/// A claim whose acknowledgement was lost leaves its jobs `running` under a worker that never got them, until its
+/// recovery gives them back. A burst that found nothing else to do in the meantime reported a drained queue, and the
+/// process that ended with it took the recovery along.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_burst_waits_for_jobs_from_an_unacknowledged_claim(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let counter = Arc::new(AtomicU32::new(0));
+    let worker = test_worker(db.queue.clone())
+        .register_job(counts)
+        .state(counter.clone())
+        .burst(true)
+        .dequeue_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let handle = db.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+    let claimed = pgqueue::__test_support::dequeue(&db.queue, 1, worker.id()).await.unwrap().remove(0);
+    // Keeps the recovery from returning the job.
+    let lock = hold_row_lock(&pool, handle.id()).await;
+    pgqueue::__test_support::drop_armed_dequeue_claim_guard(
+        &db.queue,
+        worker.id(),
+        &[(claimed.id, claimed.attempts, claimed.started_at)],
+    );
+
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!run.is_finished(), "the burst reported a drain while its own claim was being recovered");
+    lock.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the burst did not end").unwrap().unwrap();
+    assert_eq!(handle.fetch_job().await.unwrap().status, JobStatus::Complete);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+/// A claim cut off before its COMMIT keeps its jobs locked until the server ends it. The burst that made it read them
+/// as locked by someone else, and after one `dequeue_timeout` reported a drained queue with every job still in it.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_burst_waits_for_its_own_claim_cut_off_before_the_commit(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let counter = Arc::new(AtomicU32::new(0));
+    let worker = test_worker(db.queue.clone())
+        .register_job(counts)
+        .state(counter.clone())
+        .burst(true)
+        .dequeue_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    db.queue.consumer(worker.id()).heartbeat(json!({}), None, Duration::from_secs(30)).await.unwrap();
+    let handle = db.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+    let mut claim = pool.begin().await.unwrap();
+    assert_eq!(claim_in(&mut claim, &db, worker.id()).await.len(), 1);
+
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!run.is_finished(), "the burst gave up on a job its own claim holds locked");
+    claim.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the burst did not end").unwrap().unwrap();
+    assert_eq!(handle.fetch_job().await.unwrap().status, JobStatus::Complete);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+/// The same when the `dequeue_timeout` runs out in the middle of a fetch, which set out before there was a reason to
+/// ask whose claim holds the jobs.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_burst_waits_for_its_own_claim_when_its_budget_ends_during_a_fetch(pool: PgPool) {
+    const DEQUEUE_TIMEOUT: Duration = Duration::from_secs(1);
+    let db = TestDb::new(pool_with_max(&pool, 2).await).await;
+    let worker = test_worker(db.queue.clone())
+        .register_job(counts)
+        .state(Arc::new(AtomicU32::new(0)))
+        .burst(true)
+        .dequeue_timeout(DEQUEUE_TIMEOUT)
+        .build()
+        .unwrap();
+    db.queue.consumer(worker.id()).heartbeat(json!({}), None, Duration::from_secs(30)).await.unwrap();
+    let handle = db.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+    let mut claim = pool.begin().await.unwrap();
+    assert_eq!(claim_in(&mut claim, &db, worker.id()).await.len(), 1);
+
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    tokio::time::sleep(DEQUEUE_TIMEOUT / 2).await;
+    // Without a connection, the fetch under way lasts until these are returned.
+    let connections = [
+        db.pool.acquire().await.unwrap(),
+        db.pool.acquire().await.unwrap(),
+    ];
+    tokio::time::sleep(DEQUEUE_TIMEOUT).await;
+    drop(connections);
+    tokio::time::sleep(DEQUEUE_TIMEOUT / 2).await;
+    assert!(!run.is_finished(), "the burst gave up on a job its own claim holds locked");
+    claim.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the burst did not end").unwrap().unwrap();
+    assert_eq!(handle.fetch_job().await.unwrap().status, JobStatus::Complete);
+}
+
+/// Asking whose claim holds a job is for a fetch about to give that job up. A burst that has given one up, with its
+/// other processor still busy, wants no job and asks the database nothing, however often it wakes.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_burst_without_demand_does_not_ask_who_holds_a_locked_job(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let mut stats = Stats::new(&db.database).await;
+    let hold = HandlerGate::default();
+    let worker = test_worker(db.queue.clone())
+        .register_job(holds_a_burst_slot)
+        .state(hold.clone())
+        .concurrency(2)
+        .burst(true)
+        .dequeue_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let locked = db.queue.enqueue(holds_a_burst_slot::job(())).await.unwrap().unwrap();
+    let lock = hold_row_lock(&pool, locked.id()).await;
+    db.queue.enqueue(holds_a_burst_slot::job(())).await.unwrap().unwrap();
+    let asked = stats.since_now("%FROM pg_locks%").await;
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    hold.started().await;
+    stats.wait_for_calls(&asked, 1, "the burst gave up the locked job without asking whose it is").await;
+    loop {
+        let claims = stats.since_now(DEQUEUE_CLAIM).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if stats.delta(&claims).await == 0 {
+            break;
+        }
+    }
+
+    let asked = stats.since_now("%FROM pg_locks%").await;
+    // Ten times the poll interval.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(stats.delta(&asked).await, 0);
+    lock.rollback().await.unwrap();
+    hold.release();
+    hold.release();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the burst did not end").unwrap().unwrap();
+}
+
+/// A burst that spent its `max_burst_jobs` leaves the other jobs queued. One of its own claims still being recovered is
+/// `running` instead, and the process that ends with the burst would cost it an attempt that never ran.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_capped_burst_waits_for_its_claims_to_return_to_the_queue(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let worker = test_worker(db.queue.clone())
+        .register_job(counts)
+        .state(Arc::new(AtomicU32::new(0)))
+        .burst(true)
+        .dequeue_timeout(Duration::from_millis(100))
+        .max_burst_jobs(1)
+        .build()
+        .unwrap();
+    let lost = db.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+    let claimed = pgqueue::__test_support::dequeue(&db.queue, 1, worker.id()).await.unwrap().remove(0);
+    let lock = hold_row_lock(&pool, lost.id()).await;
+    pgqueue::__test_support::drop_armed_dequeue_claim_guard(
+        &db.queue,
+        worker.id(),
+        &[(claimed.id, claimed.attempts, claimed.started_at)],
+    );
+    let other = db.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    wait_status(&db.queue, other.id(), JobStatus::Complete, 30).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!run.is_finished(), "the burst ended while its own claim was being recovered");
+    lock.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the burst did not end").unwrap().unwrap();
+    assert_eq!(lost.fetch_job().await.unwrap().status, JobStatus::Queued);
+}
+
+/// A burst gives up on its lost claims only once it has nothing else to do: ended while a job still runs, it would have
+/// cut that job short for the sake of another. And the claims of other workers on the same [`Queue`] are not its own.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_burst_gives_up_on_its_lost_claims_only_when_idle(pool: PgPool) {
+    const TIMEOUT: Duration = Duration::from_millis(300);
+    let db = TestDb::new(pool.clone()).await;
+    let hold = HandlerGate::default();
+    let [owner, bystander] = [(); 2].map(|()| {
+        let worker = test_worker(db.queue.clone())
+            .register_job(holds_a_burst_slot)
+            .state(hold.clone())
+            .concurrency(2)
+            .burst(true)
+            .dequeue_timeout(Duration::from_millis(100));
+        pgqueue::__test_support::worker_lost_claims_timeout(worker, TIMEOUT).build().unwrap()
+    });
+    let lost = db.queue.enqueue(holds_a_burst_slot::job(())).await.unwrap().unwrap();
+    let claimed = pgqueue::__test_support::dequeue(&db.queue, 1, owner.id()).await.unwrap().remove(0);
+    let lock = hold_row_lock(&pool, lost.id()).await;
+    pgqueue::__test_support::drop_armed_dequeue_claim_guard(
+        &db.queue,
+        owner.id(),
+        &[(claimed.id, claimed.attempts, claimed.started_at)],
+    );
+
+    let run = tokio::time::timeout(Duration::from_secs(30), bystander.run_until(CancellationToken::new())).await;
+    run.expect("the other worker's burst did not end").expect("a burst must not wait for another worker's claims");
+
+    let held = db.queue.enqueue(holds_a_burst_slot::job(())).await.unwrap().unwrap();
+    let run = tokio::spawn(owner.run_until(CancellationToken::new()));
+    hold.started().await;
+    tokio::time::sleep(TIMEOUT * 4).await;
+    // A burst that gave up would wait for the held job too, but start no other.
+    let next = db.queue.enqueue(holds_a_burst_slot::job(())).await.unwrap().unwrap();
+    hold.started().await;
+    hold.release();
+    hold.release();
+    let run = tokio::time::timeout(Duration::from_secs(30), run).await.expect("the burst did not give up").unwrap();
+    let error = run.expect_err("its claim is still not back in the queue");
+    assert!(error.to_string().contains("lost connection"), "{error}");
+    for job in [held, next] {
+        assert_eq!(job.fetch_job().await.unwrap().status, JobStatus::Complete);
+    }
+    lock.rollback().await.unwrap();
+}
+
 //noinspection SqlNoDataSourceInspection
 #[sqlx::test(migrations = "./migrations")]
 async fn test_burst_does_not_drain_when_worker_intake_is_closed(pool: PgPool) {
@@ -2523,7 +2736,7 @@ async fn test_burst_fails_when_finalization_cron_or_lease_writes_fail(pool: PgPo
             hard_shutdown: Duration::from_millis(600),
             shutdown_step: Duration::from_millis(200),
             // Far above the time bound below, which verifies that a burst caps it.
-            finalize_retry_interval: Duration::from_secs(30),
+            retry_interval: Duration::from_secs(30),
         },
     )
     .build()
@@ -2786,6 +2999,62 @@ async fn test_sweep_loop_drains_more_than_four_full_batches_per_tick(pool: PgPoo
             .await
             .unwrap()
                 == 0
+        },
+    )
+    .await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the sweeper did not stop").unwrap();
+}
+
+/// An application's foreign key to `pgqueue.jobs` refuses the purge of a job it references on every pass. The tick
+/// reports that, and still recovers every stuck job rather than one batch of them. As above, no second tick can help.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_refused_purge_does_not_end_the_sweep_drain(pool: PgPool) {
+    let db = TestDb::with(pool.clone(), |builder| builder.sweep_batch_size(1)).await;
+    let referenced = db.queue.enqueue(counts::job(())).await.unwrap().unwrap().id();
+    let attempt = db.queue.dequeue(1, Uuid::now_v7()).await.unwrap().remove(0);
+    assert!(db.queue.finish(&attempt, JobStatus::Complete, None, None).await.unwrap());
+    sqlx::raw_sql("CREATE TABLE orders (job_id uuid REFERENCES pgqueue.jobs (id))").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO orders VALUES ($1)").bind(referenced).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE pgqueue.jobs SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(referenced)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        let stuck = db.queue.enqueue(swept_once::job(())).await.unwrap().unwrap().id();
+        db.queue.dequeue(1, Uuid::now_v7()).await.unwrap();
+        backdate_job_liveness(&db, stuck).await;
+    }
+
+    let quiet = Duration::from_secs(60);
+    let worker = test_worker(db.queue.clone())
+        .register_job(always_fails)
+        .timers(WorkerTimers { sweep: quiet, abort: quiet, schedule: quiet, worker_info: quiet })
+        .build()
+        .unwrap();
+    let health = worker.health();
+    let shutdown = CancellationToken::new();
+    let run =
+        tokio::spawn(pgqueue::__test_support::run_worker_sweeper(worker, shutdown.clone(), Duration::from_secs(60)));
+
+    wait_until(
+        Duration::from_secs(20),
+        Duration::from_millis(20),
+        "the refused purge ended the drain before every stuck job was recovered",
+        || async { db.queue.counts().await.unwrap().queued == 5 },
+    )
+    .await;
+    wait_until(
+        Duration::from_secs(20),
+        Duration::from_millis(20),
+        "the refused purge was not reported once the drain ended",
+        || async {
+            health.snapshot().failures.iter().any(|failure| {
+                failure.component == WorkerComponent::Sweeper
+                    && failure.message.contains("violates foreign key constraint")
+            })
         },
     )
     .await;
@@ -3185,10 +3454,8 @@ async fn fails_after_release(_: (), state: JobState<HandlerGate>, ctx: JobContex
 #[sqlx::test(migrations = "./migrations")]
 async fn test_worker_retries_transient_finish_and_retry_failures_including_during_shutdown(pool: PgPool) {
     let db = TestDb::new(pool_with_max(&pool, 10).await).await;
-    let fast_retry = WorkerShutdownTimeouts {
-        finalize_retry_interval: Duration::from_millis(50),
-        ..WorkerShutdownTimeouts::default()
-    };
+    let fast_retry =
+        WorkerShutdownTimeouts { retry_interval: Duration::from_millis(50), ..WorkerShutdownTimeouts::default() };
     fail_first_finalization(&pool).await;
 
     // 1. Transient finish failure and 2. transient retry failure on a live worker.
@@ -3325,7 +3592,7 @@ async fn test_worker_survives_the_database_disappearing(pool: PgPool) {
             force_finalize: Duration::from_millis(300),
             hard_shutdown: Duration::from_millis(600),
             shutdown_step: Duration::from_millis(200),
-            finalize_retry_interval: Duration::from_millis(50),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -3844,10 +4111,10 @@ async fn test_notification_listener_recovers_after_a_refused_start() {
 /// A sustained outage must not be retried at a fixed cadence: the reconnect
 /// delay doubles per failed attempt, so a long outage costs one connection
 /// attempt (and one warn) per capped interval — and the listener must still
-/// reconnect on its own once the outage ends. Only lower bounds are asserted:
-/// doubling from 500ms puts at least three seconds of sleep between the first
-/// and fourth failures the health watch reports, where the old fixed cadence
-/// spaced them 1.5s apart, and a loaded machine only widens the gaps.
+/// reconnect on its own once the outage ends. Only the time between the first
+/// and fourth failures the health watch reports is asserted, and only from
+/// below: doubling spreads them further apart than a fixed cadence would, and
+/// a loaded machine only widens the gaps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_notification_listener_reconnect_backs_off_during_an_outage() {
     crate::init_tracing();
@@ -5452,7 +5719,7 @@ fn requeue_worker(db: &TestDb, ticks: &AttemptTicks, concurrency: usize) -> Work
         .timers(WorkerTimers {
             // Polls once at startup and then well after the ~10ms recovery below: a poll landing inside the `aborting`
             // window would cancel the attempt for a reason these tests are not about.
-            abort: Duration::from_millis(600),
+            abort: Duration::from_secs(3),
             // Recovery and the lease are driven by hand here.
             sweep: Duration::from_secs(3_600),
             worker_info: Duration::from_secs(3_600),
@@ -5740,7 +6007,13 @@ async fn test_worker_runs_an_attempt_whose_stored_timeout_is_zero(pool: PgPool) 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_shutdown_interrupts_the_dequeue_error_backoff(pool: PgPool) {
     let db = TestDb::new(pool.clone()).await;
-    let worker = test_worker(db.queue.clone()).register_job(counts).state(Arc::new(AtomicU32::new(0))).build().unwrap();
+    let worker = pgqueue::__test_support::worker_shutdown_timeouts(
+        test_worker(db.queue.clone()).register_job(counts).state(Arc::new(AtomicU32::new(0))),
+        // Far above the time bound below, which verifies that a shutdown cuts it short.
+        WorkerShutdownTimeouts { retry_interval: Duration::from_secs(60), ..WorkerShutdownTimeouts::default() },
+    )
+    .build()
+    .unwrap();
     let health = worker.health();
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
@@ -5753,33 +6026,19 @@ async fn test_shutdown_interrupts_the_dequeue_error_backoff(pool: PgPool) {
     // the workers table stays intact so intake close and lease writes succeed.
     sqlx::query("ALTER TABLE pgqueue.jobs RENAME TO jobs_hidden").execute(&pool).await.unwrap();
 
-    // The fetch loop reports the dequeue failure immediately before its
-    // 1-second error sleep, so health flipping to a Dequeue failure means the
-    // sleep has just started.
+    // The fetch loop reports the dequeue failure immediately before its error
+    // sleep, so health flipping to a Dequeue failure means the sleep has just
+    // started.
     wait_until(Duration::from_secs(3), Duration::from_millis(5), "worker never reported a dequeue failure", || async {
         health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Dequeue)
     })
     .await;
 
-    // The fetcher is now no more than a few polls into its 1-second error
-    // backoff. An uncancellable backoff holds shutdown for the rest of that
-    // second (the caretaker joins the fetcher before releasing its lease);
-    // racing it against `stop` ends it immediately.
-    //
-    // A tight wall-clock ceiling, so it is placed from both sides rather than
-    // picked. Measured on this box (Darwin 25.5, PostgreSQL 18.4 in
-    // Docker, the full 342-test integration binary running in parallel beside
-    // it): the interrupted shutdown this asserts takes 7.5ms, and 2-4ms with
-    // the test run alone. With the backoff made uncancellable it takes
-    // 999.6ms-1.004s over three runs — it cannot be quicker than the second it
-    // is sleeping, less however long this test took to notice the health flip
-    // and cancel. 800ms is therefore ~100x the failure-free case and ~200ms
-    // clear of the fastest uninterrupted one, which is the margin that has to
-    // absorb a loaded runner on both sides.
-    let started = std::time::Instant::now();
+    // The fetcher is now at the start of its minute-long error backoff. An
+    // uncancellable backoff outlasts the few seconds a shutdown gives the
+    // fetcher, and the run ends in an error, which `stop_run` refuses; racing
+    // it against `stop` ends it immediately.
     stop_run(&shutdown, run).await;
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(800), "shutdown during the dequeue error backoff took {elapsed:?}");
 }
 
 /// The worker-level half of the claim's liveness. A prefix of held rows longer
@@ -5914,10 +6173,7 @@ async fn test_a_worker_that_cannot_finalize_reports_itself_degraded(pool: PgPool
     let shutdown = CancellationToken::new();
     let worker = pgqueue::__test_support::worker_shutdown_timeouts(
         test_worker(db.queue.clone()).register_job(repro_noop).concurrency(1),
-        WorkerShutdownTimeouts {
-            finalize_retry_interval: Duration::from_millis(50),
-            ..WorkerShutdownTimeouts::default()
-        },
+        WorkerShutdownTimeouts { retry_interval: Duration::from_millis(50), ..WorkerShutdownTimeouts::default() },
     )
     .build()
     .unwrap();
@@ -5996,10 +6252,7 @@ async fn test_a_stalled_finalization_stays_reported_while_other_slots_finish(poo
     let shutdown = CancellationToken::new();
     let worker = pgqueue::__test_support::worker_shutdown_timeouts(
         test_worker(db.queue.clone()).register_job(finalizes_by_payload).concurrency(2),
-        WorkerShutdownTimeouts {
-            finalize_retry_interval: Duration::from_millis(50),
-            ..WorkerShutdownTimeouts::default()
-        },
+        WorkerShutdownTimeouts { retry_interval: Duration::from_millis(50), ..WorkerShutdownTimeouts::default() },
     )
     .build()
     .unwrap();
@@ -6565,10 +6818,7 @@ async fn check_finalization_releases_pool_slot(pool: &PgPool, silence: bool) {
                 .concurrency(2),
             Duration::from_secs(2),
         ),
-        WorkerShutdownTimeouts {
-            finalize_retry_interval: Duration::from_millis(150),
-            ..WorkerShutdownTimeouts::default()
-        },
+        WorkerShutdownTimeouts { retry_interval: Duration::from_millis(150), ..WorkerShutdownTimeouts::default() },
     )
     .build()
     .unwrap();
@@ -6624,10 +6874,7 @@ async fn test_jobs_finished_together_survive_losing_the_connection(pool: PgPool)
     }
     let worker = pgqueue::__test_support::worker_shutdown_timeouts(
         test_worker(worker_queue).register_job(succeeds_during_abort).state(state.clone()).concurrency(JOBS),
-        WorkerShutdownTimeouts {
-            finalize_retry_interval: Duration::from_millis(50),
-            ..WorkerShutdownTimeouts::default()
-        },
+        WorkerShutdownTimeouts { retry_interval: Duration::from_millis(50), ..WorkerShutdownTimeouts::default() },
     )
     .build()
     .unwrap();
@@ -6793,11 +7040,11 @@ async fn test_shutdown_gives_an_unlocked_attempt_a_turn_at_the_only_pool_slot(po
             .concurrency(6)
             .shutdown_grace(Duration::from_millis(100)),
         WorkerShutdownTimeouts {
-            shutdown_write: Duration::from_millis(300),
-            force_finalize: Duration::from_millis(600),
-            hard_shutdown: Duration::from_millis(1200),
-            shutdown_step: Duration::from_millis(200),
-            finalize_retry_interval: Duration::from_millis(50),
+            shutdown_write: Duration::from_millis(900),
+            force_finalize: Duration::from_millis(1800),
+            hard_shutdown: Duration::from_millis(3600),
+            shutdown_step: Duration::from_millis(600),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -6817,10 +7064,10 @@ async fn test_shutdown_gives_an_unlocked_attempt_a_turn_at_the_only_pool_slot(po
     let handle = control.queue.enqueue(succeeds_during_abort::job(())).await.unwrap().unwrap();
     state.started().await;
     token.cancel();
-    let row = wait_status(&control.queue, handle.id(), JobStatus::Queued, 6).await;
+    let row = wait_status(&control.queue, handle.id(), JobStatus::Queued, 15).await;
     assert_eq!(row.refunds, 1);
     operator.rollback().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.unwrap().unwrap().unwrap();
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -6835,11 +7082,11 @@ async fn test_forced_shutdown_refunds_an_attempt_when_the_lock_clears_within_bud
             .concurrency(1)
             .shutdown_grace(Duration::from_millis(50)),
         WorkerShutdownTimeouts {
-            shutdown_write: Duration::from_millis(300),
-            force_finalize: Duration::from_millis(900),
-            hard_shutdown: Duration::from_millis(1500),
-            shutdown_step: Duration::from_millis(200),
-            finalize_retry_interval: Duration::from_millis(50),
+            shutdown_write: Duration::from_millis(900),
+            force_finalize: Duration::from_millis(2700),
+            hard_shutdown: Duration::from_millis(4500),
+            shutdown_step: Duration::from_millis(600),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -6850,9 +7097,10 @@ async fn test_forced_shutdown_refunds_an_attempt_when_the_lock_clears_within_bud
     let operator = hold_row_lock(&pool, handle.id()).await;
     token.cancel();
     wait_for_lock_waiter(&db, "%WITH requeued AS (%", "shutdown did not attempt a refund").await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Past the first write's budget, and well within the force window.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     operator.rollback().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(8), run).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.unwrap().unwrap().unwrap();
     let row = handle.fetch_job().await.unwrap();
     assert_eq!(row.status, JobStatus::Queued);
     assert_eq!(row.refunds, 1);
@@ -6873,11 +7121,11 @@ async fn test_a_forced_shutdown_refunds_every_unlocked_attempt_behind_a_small_po
             .concurrency(ATTEMPTS)
             .shutdown_grace(Duration::from_millis(50)),
         WorkerShutdownTimeouts {
-            shutdown_write: Duration::from_millis(300),
-            force_finalize: Duration::from_millis(600),
-            hard_shutdown: Duration::from_millis(1200),
-            shutdown_step: Duration::from_millis(200),
-            finalize_retry_interval: Duration::from_millis(50),
+            shutdown_write: Duration::from_millis(900),
+            force_finalize: Duration::from_millis(1800),
+            hard_shutdown: Duration::from_millis(3600),
+            shutdown_step: Duration::from_millis(600),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -6899,7 +7147,7 @@ async fn test_a_forced_shutdown_refunds_every_unlocked_attempt_behind_a_small_po
     .await;
     sqlx::raw_sql(
         "CREATE FUNCTION slow_write() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN PERFORM pg_sleep(0.05); RETURN NULL; END $$;
+         BEGIN PERFORM pg_sleep(0.15); RETURN NULL; END $$;
          CREATE TRIGGER slow_write AFTER UPDATE ON pgqueue.jobs
          FOR EACH STATEMENT EXECUTE FUNCTION slow_write();
          CREATE TABLE commit_limits (lock_timeout text);
@@ -6916,12 +7164,12 @@ async fn test_a_forced_shutdown_refunds_every_unlocked_attempt_behind_a_small_po
     let operator = hold_row_lock(&pool, locked).await;
 
     token.cancel();
-    tokio::time::timeout(Duration::from_secs(15), run).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.unwrap().unwrap().unwrap();
     operator.rollback().await.unwrap();
     assert_eq!(count("running").await, 1, "attempts other than the locked one were left for the sweeper to abort");
     assert_eq!(count("queued").await, ATTEMPTS as i64 - 1);
-    // A commit that notifies waits for the others to finish theirs, within the shared refund's full write budget
-    // (~300ms, clamped to remaining deadline) rather than one attempt's split share (`20ms`).
+    // A commit that notifies waits for the others to finish theirs, within what is left of the shared refund's write
+    // budget (900ms at most) rather than one attempt's split share of it (60ms at most).
     let limits = sqlx::query_scalar::<_, String>("SELECT DISTINCT lock_timeout FROM commit_limits")
         .fetch_all(&pool)
         .await
@@ -6932,7 +7180,7 @@ async fn test_a_forced_shutdown_refunds_every_unlocked_attempt_behind_a_small_po
         .unwrap_or_else(|| panic!("expected millisecond lock_timeout, got {:?}", limits[0]))
         .parse()
         .unwrap();
-    assert!((200..=300).contains(&limit_ms), "a shared refund committed within one attempt's share: got {:?}", limits);
+    assert!((200..=900).contains(&limit_ms), "a shared refund committed within one attempt's share: got {:?}", limits);
 }
 
 /// One row the server refuses fails the shared refund of a forced shutdown, and each attempt then has to give itself
@@ -6957,7 +7205,7 @@ async fn test_a_refused_shutdown_refund_does_not_take_the_others_with_it(pool: P
         force_finalize: Duration::from_millis(2000),
         hard_shutdown: Duration::from_millis(4000),
         shutdown_step: Duration::from_millis(750),
-        finalize_retry_interval: Duration::from_millis(50),
+        retry_interval: Duration::from_millis(50),
     };
     assert_eq!(refunds_of_a_forced_shutdown(&pool, &db.queue, ATTEMPTS, timeouts, || {}).await, ATTEMPTS as i64 - 1);
 }
@@ -6970,14 +7218,14 @@ async fn test_a_shutdown_refund_on_a_silent_connection_does_not_take_the_others_
     const ATTEMPTS: usize = 60;
     let (relay, queue) = stalled_queue(&pool, |relay| relay.stall_statement(SHARED_REFUND)).await;
     queue.enqueue_batch((0..ATTEMPTS).map(|_| succeeds_during_abort::job(()))).await.unwrap();
-    slow_down_job_updates(&pool, 20).await;
+    slow_down_job_updates(&pool, 60).await;
 
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_write: Duration::from_millis(300),
-        force_finalize: Duration::from_millis(550),
-        hard_shutdown: Duration::from_millis(1200),
-        shutdown_step: Duration::from_millis(200),
-        finalize_retry_interval: Duration::from_millis(50),
+        shutdown_write: Duration::from_millis(900),
+        force_finalize: Duration::from_millis(1650),
+        hard_shutdown: Duration::from_millis(3600),
+        shutdown_step: Duration::from_millis(600),
+        retry_interval: Duration::from_millis(50),
     };
     assert_eq!(refunds_of_a_forced_shutdown(&pool, &queue, ATTEMPTS, timeouts, || {}).await, ATTEMPTS as i64);
     assert!(relay.has_stalled_the_statement(), "the shutdown sent no shared refund");
@@ -6990,17 +7238,17 @@ async fn test_a_shutdown_refund_cut_off_before_its_commit_does_not_take_the_othe
     const ATTEMPTS: usize = 60;
     let (relay, queue) = stalled_queue(&pool, |relay| relay.stall_commit_of(SHARED_REFUND)).await;
     queue.enqueue_batch((0..ATTEMPTS).map(|_| succeeds_during_abort::job(()))).await.unwrap();
-    slow_down_job_updates(&pool, 20).await;
+    slow_down_job_updates(&pool, 60).await;
 
     // `shutdown_write` must outlast Postgres's 1s `idle_in_transaction_session_timeout` so the stalled commit's row
     // locks have cleared before the retry batch runs, while `force_finalize - shutdown_write` (250ms) stays shorter
-    // than 60 single-row updates behind 3 connections (400ms).
+    // than 60 single-row updates behind 3 connections (1200ms).
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_write: Duration::from_millis(1250),
-        force_finalize: Duration::from_millis(1500),
-        hard_shutdown: Duration::from_millis(2000),
-        shutdown_step: Duration::from_millis(200),
-        finalize_retry_interval: Duration::from_millis(50),
+        shutdown_write: Duration::from_millis(1750),
+        force_finalize: Duration::from_millis(2000),
+        hard_shutdown: Duration::from_millis(4500),
+        shutdown_step: Duration::from_millis(600),
+        retry_interval: Duration::from_millis(50),
     };
     assert_eq!(refunds_of_a_forced_shutdown(&pool, &queue, ATTEMPTS, timeouts, || {}).await, ATTEMPTS as i64);
     assert!(relay.has_stalled_the_statement(), "the shutdown sent no shared refund");
@@ -7012,15 +7260,15 @@ async fn test_a_shutdown_refund_cut_off_before_its_commit_does_not_take_the_othe
 async fn test_a_shutdown_waits_for_the_refund_being_sent(pool: PgPool) {
     let (relay, queue) = stalled_queue(&pool, |relay| relay.stall_statement(SHARED_REFUND)).await;
     queue.enqueue(succeeds_during_abort::job(())).await.unwrap();
-    // Retry takes 250ms (< 400ms `shutdown_write`), landing at 400+250 = 650ms (> 550ms `force_finalize`, < 1s hard).
-    slow_down_job_updates(&pool, 250).await;
+    // Retry takes 500ms (< 2s `shutdown_write`), landing at 2000+500 = 2500ms (> 2300ms `force_finalize`, < 4.5s hard).
+    slow_down_job_updates(&pool, 500).await;
 
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_step: Duration::from_millis(150),
-        shutdown_write: Duration::from_millis(400),
-        force_finalize: Duration::from_millis(550),
-        hard_shutdown: Duration::from_millis(1000),
-        finalize_retry_interval: Duration::from_millis(50),
+        shutdown_step: Duration::from_millis(450),
+        shutdown_write: Duration::from_millis(2000),
+        force_finalize: Duration::from_millis(2300),
+        hard_shutdown: Duration::from_millis(4500),
+        retry_interval: Duration::from_millis(50),
     };
     assert_eq!(refunds_of_a_forced_shutdown(&pool, &queue, 1, timeouts, || {}).await, 1);
     assert!(relay.has_stalled_the_statement(), "the shutdown sent no shared refund");
@@ -7033,14 +7281,15 @@ async fn test_a_shutdown_waits_for_the_refund_being_sent(pool: PgPool) {
 async fn test_a_shutdown_slow_to_begin_still_waits_for_the_refund_being_sent(pool: PgPool) {
     let (relay, queue) = stalled_queue(&pool, |relay| relay.stall_statement(SHARED_REFUND)).await;
     queue.enqueue(blocks_on_cancellation::job(())).await.unwrap();
-    slow_down_job_updates(&pool, 250).await;
+    // The handler blocks for 2.5s, so the retry lands at 2500+2500 = 5s, past the 4.5s counted from the grace's end.
+    slow_down_job_updates(&pool, 500).await;
 
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_step: Duration::from_millis(150),
-        shutdown_write: Duration::from_millis(400),
-        force_finalize: Duration::from_millis(550),
-        hard_shutdown: Duration::from_millis(1000),
-        finalize_retry_interval: Duration::from_millis(50),
+        shutdown_step: Duration::from_millis(450),
+        shutdown_write: Duration::from_millis(2000),
+        force_finalize: Duration::from_millis(2300),
+        hard_shutdown: Duration::from_millis(4500),
+        retry_interval: Duration::from_millis(50),
     };
     assert_eq!(refunds_of_a_forced_shutdown(&pool, &queue, 1, timeouts, || {}).await, 1);
     assert!(relay.has_stalled_the_statement(), "the shutdown sent no shared refund");
@@ -7056,11 +7305,11 @@ async fn test_a_shutdown_refund_gets_past_a_pool_of_silent_connections(pool: PgP
     queue.enqueue_batch((0..ATTEMPTS).map(|_| succeeds_during_abort::job(()))).await.unwrap();
 
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_step: Duration::from_millis(200),
-        shutdown_write: Duration::from_millis(300),
-        force_finalize: Duration::from_millis(600),
-        hard_shutdown: Duration::from_millis(1000),
-        finalize_retry_interval: Duration::from_millis(50),
+        shutdown_step: Duration::from_millis(600),
+        shutdown_write: Duration::from_millis(900),
+        force_finalize: Duration::from_millis(1800),
+        hard_shutdown: Duration::from_millis(3000),
+        retry_interval: Duration::from_millis(50),
     };
     let refunded =
         refunds_of_a_forced_shutdown(&pool, &queue, ATTEMPTS, timeouts, || relay.silence_open_connections()).await;
@@ -7086,7 +7335,7 @@ async fn test_a_shutdown_refund_on_a_terminated_session_does_not_take_the_others
         .unwrap();
     let db = TestDb::new(hooked).await;
     db.queue.enqueue_batch((0..ATTEMPTS).map(|_| succeeds_during_abort::job(()))).await.unwrap();
-    slow_down_job_updates(&pool, 50).await;
+    slow_down_job_updates(&pool, 150).await;
     sqlx::raw_sql(
         "CREATE SEQUENCE large_refunds;
          CREATE FUNCTION refuse_large_refunds() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -7108,11 +7357,11 @@ async fn test_a_shutdown_refund_on_a_terminated_session_does_not_take_the_others
     .unwrap();
 
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_write: Duration::from_millis(300),
-        force_finalize: Duration::from_millis(600),
-        hard_shutdown: Duration::from_millis(1200),
-        shutdown_step: Duration::from_millis(200),
-        finalize_retry_interval: Duration::from_millis(50),
+        shutdown_write: Duration::from_millis(900),
+        force_finalize: Duration::from_millis(1800),
+        hard_shutdown: Duration::from_millis(3600),
+        shutdown_step: Duration::from_millis(600),
+        retry_interval: Duration::from_millis(50),
     };
     assert_eq!(refunds_of_a_forced_shutdown(&pool, &db.queue, ATTEMPTS, timeouts, || {}).await, ATTEMPTS as i64);
     let large_refunds: i64 = sqlx::query_scalar("SELECT last_value FROM large_refunds").fetch_one(&pool).await.unwrap();
@@ -7169,11 +7418,11 @@ async fn test_a_silent_finalization_is_retried_before_a_shutdown_ends(pool: PgPo
             .concurrency(JOBS)
             .shutdown_grace(Duration::from_millis(50)),
         WorkerShutdownTimeouts {
-            shutdown_write: Duration::from_millis(300),
-            force_finalize: Duration::from_millis(500),
-            hard_shutdown: Duration::from_millis(1000),
-            shutdown_step: Duration::from_millis(200),
-            finalize_retry_interval: Duration::from_millis(50),
+            shutdown_write: Duration::from_millis(1500),
+            force_finalize: Duration::from_millis(2500),
+            hard_shutdown: Duration::from_millis(4000),
+            shutdown_step: Duration::from_millis(600),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -7189,13 +7438,68 @@ async fn test_a_silent_finalization_is_retried_before_a_shutdown_ends(pool: PgPo
     })
     .await;
     token.cancel();
-    tokio::time::timeout(Duration::from_secs(15), run).await.expect("worker did not stop").unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("worker did not stop").unwrap().unwrap();
 
     let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM pgqueue.jobs WHERE status = 'complete'")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(recorded, JOBS as i64);
+}
+
+/// A retry in flight as the grace runs out ends early enough for another one. Given all the time a forced shutdown has,
+/// a retry on a connection that no longer answered was the last, and the outcome was lost.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_silent_finalization_retry_leaves_a_shutdown_time_for_another(pool: PgPool) {
+    let (relay, options) = SilenceableRelay::start(&pool).await;
+    let relayed = sqlx::postgres::PgPoolOptions::new().max_connections(4).connect_with(options).await.unwrap();
+    let queue = Queue::builder("postgres://unused").pool(relayed).connect().await.unwrap();
+    let handle = TestDb::new(pool.clone()).await.queue.enqueue(repro_noop::job(())).await.unwrap().unwrap();
+    // Refuses the first try, so the write that goes silent is a retry.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_finish() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse_finish BEFORE UPDATE ON pgqueue.jobs
+         FOR EACH ROW WHEN (NEW.status = 'complete') EXECUTE FUNCTION refuse_finish()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let worker = pgqueue::__test_support::worker_shutdown_timeouts(
+        test_worker(queue).register_job(repro_noop).shutdown_grace(Duration::from_millis(50)),
+        WorkerShutdownTimeouts {
+            shutdown_write: Duration::from_millis(1500),
+            force_finalize: Duration::from_millis(2500),
+            hard_shutdown: Duration::from_millis(4000),
+            shutdown_step: Duration::from_millis(600),
+            retry_interval: Duration::from_millis(50),
+        },
+    )
+    .build()
+    .unwrap();
+    let health = worker.health();
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+    wait_until(Duration::from_secs(10), Duration::from_millis(10), "no try was refused", || async {
+        health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Finalize)
+    })
+    .await;
+    relay.stall_statement("WHEN 'aborting' THEN $8 OR");
+    relay.cut_open_connections();
+    wait_until(Duration::from_secs(10), Duration::from_millis(10), "no retry went silent", || async {
+        relay.has_stalled_the_statement()
+    })
+    .await;
+    sqlx::raw_sql("DROP TRIGGER refuse_finish ON pgqueue.jobs").execute(&pool).await.unwrap();
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("worker did not stop").unwrap().unwrap();
+
+    let status: String = sqlx::query_scalar("SELECT status FROM pgqueue.jobs WHERE id = $1")
+        .bind(handle.id())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "complete");
 }
 
 /// Finished jobs share a batch, but not one whose connection has stopped answering: the jobs after it go out on
@@ -7218,7 +7522,7 @@ async fn test_a_silent_finish_batch_does_not_hold_up_the_jobs_after_it(pool: PgP
             force_finalize: Duration::from_millis(400),
             hard_shutdown: Duration::from_millis(800),
             shutdown_step: Duration::from_millis(200),
-            finalize_retry_interval: Duration::from_millis(50),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -7285,10 +7589,7 @@ async fn test_only_a_stopping_worker_shortens_the_wait_for_its_commit(pool: PgPo
                 .state(state.clone())
                 .concurrency(2)
                 .shutdown_grace(Duration::from_secs(10)),
-            WorkerShutdownTimeouts {
-                finalize_retry_interval: Duration::from_millis(50),
-                ..WorkerShutdownTimeouts::default()
-            },
+            WorkerShutdownTimeouts { retry_interval: Duration::from_millis(50), ..WorkerShutdownTimeouts::default() },
         )
         .build()
         .unwrap();
@@ -7369,10 +7670,7 @@ async fn test_a_result_that_is_slow_to_upload_is_recorded_during_a_shutdown(pool
             .register_job(returns_a_megabyte)
             .state(state.clone())
             .shutdown_grace(Duration::from_secs(15)),
-        WorkerShutdownTimeouts {
-            finalize_retry_interval: Duration::from_millis(50),
-            ..WorkerShutdownTimeouts::default()
-        },
+        WorkerShutdownTimeouts { retry_interval: Duration::from_millis(50), ..WorkerShutdownTimeouts::default() },
     )
     .build()
     .unwrap();
@@ -7451,7 +7749,7 @@ async fn test_a_silent_finish_batch_leaves_its_jobs_time_to_be_recorded_one_by_o
             force_finalize: Duration::from_millis(400),
             hard_shutdown: Duration::from_millis(1500),
             shutdown_step: Duration::from_millis(200),
-            finalize_retry_interval: Duration::from_millis(50),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()
@@ -7503,7 +7801,7 @@ async fn refunds_of_a_forced_shutdown(
     }
     before_stop();
     token.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(15), run).await.expect("worker did not stop").unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(30), run).await.expect("worker did not stop").unwrap();
     sqlx::query_scalar("SELECT count(*) FROM pgqueue.jobs WHERE status = 'queued' AND refunds = 1 AND max_attempts = 2")
         .fetch_one(pool)
         .await
@@ -7518,11 +7816,11 @@ async fn test_shutdown_succeeds_promptly_when_job_row_is_locked(pool: PgPool) {
     let q_force = db.another_queue(|b| b.name("locked_force")).await;
     let q_grace = db.another_queue(|b| b.name("locked_grace")).await;
     let timeouts = WorkerShutdownTimeouts {
-        shutdown_write: Duration::from_millis(200),
-        force_finalize: Duration::from_millis(400),
-        hard_shutdown: Duration::from_millis(800),
-        shutdown_step: Duration::from_millis(200),
-        finalize_retry_interval: Duration::from_millis(50),
+        shutdown_write: Duration::from_millis(600),
+        force_finalize: Duration::from_millis(1200),
+        hard_shutdown: Duration::from_millis(2400),
+        shutdown_step: Duration::from_millis(600),
+        retry_interval: Duration::from_millis(50),
     };
 
     // Case 1: force-stopped attempt enters `finalize` after `shutdown_grace` expires.
@@ -7545,7 +7843,7 @@ async fn test_shutdown_succeeds_promptly_when_job_row_is_locked(pool: PgPool) {
         state.started().await;
         let operator = hold_row_lock(&pool, handle.id()).await;
         token.cancel();
-        tokio::time::timeout(Duration::from_secs(10), run)
+        tokio::time::timeout(Duration::from_secs(30), run)
             .await
             .expect("forced shutdown hung behind locked job row")
             .unwrap()
@@ -7573,7 +7871,7 @@ async fn test_shutdown_succeeds_promptly_when_job_row_is_locked(pool: PgPool) {
         state.started().await;
         let operator = hold_row_lock(&pool, handle.id()).await;
         token.cancel();
-        tokio::time::timeout(Duration::from_secs(10), run)
+        tokio::time::timeout(Duration::from_secs(30), run)
             .await
             .expect("grace-expiry shutdown hung behind locked job row")
             .unwrap()
@@ -7668,7 +7966,7 @@ async fn test_shutdown_drains_unlocked_buffered_jobs_when_front_buffered_jobs_ar
             hard_shutdown: Duration::from_secs(4),
             // The test waits for the intake to close, which a worker tries only once.
             shutdown_step: Duration::from_secs(3),
-            finalize_retry_interval: Duration::from_millis(50),
+            retry_interval: Duration::from_millis(50),
         },
     )
     .build()

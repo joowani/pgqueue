@@ -135,6 +135,10 @@ so one transaction may hold half of the table that `max_locks_per_transaction` Ã
 1,000. Beyond that limit, enqueuing a job with a dedupe key returns `Error::Config`. Split large batches across
 transactions.
 
+If a table of your own references `pgqueue.jobs`, declare the foreign key `ON DELETE CASCADE` or `ON DELETE SET NULL`.
+Otherwise, PostgreSQL refuses to delete a referenced job once its retention ends, and the queue's other expired jobs
+stay with it.
+
 ## Cron Jobs
 
 Define cron jobs to run on a recurring schedule:

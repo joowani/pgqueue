@@ -156,7 +156,9 @@ publish_timeout=(-Z publish-timeout --config publish.timeout=300)
 if ! crate_exists pgqueue-macros; then
     cargo publish --workspace --locked "${publish_timeout[@]}"
 elif ! crate_exists pgqueue; then
-    cargo publish --locked -p pgqueue "${publish_timeout[@]}"
+    # An earlier run published pgqueue-macros and stopped there. Published alone, pgqueue takes that crate from
+    # crates.io, where it is newer than `.cargo/config.toml` lets Cargo pick. Everything else is locked.
+    cargo publish --locked -p pgqueue "${publish_timeout[@]}" --config 'resolver.incompatible-publish-age="allow"'
 else
     echo "both crates are already published at $version; nothing to do"
 fi

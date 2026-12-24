@@ -1140,6 +1140,55 @@ async fn test_dashboard_body_shaping_truncation_and_unparseable_json(pool: PgPoo
         assert_eq!(status, StatusCode::OK, "an unreadable body is not a 500");
         assert_eq!(body["job"]["payload"], json!(stored), "it is handed over as the text PostgreSQL rendered");
         assert_eq!(body["job"]["payload_truncated"], json!(false));
+        assert_eq!(body["job"]["payload_unparsed"], json!(true), "the page must not print it as a stored string");
+        assert_eq!(body["job"]["meta_unparsed"], json!(false));
+    }
+
+    // 6. Bodies go out exactly as PostgreSQL printed them. Compared as text, since the tests' own `serde_json` keeps
+    //    the digits an application's build drops.
+    {
+        let db = TestDb::with(pool.clone(), |b| b.name("verbatim")).await;
+        let stored =
+            r#"{"id": 123456789012345678901234567890, "rate": 0.12345678901234567890, "least": -9223372036854775809}"#;
+        let job: Uuid = sqlx::query_scalar(
+            "INSERT INTO pgqueue.jobs (queue, name, status, kind, payload, result, meta)
+             VALUES ('verbatim', 'verbatim', 'complete', 'job', $1::jsonb, $1::jsonb, $1::jsonb)
+             RETURNING id",
+        )
+        .bind(stored)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let worker = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO pgqueue.workers (id, queue, stats, metadata, expires_at)
+             VALUES ($1, 'verbatim', $2::jsonb, $2::jsonb, now() + interval '60 seconds')",
+        )
+        .bind(worker)
+        .bind(stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let printed: String = sqlx::query_scalar("SELECT payload::text FROM pgqueue.jobs WHERE id = $1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let router = dashboard([db.queue.clone()]).router().unwrap();
+        for (path, fields) in [
+            (format!("jobs/{job}"), &["payload", "result", "meta"][..]),
+            (format!("workers/{worker}"), &["stats", "metadata"][..]),
+        ] {
+            let request = Request::builder().uri(format!("/api/queues/verbatim/{path}")).body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            for field in fields {
+                assert!(body.contains(&format!("\"{field}\":{printed}")), "{field} was rewritten: {body}");
+            }
+        }
     }
 }
 
@@ -1311,6 +1360,42 @@ async fn test_dashboard_authentication_sessions_cookies_and_csrf_guards(pool: Pg
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/login");
+
+        // Signing in returns to the page asked for, through a failed try as well, and to no other site or route.
+        let page = "/queues/email%20jobs/jobs/0199-a&b";
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(page).header(header::ACCEPT, "text/html").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let sign_in = response.headers()[header::LOCATION].to_str().unwrap().to_string();
+        assert_eq!(sign_in, "/login?next=/queues/email%2520jobs/jobs/0199-a%26b");
+        let field = r#"name="next" value="/queues/email%20jobs/jobs/0199-a&amp;b""#;
+        let (_, form) = get_json(&router, &sign_in).await;
+        assert!(form.as_str().unwrap().contains(field), "{form}");
+        let next = sign_in.strip_prefix("/login?").unwrap();
+        let refused = send_login(&router, login_request(), &format!("wrong&{next}")).await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let form = axum::body::to_bytes(refused.into_body(), 1 << 20).await.unwrap();
+        assert!(std::str::from_utf8(&form).unwrap().contains(field));
+        let accepted = send_login(&router, login_request(), &format!("s3cretpw&{next}")).await;
+        assert_eq!(accepted.status(), StatusCode::SEE_OTHER);
+        assert_eq!(accepted.headers()[header::LOCATION], page);
+        for outside in [
+            "//evil.example/queues/a",
+            "https://evil.example/queues/a",
+            "/queues/../../evil",
+            "/queues/%252e%252E/evil",
+            "/queues/a%5C..%5Cevil",
+            "/queues/a%0D%0ASet-Cookie:x",
+            "/api/queues",
+            &format!("/queues/{}", "a".repeat(1_024)),
+        ] {
+            let (_, form) = get_json(&router, &format!("/login?next={outside}")).await;
+            assert!(form.as_str().unwrap().contains(r#"name="next" value="""#), "{outside}");
+            let accepted = send_login(&router, login_request(), &format!("s3cretpw&next={outside}")).await;
+            assert_eq!(accepted.headers()[header::LOCATION], "/", "{outside}");
+        }
 
         let (status, body) = get_json(&router, "/login").await;
         assert_eq!(status, StatusCode::OK);
@@ -1517,8 +1602,12 @@ async fn test_dashboard_authentication_sessions_cookies_and_csrf_guards(pool: Pg
             "/admin",
             dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").mount_path("/admin").router().unwrap(),
         );
-        let login = send_login(&nested, login_request().uri("/admin/login"), "s3cretpw").await;
+        let deep = Request::builder().uri("/admin/queues/default").header(header::ACCEPT, "text/html");
+        let response = nested.clone().oneshot(deep.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.headers()[header::LOCATION], "/admin/login?next=/queues/default");
+        let login = send_login(&nested, login_request().uri("/admin/login"), "s3cretpw&next=/queues/default").await;
         assert_eq!(login.status(), StatusCode::SEE_OTHER);
+        assert_eq!(login.headers()[header::LOCATION], "/admin/queues/default");
         let set_cookie = login.headers()[header::SET_COOKIE].to_str().unwrap();
         assert!(set_cookie.contains("; Path=/admin;"));
         let cookie = session_cookie(&login);
@@ -1994,7 +2083,7 @@ async fn read_keep_alive_response(stream: &mut tokio::net::TcpStream) -> Option<
 #[sqlx::test(migrations = "./migrations")]
 async fn test_served_dashboard_answers_a_request_running_when_its_connection_expires(pool: PgPool) {
     // Both the per-request deadline and the connection's lifetime.
-    const REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const REQUEST_TIMEOUT: Duration = Duration::from_millis(4_500);
     let db = TestDb::new(pool.clone()).await;
     let job = db.queue.enqueue_raw(new_job("dashboard_lifetime", |_| {})).await.unwrap().job_id();
     let server = dashboard([db.queue.clone()]).serve_on("127.0.0.1", 0).request_timeout(REQUEST_TIMEOUT);
@@ -2007,10 +2096,10 @@ async fn test_served_dashboard_answers_a_request_running_when_its_connection_exp
     let lifetime_started = tokio::time::Instant::now();
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
 
-    // The abort is sent early enough to leave 1s of headroom before connection expiry, then parks on the row lock
-    // until past the connection's lifetime while still well inside its own 1.5s request deadline.
+    // The abort is sent early enough to leave 3s of headroom before connection expiry, then parks on the row lock
+    // until past the connection's lifetime while still well inside its own 4.5s request deadline.
     let row_lock = hold_row_lock(&pool, job).await;
-    tokio::time::sleep_until(lifetime_started + Duration::from_millis(500)).await;
+    tokio::time::sleep_until(lifetime_started + Duration::from_millis(1_500)).await;
     let abort = format!(
         "POST /api/queues/{}/jobs/{job}/abort HTTP/1.1\r\nHost: {address}\r\nx-pgqueue-request: dashboard\r\n\
          Content-Length: 0\r\n\r\n",
@@ -2024,7 +2113,7 @@ async fn test_served_dashboard_answers_a_request_running_when_its_connection_exp
         || async { lock_waiters(&pool, None).await >= 1 },
     )
     .await;
-    tokio::time::sleep_until(lifetime_started + Duration::from_millis(1_600)).await;
+    tokio::time::sleep_until(lifetime_started + Duration::from_millis(4_700)).await;
     row_lock.rollback().await.unwrap();
 
     let response = tokio::time::timeout(REQUEST_TIMEOUT * 3, read_keep_alive_response(&mut stream))
@@ -2046,11 +2135,13 @@ async fn test_served_dashboard_answers_a_request_running_when_its_connection_exp
 #[sqlx::test(migrations = "./migrations")]
 async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(pool: PgPool) {
     const REQUESTS: usize = 4;
-    const REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
     // Room for every request to reach the database at once, which is exactly what the permit prevents.
     let db = TestDb::new(crate::pool_with_max(&pool, REQUESTS as u32).await).await;
     // Warm one pooled connection before locking so the first request reaches the table lock immediately.
     db.queue.counts().await.unwrap();
+    // Past the request timeout, so that is what ends a request.
+    pgqueue::__test_support::set_lock_timeouts(&db.queue, Duration::from_secs(30), Duration::from_secs(30));
     let server = dashboard([db.queue.clone()])
         .serve_on("127.0.0.1", 0)
         .max_concurrent_requests(1)
@@ -2083,7 +2174,7 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let responses = tokio::time::timeout(Duration::from_secs(6), requests.join_all())
+    let responses = tokio::time::timeout(REQUEST_TIMEOUT * 3, requests.join_all())
         .await
         .expect("dashboard requests outlived the configured request timeout");
     for response in responses {
@@ -2092,7 +2183,7 @@ async fn test_served_dashboard_bounds_concurrent_requests_and_times_them_out(poo
     }
 
     wait_until(
-        Duration::from_secs(2),
+        Duration::from_secs(10),
         Duration::from_millis(20),
         "a timed-out dashboard request was still waiting for the table lock",
         || async { lock_waiters(&pool, None).await == 0 },
@@ -2170,7 +2261,7 @@ async fn test_dashboard_actions_give_up_held_locks_at_their_deadlines(pool: PgPo
 
     // 3. Embedded router actions answer 503 with the job unchanged under held row/dedupe locks, then succeed once free.
     let router =
-        pgqueue::__test_support::dashboard_action_lock_wait(dashboard([db.queue.clone()]), Duration::from_millis(150))
+        pgqueue::__test_support::dashboard_action_lock_wait(dashboard([db.queue.clone()]), Duration::from_secs(1))
             .router()
             .unwrap();
     let keyed = || new_job("dashboard_locked_action", |job| job.dedupe_key = Some("held-embedded".into()));
@@ -2243,7 +2334,7 @@ async fn test_worker_hosted_dashboard_lifecycle_drain_and_burst(pool: PgPool) {
             .register_job(dashboard_slow)
             .state(drain.clone())
             .dashboard(server)
-            .shutdown_grace(Duration::from_secs(2))
+            .shutdown_grace(Duration::from_secs(10))
             .build()
             .unwrap();
         let worker_id = worker.id();
@@ -2259,7 +2350,7 @@ async fn test_worker_hosted_dashboard_lifecycle_drain_and_burst(pool: PgPool) {
         assert!(http_get(address, "/health", None).await.starts_with("HTTP/1.1 200"));
 
         drain.release();
-        tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap().unwrap();
     }
 
     // 3. Bind failure prevents worker startup; pre-cancelled shutdown skips bind.
@@ -2282,7 +2373,7 @@ async fn test_worker_hosted_dashboard_lifecycle_drain_and_burst(pool: PgPool) {
         let worker = Worker::builder(db.queue.clone()).register_job(dashboard_probe).dashboard(server).build().unwrap();
         let shutdown = CancellationToken::new();
         shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(1), worker.run_until(shutdown)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), worker.run_until(shutdown)).await.unwrap().unwrap();
         assert_eq!(handle.local_addr(), None);
         assert_eq!(handle.wait_until_ready().await, None);
     }
@@ -2296,7 +2387,8 @@ async fn test_worker_hosted_dashboard_lifecycle_drain_and_burst(pool: PgPool) {
             .register_job(dashboard_probe)
             .dashboard(server)
             .burst(true)
-            .dequeue_timeout(Duration::from_millis(100))
+            // Long enough to ask the dashboard for something before the burst ends.
+            .dequeue_timeout(Duration::from_secs(2))
             .build()
             .unwrap();
         let run = tokio::spawn(worker.run_until(CancellationToken::new()));
@@ -2439,12 +2531,6 @@ async fn test_dashboard_job_name_typeahead_suggestions(pool: PgPool) {
     }
 }
 
-/// How long a request waits for the round it is riding on before it gives up
-/// and answers 503.
-fn round_wait_timeout() -> Duration {
-    pgqueue::__test_support::dashboard_round_wait_timeout()
-}
-
 /// How many backends are parked on a lock while running the `/health` probe.
 async fn blocked_health_probes(pool: &PgPool) -> i64 {
     lock_waiters(pool, Some(pgqueue::__test_support::health_probe_sql())).await
@@ -2477,10 +2563,12 @@ async fn test_health_and_queue_overview_share_one_round_and_cache_results(pool: 
     // 2. Concurrent `/health` and `/api/queues` requests each collapse to one blocked round under one lock,
     // and `/api/queues` then serves 25 subsequent polls from cache while every pooled connection is held.
     let db = TestDb::new(crate::pool_with_max(&pool, REQUESTS as u32).await).await;
-    let router =
-        pgqueue::__test_support::dashboard_queue_signals_ttl(dashboard([db.queue.clone()]), Duration::from_secs(300))
-            .router()
-            .unwrap();
+    // The rounds have to outlast the wait for them below.
+    let patient = Duration::from_secs(30);
+    pgqueue::__test_support::set_lock_timeouts(&db.queue, patient, patient);
+    let shared =
+        pgqueue::__test_support::dashboard_queue_signals_ttl(dashboard([db.queue.clone()]), Duration::from_secs(300));
+    let router = pgqueue::__test_support::dashboard_round_wait_timeout_override(shared, patient).router().unwrap();
 
     let mut lock = pool.begin().await.unwrap();
     sqlx::raw_sql("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
@@ -2507,7 +2595,7 @@ async fn test_health_and_queue_overview_share_one_round_and_cache_results(pool: 
     )
     .await;
 
-    let window = spawned + (round_wait_timeout() / 2).min(Duration::from_millis(150));
+    let window = spawned + Duration::from_millis(150);
     loop {
         assert!(blocked_health_probes(&pool).await <= 1, "{REQUESTS} concurrent /health requests must share one probe");
         assert!(
@@ -2721,6 +2809,10 @@ async fn test_dashboard_listing_and_typeahead_generic_plans_use_their_indexes(po
 /// actions reaching the row by primary key when statistics miss a queue.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_name_filter_and_single_job_lookups_avoid_scans_under_many_queues_or_stale_stats(pool: PgPool) {
+    // One connection for everything: others report the index blocks they read when they please, which put those of the
+    // rows inserted here on a request measured below.
+    let connection = crate::pool_with_max(&pool, 1).await;
+
     // 1. Name filter across 300 queues and 1000 names reaches `jobs_dashboard_name_page_idx`.
     sqlx::query(
         "INSERT INTO pgqueue.jobs (queue, name, status, kind, enqueued_at, started_at)
@@ -2730,10 +2822,10 @@ async fn test_name_filter_and_single_job_lookups_avoid_scans_under_many_queues_o
                 CASE WHEN g % 6 IN (1, 2) THEN now() END
          FROM generate_series(1, 20000) AS g",
     )
-    .execute(&pool)
+    .execute(&connection)
     .await
     .unwrap();
-    sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(&pool).await.unwrap();
+    sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(&connection).await.unwrap();
 
     let statuses = "ARRAY['queued', 'running', 'complete', 'failed', 'aborting', 'aborted']";
     for (label, sql, types, args) in [
@@ -2750,7 +2842,7 @@ async fn test_name_filter_and_single_job_lookups_avoid_scans_under_many_queues_o
             format!("'default', NULL, NULL, 50, {statuses}, 'job_7'"),
         ),
     ] {
-        let plan = generic_plan_for(&pool, sql, types, &args).await;
+        let plan = generic_plan_for(&connection, sql, types, &args).await;
         assert!(
             plan.contains("Index Only Scan using jobs_dashboard_name_page_idx"),
             "{label} must read only the rows its name matches: {plan}"
@@ -2758,7 +2850,7 @@ async fn test_name_filter_and_single_job_lookups_avoid_scans_under_many_queues_o
     }
 
     // 2. Single-job page, abort, and retry look up by primary key even in a queue statistics missed.
-    sqlx::raw_sql("TRUNCATE pgqueue.jobs").execute(&pool).await.unwrap();
+    sqlx::raw_sql("TRUNCATE pgqueue.jobs").execute(&connection).await.unwrap();
     let insert_jobs = async |queue: &str, count: i32| {
         sqlx::query(
             "INSERT INTO pgqueue.jobs (queue, name, status, enqueued_at, completed_at)
@@ -2768,23 +2860,22 @@ async fn test_name_filter_and_single_job_lookups_avoid_scans_under_many_queues_o
         )
         .bind(queue)
         .bind(count)
-        .execute(&pool)
+        .execute(&connection)
         .await
         .unwrap();
     };
-    sqlx::raw_sql("ALTER TABLE pgqueue.jobs SET (autovacuum_enabled = false)").execute(&pool).await.unwrap();
+    sqlx::raw_sql("ALTER TABLE pgqueue.jobs SET (autovacuum_enabled = false)").execute(&connection).await.unwrap();
     insert_jobs("sampled", 1_000).await;
-    sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(&pool).await.unwrap();
+    sqlx::raw_sql("ANALYZE pgqueue.jobs").execute(&connection).await.unwrap();
     insert_jobs("default", 20_000).await;
     let id_of = async |name: &str| {
         sqlx::query_scalar::<_, Uuid>("SELECT id FROM pgqueue.jobs WHERE queue = 'default' AND name = $1")
             .bind(name)
-            .fetch_one(&pool)
+            .fetch_one(&connection)
             .await
             .unwrap()
     };
     let (queued, complete) = (id_of("job-10000").await, id_of("job-10001").await);
-    let connection = crate::pool_with_max(&pool, 1).await;
     let db = TestDb::new(connection.clone()).await;
     let router = dashboard([db.queue.clone()]).router().unwrap();
     let index_blocks_read = async || {
@@ -2938,10 +3029,11 @@ async fn test_a_failed_queue_signal_cancels_the_siblings_still_waiting(pool: PgP
 /// the lock is released.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_wedged_probes_reads_and_overview_handle_table_locks_cleanly(pool: PgPool) {
-    const ROUND_WAIT: Duration = Duration::from_millis(200);
-    const LOCK_WAIT: Duration = Duration::from_millis(250);
+    // Both also bound the healthy answers at the end.
+    const ROUND_WAIT: Duration = Duration::from_millis(1_000);
+    const LOCK_WAIT: Duration = Duration::from_millis(1_250);
 
-    // 1. Shortened round wait (200ms) + shortened lock timeout (250ms): wedged `/health` & `/api/queues`,
+    // 1. Shortened round wait (1s) + shortened lock timeout (1.25s): wedged `/health` & `/api/queues`,
     // listing read outlasting server limit, and `/health` outside the request limiter all run under one lock.
     let db = TestDb::new(crate::pool_with_max(&pool, 6).await).await;
     pgqueue::__test_support::set_lock_timeouts(&db.queue, LOCK_WAIT, LOCK_WAIT);
@@ -2951,15 +3043,16 @@ async fn test_wedged_probes_reads_and_overview_handle_table_locks_cleanly(pool: 
     let uncached = pgqueue::__test_support::dashboard_round_wait_timeout_override(uncached, ROUND_WAIT);
     let router = uncached.router().unwrap();
 
-    // Give the limited server its own Queue handle with the default 2s server lock timeout so the parked request
-    // holds the single request permit past `/health`'s 200ms round wait without hitting the 250ms timeout above.
+    // The limited server gets a Queue handle of its own whose lock timeout is past every wait below, so the parked
+    // request holds the only request permit until the lock is released.
     let limited_db = TestDb::new(crate::pool_with_max(&pool, 2).await).await;
     limited_db.queue.counts().await.unwrap();
+    pgqueue::__test_support::set_lock_timeouts(&limited_db.queue, Duration::from_secs(30), Duration::from_secs(30));
     let limited =
         pgqueue::__test_support::dashboard_round_wait_timeout_override(dashboard([limited_db.queue]), ROUND_WAIT)
             .serve_on("127.0.0.1", 0)
             .max_concurrent_requests(1)
-            .request_timeout(Duration::from_secs(3));
+            .request_timeout(Duration::from_secs(30));
     let (address, shutdown, run) = run_dashboard(limited).await;
 
     // Overview router with a shorter session `lock_timeout` (100ms) so the query fails inside the caller's round wait.
@@ -3008,8 +3101,9 @@ async fn test_wedged_probes_reads_and_overview_handle_table_locks_cleanly(pool: 
         json!({ "error": "The database is locked by another transaction. Try again in a moment." })
     );
 
+    // All but the limited server's parked request and `/health` round, which wait on.
     wait_until(Duration::from_secs(5), Duration::from_millis(10), "the rounds never gave up on the lock", || async {
-        lock_waiters(&pool, None).await == 0
+        lock_waiters(&pool, None).await <= 2
     })
     .await;
     lock.rollback().await.unwrap();

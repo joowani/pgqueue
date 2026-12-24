@@ -7,6 +7,7 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use jiff_sqlx::ToSqlx;
+use pgqueue::__test_support::WorkerShutdownTimeouts;
 use pgqueue::{
     CronDefinition, CronMisfirePolicy, CronOptions, Error, JobFilter, JobState, JobStatus, JobType, Queue, Worker,
     WorkerBuilder, WorkerComponent, WorkerHealthStatus, WorkerTimers,
@@ -539,6 +540,14 @@ async fn test_burst_worker_schedules_due_upgraded_bounded_and_failing_crons(pool
         .execute(&pool)
         .await
         .unwrap();
+    // The occurrence is only due until the next minute begins, which must not happen before the burst has published it.
+    let left_in_minute: f64 = sqlx::query_scalar("SELECT 60 - extract(second FROM clock_timestamp())::float8")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    if left_in_minute < 5.0 {
+        tokio::time::sleep(Duration::from_secs_f64(left_in_minute + 0.1)).await;
+    }
     let start_occurrence = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
         "UPDATE pgqueue.cron_schedules
          SET next_run_at = date_trunc('minute', clock_timestamp())
@@ -598,13 +607,16 @@ async fn test_burst_worker_schedules_due_upgraded_bounded_and_failing_crons(pool
     .execute(&pool)
     .await
     .unwrap();
-    let worker =
+    let worker = pgqueue::__test_support::worker_shutdown_timeouts(
         dynamic_worker_builder(db.queue.clone(), &hourly_expr, "burst-persistent-schedule-failure", fire_once, counter)
             .concurrency(1)
             .burst(true)
-            .dequeue_timeout(Duration::from_millis(200))
-            .build()
-            .unwrap();
+            .dequeue_timeout(Duration::from_millis(200)),
+        // Far above the time bound below, which verifies that a burst caps it.
+        WorkerShutdownTimeouts { retry_interval: Duration::from_secs(60), ..WorkerShutdownTimeouts::default() },
+    )
+    .build()
+    .unwrap();
     let mut health = worker.health();
     let run = tokio::spawn(worker.run_until(CancellationToken::new()));
     let first_failure = tokio::time::timeout(Duration::from_secs(5), async {
@@ -617,14 +629,14 @@ async fn test_burst_worker_schedules_due_upgraded_bounded_and_failing_crons(pool
     })
     .await
     .expect("scheduler never reported its persistent failure");
-    let result = tokio::time::timeout(Duration::from_secs(5), run)
+    let result = tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .expect("burst worker spun past dequeue_timeout on persistent schedule_cron failure")
         .unwrap();
     assert!(matches!(result, Err(Error::WorkerTask(_))), "expected burst timeout error, got {result:?}");
     assert!(
-        first_failure.elapsed() < Duration::from_millis(900),
-        "burst cron retry pause overshot dequeue_timeout by sleeping a full 1s: {:?}",
+        first_failure.elapsed() < Duration::from_secs(15),
+        "burst cron retry pause overshot dequeue_timeout by a full retry interval: {:?}",
         first_failure.elapsed()
     );
 }

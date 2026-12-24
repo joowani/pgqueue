@@ -18,6 +18,7 @@
       </h1>
       <p class="error" id="login-error" role="alert">{error}</p>
       <form method="post" action="{root}/login">
+        <input type="hidden" name="next" value="{next}">
         <label for="username">Username</label>
         <input id="username" name="username" type="text" autocomplete="username"
                autocapitalize="none" spellcheck="false" aria-describedby="login-error" required autofocus>

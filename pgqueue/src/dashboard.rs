@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -17,6 +18,7 @@ use include_dir::{Dir, include_dir};
 use jiff::Timestamp;
 use jiff_sqlx::ToSqlx;
 use serde::Deserialize;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -25,9 +27,9 @@ use uuid::Uuid;
 
 use crate::Error;
 use crate::database::{Database, is_lock_refusal};
-use crate::job::{JobRetryBackoff, JobRow, JobStatus, MIN_TIMESTAMPTZ};
+use crate::job::{JobRetryBackoff, JobStatus, MIN_TIMESTAMPTZ};
 use crate::queue::Queue;
-use crate::worker::{WorkerHealth, WorkerHealthStatus, WorkerInfo};
+use crate::worker::{WorkerHealth, WorkerHealthStatus};
 
 pub(crate) struct DashboardState {
     queues: Vec<Queue>,
@@ -108,7 +110,7 @@ impl ActionDeadline {
 /// Without a bound, a wedged database parked every request — including every
 /// unauthenticated `/health` — on the round forever, which is worse than an
 /// answer: an orchestrator learns nothing from a probe that never returns.
-pub(crate) const ROUND_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const ROUND_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the round *itself* may run before it is abandoned.
 ///
@@ -2381,7 +2383,8 @@ pub(crate) async fn worker_detail(
         .dashboard_worker(id, state.action_deadline(deadline))
         .await?
         .ok_or(DashboardApiError::NotFound("This worker is no longer running."))?;
-    Ok(Json(json!({ "worker": worker })).into_response())
+    // Not `json!`, which would read the bodies into a `Value`; see `job_body`.
+    Ok(Json(HashMap::from([("worker", worker)])).into_response())
 }
 
 pub(crate) async fn job_detail(
@@ -2395,7 +2398,8 @@ pub(crate) async fn job_detail(
         .dashboard_job(id, state.action_deadline(deadline))
         .await?
         .ok_or(DashboardApiError::NotFound(JOB_GONE))?;
-    Ok(Json(json!({ "job": job })).into_response())
+    // Not `json!`, which would read the bodies into a `Value`; see `job_body`.
+    Ok(Json(HashMap::from([("job", job)])).into_response())
 }
 
 pub(crate) async fn retry_job(
@@ -2828,6 +2832,9 @@ const ACTION_HEADER_VALUE: &[u8] = b"dashboard";
 const MAX_CREDENTIAL_BYTES: usize = 512;
 /// Enough for two maximum-sized credentials after worst-case form or JSON escaping, with room for field names.
 const CREDENTIAL_REQUEST_BODY_LIMIT: usize = 8 * 1024;
+/// The longest page path a sign-in returns to. A queue name takes at most 765 bytes percent-encoded, and the form post
+/// that carries the path has to stay under [`CREDENTIAL_REQUEST_BODY_LIMIT`].
+const MAX_DESTINATION_BYTES: usize = 1024;
 /// The browser's own statement of where a request came from; see
 /// [`is_cross_site_post`].
 const SITE_HEADER: &str = "sec-fetch-site";
@@ -2984,7 +2991,7 @@ struct AuthThrottleKey {
 struct AuthThrottle {
     buckets: Mutex<HashMap<AuthThrottleKey, AuthThrottleTokens>>,
     networks: Mutex<HashMap<AuthThrottleKey, AuthThrottleTokens>>,
-    failures: Mutex<AuthFailureTally>,
+    failures: Arc<Mutex<AuthFailureTally>>,
 }
 
 /// A bucket's size and refill rate: [`AuthThrottleTokens::CLIENT`] for a
@@ -2999,6 +3006,9 @@ struct AuthThrottleTokens {
     available: u32,
     refilled_at: tokio::time::Instant,
     budget: AuthBudget,
+    /// Whether a comparison failed since the bucket was last full. Its missing tokens do not tell: a comparison still
+    /// under way, which may match, has taken one too.
+    failed: bool,
 }
 
 impl AuthThrottleTokens {
@@ -3006,7 +3016,7 @@ impl AuthThrottleTokens {
     const NETWORK: AuthBudget = AuthBudget { burst: AUTH_NETWORK_BURST, refill: AUTH_NETWORK_REFILL };
 
     fn full(now: tokio::time::Instant, budget: AuthBudget) -> Self {
-        Self { available: budget.burst, refilled_at: now, budget }
+        Self { available: budget.burst, refilled_at: now, budget, failed: false }
     }
 
     /// The bucket a key arriving into a full map starts with: what the bucket
@@ -3018,7 +3028,7 @@ impl AuthThrottleTokens {
     /// not throttled at all.
     fn arriving(now: tokio::time::Instant, displaced: Option<u32>, budget: AuthBudget) -> Self {
         match displaced {
-            Some(available) => Self { available: available.max(1), refilled_at: now, budget },
+            Some(available) => Self { available: available.max(1), ..Self::full(now, budget) },
             None => Self::full(now, budget),
         }
     }
@@ -3036,6 +3046,7 @@ impl AuthThrottleTokens {
             // keeps the interval arithmetic small.
             self.available = self.budget.burst;
             self.refilled_at = now;
+            self.failed = false;
         } else if elapsed > 0 {
             // Still filling, so carry the sub-interval remainder instead of
             // rounding it away on every attempt.
@@ -3068,6 +3079,30 @@ struct AuthFailureReport {
     clients: usize,
 }
 
+impl AuthFailureTally {
+    /// Takes what was counted since the last report, once there is something and that report is
+    /// [`AUTH_THROTTLE_LOG_INTERVAL`] old.
+    fn report(&mut self, now: tokio::time::Instant) -> Option<AuthFailureReport> {
+        let recent = |at| now.saturating_duration_since(at) < AUTH_THROTTLE_LOG_INTERVAL;
+        if self.failed + self.refused == 0 || self.reported_at.is_some_and(recent) {
+            return None;
+        }
+        let counted = std::mem::replace(self, Self { reported_at: Some(now), ..Self::default() });
+        Some(AuthFailureReport { failed: counted.failed, refused: counted.refused, clients: counted.clients.len() })
+    }
+}
+
+impl AuthFailureReport {
+    fn log(&self) {
+        tracing::warn!(
+            failed = self.failed,
+            refused = self.refused,
+            clients = self.clients,
+            "dashboard credential checks failed or were refused since the last report"
+        );
+    }
+}
+
 /// The bucket for `key` in `buckets`, made room for and refilled.
 fn auth_bucket(
     buckets: &mut HashMap<AuthThrottleKey, AuthThrottleTokens>,
@@ -3087,7 +3122,7 @@ impl AuthThrottle {
         Self {
             buckets: Mutex::new(HashMap::new()),
             networks: Mutex::new(HashMap::new()),
-            failures: Mutex::new(AuthFailureTally::default()),
+            failures: Arc::new(Mutex::new(AuthFailureTally::default())),
         }
     }
 
@@ -3131,9 +3166,8 @@ impl AuthThrottle {
     /// only ever errs toward throttling, and the client's next arrival is
     /// granted a comparison regardless.
     ///
-    /// Reports whether the client's budget still shows attempts it spent
-    /// before this one. A matching comparison always hands its token back, so
-    /// only failed ones leave that mark: this match came after failed guesses.
+    /// Reports whether this match came after failed guesses: whether one of the
+    /// client's comparisons failed and its budget has not refilled since.
     fn refund(&self, key: AuthThrottleKey) -> bool {
         let Ok(mut buckets) = self.buckets.lock() else {
             tracing::error!("dashboard authentication throttle lock poisoned");
@@ -3141,7 +3175,7 @@ impl AuthThrottle {
         };
         let after_failures = buckets.get_mut(&key).is_some_and(|tokens| {
             tokens.refund();
-            tokens.available < tokens.budget.burst
+            tokens.failed && tokens.available < tokens.budget.burst
         });
         if let Some(network) = key.network() {
             let Ok(mut networks) = self.networks.lock() else {
@@ -3155,22 +3189,40 @@ impl AuthThrottle {
         after_failures
     }
 
-    /// Counts a failed (`refused == false`) or refused credential check by `client`, and logs the count since the
+    /// Counts a failed (`refused == false`) or refused credential check by `key`'s client, and logs the count since the
     /// previous report: the first at once, then at most one report per [`AUTH_THROTTLE_LOG_INTERVAL`].
     ///
     /// Counted across every client because the budgets bound each client alone: guessing spread over many
     /// addresses, each staying within its budget, is refused nowhere and would otherwise leave no trace. A client is
     /// counted by its throttle key, so an IPv6 client is its /64. Logged after the lock is released, so a logging
     /// failure cannot poison it.
-    fn record_failure(&self, client: AuthClient, refused: bool) {
-        if let Some(report) = self.tally_failure(client, refused, tokio::time::Instant::now()) {
-            tracing::warn!(
-                failed = report.failed,
-                refused = report.refused,
-                clients = report.clients,
-                "dashboard credential checks failed or were refused since the last report"
-            );
+    fn record_failure(&self, key: AuthThrottleKey, refused: bool) {
+        if !refused
+            && let Ok(mut buckets) = self.buckets.lock()
+            && let Some(tokens) = buckets.get_mut(&key)
+        {
+            tokens.failed = true;
         }
+        let Some(report) = self.tally_failure(key.client, refused, tokio::time::Instant::now()) else {
+            return;
+        };
+        report.log();
+        // What follows within the interval is logged when it ends. Left to the next failure after that, guessing that
+        // stopped sooner passed for the one failed attempt logged above.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let failures = Arc::clone(&self.failures);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(AUTH_THROTTLE_LOG_INTERVAL).await;
+                let report = failures.lock().ok().and_then(|mut tally| tally.report(tokio::time::Instant::now()));
+                let Some(report) = report else {
+                    return;
+                };
+                report.log();
+            }
+        });
     }
 
     fn tally_failure(&self, client: AuthClient, refused: bool, now: tokio::time::Instant) -> Option<AuthFailureReport> {
@@ -3186,15 +3238,7 @@ impl AuthThrottle {
         if tally.clients.len() < MAX_AUTH_CLIENTS {
             tally.clients.insert(client);
         }
-        if tally.reported_at.is_some_and(|at| now.saturating_duration_since(at) < AUTH_THROTTLE_LOG_INTERVAL) {
-            return None;
-        }
-        tally.reported_at = Some(now);
-        let report = AuthFailureReport { failed: tally.failed, refused: tally.refused, clients: tally.clients.len() };
-        tally.failed = 0;
-        tally.refused = 0;
-        tally.clients.clear();
-        Some(report)
+        tally.report(now)
     }
 }
 
@@ -3364,6 +3408,27 @@ impl axum::extract::FromRequestParts<Arc<DashboardAuthState>> for AuthClient {
 struct DashboardLoginForm {
     username: String,
     password: String,
+    #[serde(default)]
+    next: String,
+}
+
+/// The query of the sign-in page.
+#[derive(Deserialize)]
+struct DashboardLoginQuery {
+    #[serde(default)]
+    next: String,
+}
+
+/// The page to open after a sign-in, as a path below the dashboard's own: `next`, if it is a path under `/queues/`,
+/// where the shell is served. Whoever wrote the link chose `next`, so anything else is dropped, a path that climbs out
+/// of the dashboard or leads to another site above all.
+fn sign_in_destination(next: &str) -> Option<&str> {
+    let climbs = |segment: &str| matches!(segment.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..");
+    let allowed = next.starts_with("/queues/")
+        && next.len() <= MAX_DESTINATION_BYTES
+        && next.bytes().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'?' | b'#'))
+        && !next.split('/').any(climbs);
+    allowed.then_some(next)
 }
 
 #[derive(Deserialize)]
@@ -3527,7 +3592,7 @@ impl DashboardAuthState {
     ) -> CredentialCheck {
         let key = AuthThrottleKey { client, channel };
         if !self.throttle.spend(key) {
-            self.throttle.record_failure(client, true);
+            self.throttle.record_failure(key, true);
             return CredentialCheck::Saturated;
         }
         if let Some(revision) = compare() {
@@ -3536,7 +3601,7 @@ impl DashboardAuthState {
             }
             return CredentialCheck::Accepted(revision);
         }
-        self.throttle.record_failure(client, false);
+        self.throttle.record_failure(key, false);
         CredentialCheck::Rejected
     }
 
@@ -3648,13 +3713,15 @@ impl DashboardAuthState {
         PasswordRotation::Changed { session }
     }
 
-    fn login_html(&self, error: &str) -> String {
+    fn login_html(&self, error: &str, next: &str) -> String {
         let root = html_attr_escape(&self.root);
+        let next = html_attr_escape(sign_in_destination(next).unwrap_or_default());
         let error = html_attr_escape(error);
         render_template(
             DASHBOARD.get_file("login.html").and_then(|file| file.contents_utf8()).unwrap_or_default(),
             &[
                 ("root", root.as_str()),
+                ("next", next.as_str()),
                 ("error", error.as_str()),
                 ("version", PUBLIC_FILES_VERSION.as_str()),
             ],
@@ -3737,7 +3804,18 @@ async fn require_auth(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("text/html"));
     if wants_html {
-        return redirect_response(&auth.login_path(), None);
+        let mut location = auth.login_path();
+        if let Some(next) = sign_in_destination(request.uri().path()) {
+            location.push_str("?next=");
+            for byte in next.bytes() {
+                match byte {
+                    b'/' | b'-' | b'.' | b'_' | b'~' => location.push(char::from(byte)),
+                    _ if byte.is_ascii_alphanumeric() => location.push(char::from(byte)),
+                    _ => location.push_str(&format!("%{byte:02X}")),
+                }
+            }
+        }
+        return redirect_response(&location, None);
     }
 
     // The dashboard's own `fetch` carries the action header on every request, and a Basic challenge answering it made
@@ -3750,8 +3828,13 @@ async fn require_auth(
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"pgqueue\"")], "unauthorized").into_response()
 }
 
-async fn login_page(State(auth): State<Arc<DashboardAuthState>>) -> Html<String> {
-    Html(auth.login_html(""))
+async fn login_page(
+    State(auth): State<Arc<DashboardAuthState>>,
+    query: Result<Query<DashboardLoginQuery>, QueryRejection>,
+) -> Html<String> {
+    // A query that cannot be read is no reason to refuse the form.
+    let next = query.map(|Query(query)| query.next).unwrap_or_default();
+    Html(auth.login_html("", &next))
 }
 
 async fn login(
@@ -3762,12 +3845,14 @@ async fn login(
     Form(form): Form<DashboardLoginForm>,
 ) -> Response {
     if is_cross_site_post(&headers, &uri) {
-        return (StatusCode::FORBIDDEN, Html(auth.login_html("Cross-site login posts are refused."))).into_response();
+        return (StatusCode::FORBIDDEN, Html(auth.login_html("Cross-site login posts are refused.", &form.next)))
+            .into_response();
     }
     let credential_revision = match auth.check_credentials(client, &form.username, &form.password) {
         CredentialCheck::Accepted(revision) => revision,
         CredentialCheck::Rejected => {
-            return (StatusCode::UNAUTHORIZED, Html(auth.login_html("Invalid username or password."))).into_response();
+            return (StatusCode::UNAUTHORIZED, Html(auth.login_html("Invalid username or password.", &form.next)))
+                .into_response();
         }
         CredentialCheck::Saturated => {
             // This arm answers a browser posting the login form, so it renders
@@ -3776,7 +3861,7 @@ async fn login(
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "1")],
-                Html(auth.login_html(AUTH_SATURATED_MESSAGE)),
+                Html(auth.login_html(AUTH_SATURATED_MESSAGE, &form.next)),
             )
                 .into_response();
         }
@@ -3784,14 +3869,17 @@ async fn login(
     let token = match auth.create_session(credential_revision) {
         SessionCreation::Created(token) => token,
         SessionCreation::StaleCredentials => {
-            return (StatusCode::UNAUTHORIZED, Html(auth.login_html("Invalid username or password."))).into_response();
+            return (StatusCode::UNAUTHORIZED, Html(auth.login_html("Invalid username or password.", &form.next)))
+                .into_response();
         }
         SessionCreation::Unavailable => {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
     tracing::info!(client = ?client, "dashboard sign-in");
-    redirect_response(auth.home_path(), Some(&auth.session_cookie(&token, SESSION_TTL.as_secs())))
+    let destination = sign_in_destination(&form.next)
+        .map_or_else(|| auth.home_path().to_string(), |next| format!("{}{next}", auth.root));
+    redirect_response(&destination, Some(&auth.session_cookie(&token, SESSION_TTL.as_secs())))
 }
 
 async fn change_password(
@@ -4498,8 +4586,25 @@ mod dashboard_auth_tests {
         assert_eq!(next, Some(AuthFailureReport { failed: 200, refused: 1, clients: 199 }));
     }
 
-    /// A match after failed guesses is the one success worth a warning, and only the failures mark a budget: a client
-    /// whose every check matches hands each token straight back.
+    /// Guessing that stops within a minute is still reported in full once the minute is over, and only once.
+    #[tokio::test(start_paused = true)]
+    async fn test_auth_throttle_reports_guessing_that_stopped() {
+        let throttle = AuthThrottle::new();
+        let started = tokio::time::Instant::now();
+        for _ in 0..20 {
+            throttle.record_failure(interactive(test_client(1)), false);
+        }
+        assert_eq!(throttle.failures.lock().unwrap().failed, 19, "the first is reported at once");
+        tokio::time::sleep(AUTH_THROTTLE_LOG_INTERVAL * 5).await;
+        let tally = throttle.failures.lock().unwrap();
+        let reported_after = tally.reported_at.unwrap() - started;
+        assert_eq!(tally.failed, 0, "the rest is reported without another failure");
+        assert!(reported_after >= AUTH_THROTTLE_LOG_INTERVAL, "{reported_after:?}");
+        assert!(reported_after < AUTH_THROTTLE_LOG_INTERVAL * 2, "{reported_after:?}");
+    }
+
+    /// A match after failed guesses is the one success worth a warning, and only the failures mark a budget: not a
+    /// check still under way beside it, which may match as well.
     #[tokio::test(start_paused = true)]
     async fn test_auth_throttle_tells_a_match_after_failed_guesses() {
         let throttle = AuthThrottle::new();
@@ -4508,7 +4613,17 @@ mod dashboard_auth_tests {
         assert!(!throttle.refund(key), "a match with nothing failed before it");
         assert!(throttle.spend(key));
         assert!(throttle.spend(key));
+        throttle.record_failure(key, true);
+        assert!(!throttle.refund(key), "a match beside a check still under way and one that was refused");
+        assert!(!throttle.refund(key), "the other check matched too");
+        assert!(throttle.spend(key));
+        throttle.record_failure(key, false);
+        assert!(throttle.spend(key));
         assert!(throttle.refund(key), "a match after a failed guess");
+        tokio::time::advance(AUTH_ATTEMPT_REFILL).await;
+        assert!(throttle.spend(key));
+        assert!(throttle.spend(key));
+        assert!(!throttle.refund(key), "the budget has refilled since the failed guess");
     }
 
     /// Every /64 of a /48 also spends from the /48's budget, so a holder of many
@@ -4678,24 +4793,28 @@ mod dashboard_auth_tests {
 
 // Dashboard persistence
 
-/// Dashboard representation with persisted job and cron metadata.
+/// A job as the detail route answers with it: every column but the bodies as [`JobRow`](crate::JobRow) reports it, and
+/// the bodies bounded.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DashboardJobRow {
-    /// The common execution fields.
     #[serde(flatten)]
-    pub job: JobRow,
+    job: DashboardJobRecord,
+    payload: Box<RawValue>,
     /// Whether `payload` is the leading [`MAX_BODY_CHARS`] characters of
     /// the stored JSON rather than the value itself.
-    pub payload_truncated: bool,
-    /// The same, for `result`.
-    pub result_truncated: bool,
-    /// The same, for `meta`.
-    pub meta_truncated: bool,
+    payload_truncated: bool,
+    /// Whether `payload` is the text of the stored JSON rather than the value itself; see [`job_body`].
+    payload_unparsed: bool,
+    result: Option<Box<RawValue>>,
+    result_truncated: bool,
+    result_unparsed: bool,
+    meta: Box<RawValue>,
+    meta_truncated: bool,
+    meta_unparsed: bool,
+    error: Option<String>,
     /// The same, for `error` — which is `text`, not JSON, so the prefix is the
     /// message itself rather than a rendering of it.
-    pub error_truncated: bool,
-    /// Most recent enqueue, lifecycle update, or completion time.
-    pub updated_at: Timestamp,
+    error_truncated: bool,
 }
 
 /// How much of a stored body a dashboard route returns: a job's `payload`,
@@ -4729,20 +4848,25 @@ fn job_text(text: String) -> (String, bool) {
     }
 }
 
-/// One body column as the dashboard shows it: the parsed value, or the prefix
-/// that fit plus the flag that says so.
-fn job_body(text: String) -> (Value, bool) {
+/// One JSON body column as the dashboard shows it; see [`job_body`].
+struct DashboardBody {
+    json: Box<RawValue>,
+    truncated: bool,
+    unparsed: bool,
+}
+
+/// One JSON body column as the dashboard shows it: the stored JSON, or a string of the prefix that fit.
+///
+/// The JSON goes out as PostgreSQL printed it. Read into a [`Value`] and written again, a number a `u64` or an `f64`
+/// cannot hold lost digits here, before the page's own care for them.
+///
+/// JSON that cannot be read into a [`Value`] goes out as a string as well: PostgreSQL stores nesting thousands of
+/// levels deep, which this process and a browser both fail to print indented.
+fn job_body(text: String) -> Result<DashboardBody, serde_json::Error> {
     let (text, truncated) = job_text(text);
-    if truncated {
-        return (Value::String(text), true);
-    }
-    match serde_json::from_str(&text) {
-        Ok(value) => (value, false),
-        // `jsonb::text` is always valid JSON, so this is a body the server
-        // rendered and this client cannot read back; shown raw rather than
-        // dropped or turned into a 500.
-        Err(_) => (Value::String(text), false),
-    }
+    let unparsed = !truncated && serde_json::from_str::<Value>(&text).is_err();
+    let json = if truncated || unparsed { to_raw_value(&text)? } else { RawValue::from_string(text)? };
+    Ok(DashboardBody { json, truncated, unparsed })
 }
 
 /// Dashboard list representation without the potentially large job bodies.
@@ -4784,26 +4908,30 @@ pub(crate) struct DashboardJobSummaryRow {
 /// documents bounded exactly as a job's bodies are.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DashboardWorkerRow {
-    /// The lease as [`Queue::workers_page`] reports it, except that
-    /// a document past the cap is the prefix that fit.
     #[serde(flatten)]
-    pub worker: WorkerInfo,
+    worker: DashboardWorkerRecord,
+    stats: Box<RawValue>,
     /// Whether `stats` is the leading [`MAX_BODY_CHARS`] characters of the
     /// stored JSON rather than the value itself.
-    pub stats_truncated: bool,
+    stats_truncated: bool,
+    metadata: Option<Box<RawValue>>,
     /// The same, for `metadata`.
-    pub metadata_truncated: bool,
+    metadata_truncated: bool,
+    /// Whether `metadata` is the text of the stored JSON rather than the value itself; see [`job_body`].
+    metadata_unparsed: bool,
 }
 
-/// Flat SQLx record used to assemble one bounded worker lease.
+/// The columns of a worker lease.
 ///
 /// `stats` and `metadata` arrive as `text` capped at [`MAX_BODY_CHARS`], not as
-/// `jsonb`; see [`job_body`].
-#[derive(sqlx::FromRow)]
+/// `jsonb`, and [`DashboardWorkerRow`] carries what [`job_body`] makes of them.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 struct DashboardWorkerRecord {
     id: Uuid,
     queue: String,
+    #[serde(skip)]
     stats: String,
+    #[serde(skip)]
     metadata: Option<String>,
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     started_at: Timestamp,
@@ -4813,42 +4941,34 @@ struct DashboardWorkerRecord {
     expires_at: Timestamp,
 }
 
-impl From<DashboardWorkerRecord> for DashboardWorkerRow {
-    fn from(row: DashboardWorkerRecord) -> Self {
-        let (stats, stats_truncated) = job_body(row.stats);
-        let (metadata, metadata_truncated) = match row.metadata {
-            Some(metadata) => {
-                let (metadata, truncated) = job_body(metadata);
-                (Some(metadata), truncated)
-            }
-            None => (None, false),
-        };
-        Self {
-            worker: WorkerInfo {
-                id: row.id,
-                queue: row.queue,
-                stats,
-                metadata,
-                started_at: row.started_at,
-                heartbeat_at: row.heartbeat_at,
-                expires_at: row.expires_at,
-            },
-            stats_truncated,
-            metadata_truncated,
-        }
+impl TryFrom<DashboardWorkerRecord> for DashboardWorkerRow {
+    type Error = Error;
+
+    fn try_from(mut worker: DashboardWorkerRecord) -> Result<Self, Error> {
+        let stats = job_body(std::mem::take(&mut worker.stats))?;
+        let metadata = worker.metadata.take().map(job_body).transpose()?;
+        Ok(Self {
+            worker,
+            stats: stats.json,
+            stats_truncated: stats.truncated,
+            metadata_truncated: metadata.as_ref().is_some_and(|metadata| metadata.truncated),
+            metadata_unparsed: metadata.as_ref().is_some_and(|metadata| metadata.unparsed),
+            metadata: metadata.map(|metadata| metadata.json),
+        })
     }
 }
 
-/// Flat SQLx record used to assemble the full dashboard job detail.
+/// The columns of a job's detail page.
 ///
-/// The three body columns arrive as `text` capped at [`MAX_BODY_CHARS`],
-/// not as `jsonb`; see [`job_body`].
-#[derive(sqlx::FromRow)]
+/// The three JSON body columns arrive as `text` capped at [`MAX_BODY_CHARS`],
+/// not as `jsonb`, and [`DashboardJobRow`] carries what [`job_body`] makes of them.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 struct DashboardJobRecord {
     id: Uuid,
     dedupe_key: Option<String>,
     queue: String,
     name: String,
+    #[serde(skip)]
     payload: String,
     status: JobStatus,
     priority: i16,
@@ -4872,73 +4992,44 @@ struct DashboardJobRecord {
     completed_at: Option<Timestamp>,
     #[sqlx(try_from = "crate::database::OptionalTimestamp")]
     expires_at: Option<Timestamp>,
+    #[serde(skip)]
     result: Option<String>,
+    #[serde(skip)]
     error: Option<String>,
+    #[serde(skip)]
     meta: String,
     worker_id: Option<Uuid>,
     kind: String,
     cron_expr: Option<String>,
     #[sqlx(try_from = "crate::database::OptionalTimestamp")]
     retried_at: Option<Timestamp>,
+    /// Most recent enqueue, lifecycle update, or completion time.
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     updated_at: Timestamp,
 }
 
-impl From<DashboardJobRecord> for DashboardJobRow {
-    fn from(row: DashboardJobRecord) -> Self {
-        let (payload, payload_truncated) = job_body(row.payload);
-        let (result, result_truncated) = match row.result {
-            Some(result) => {
-                let (result, truncated) = job_body(result);
-                (Some(result), truncated)
-            }
-            None => (None, false),
-        };
-        let (meta, meta_truncated) = job_body(row.meta);
-        let (error, error_truncated) = match row.error {
-            Some(error) => {
-                let (error, truncated) = job_text(error);
-                (Some(error), truncated)
-            }
-            None => (None, false),
-        };
-        Self {
-            job: JobRow {
-                id: row.id,
-                dedupe_key: row.dedupe_key,
-                queue: row.queue,
-                name: row.name,
-                payload,
-                status: row.status,
-                priority: row.priority,
-                attempts: row.attempts,
-                refunds: row.refunds,
-                max_attempts: row.max_attempts,
-                timeout_ms: row.timeout_ms,
-                retry_delay_ms: row.retry_delay_ms,
-                backoff: row.backoff,
-                result_ttl_ms: row.result_ttl_ms,
-                failed_ttl_ms: row.failed_ttl_ms,
-                scheduled_at: row.scheduled_at,
-                enqueued_at: row.enqueued_at,
-                started_at: row.started_at,
-                touched_at: row.touched_at,
-                completed_at: row.completed_at,
-                expires_at: row.expires_at,
-                result,
-                error,
-                meta,
-                worker_id: row.worker_id,
-                kind: row.kind,
-                cron_expr: row.cron_expr,
-                retried_at: row.retried_at,
-            },
-            payload_truncated,
-            result_truncated,
-            meta_truncated,
-            error_truncated,
-            updated_at: row.updated_at,
-        }
+impl TryFrom<DashboardJobRecord> for DashboardJobRow {
+    type Error = Error;
+
+    fn try_from(mut job: DashboardJobRecord) -> Result<Self, Error> {
+        let payload = job_body(std::mem::take(&mut job.payload))?;
+        let result = job.result.take().map(job_body).transpose()?;
+        let meta = job_body(std::mem::take(&mut job.meta))?;
+        let (error, error_truncated) = job.error.take().map(job_text).unzip();
+        Ok(Self {
+            job,
+            payload: payload.json,
+            payload_truncated: payload.truncated,
+            payload_unparsed: payload.unparsed,
+            result_truncated: result.as_ref().is_some_and(|result| result.truncated),
+            result_unparsed: result.as_ref().is_some_and(|result| result.unparsed),
+            result: result.map(|result| result.json),
+            meta: meta.json,
+            meta_truncated: meta.truncated,
+            meta_unparsed: meta.unparsed,
+            error,
+            error_truncated: error_truncated.unwrap_or(false),
+        })
     }
 }
 
@@ -5377,7 +5468,7 @@ impl Database {
         .bind(MAX_BODY_CHARS);
         let row = self.query_with_deadline(deadline, async move |conn| query.fetch_optional(conn).await).await?;
 
-        Ok(row.map(DashboardJobRow::from))
+        row.map(DashboardJobRow::try_from).transpose()
     }
 
     pub(crate) async fn dashboard_signals(
@@ -5409,7 +5500,7 @@ impl Database {
             .bind(MAX_BODY_CHARS)
             .bind(limit);
         let rows = self.query_with_deadline(deadline, async move |conn| query.fetch_all(conn).await).await?;
-        Ok(rows.into_iter().map(DashboardWorkerRow::from).collect())
+        rows.into_iter().map(DashboardWorkerRow::try_from).collect()
     }
 
     pub(crate) async fn dashboard_worker(
@@ -5435,6 +5526,6 @@ impl Database {
         .bind(self.name())
         .bind(MAX_BODY_CHARS);
         let row = self.query_with_deadline(deadline, async move |conn| query.fetch_optional(conn).await).await?;
-        Ok(row.map(DashboardWorkerRow::from))
+        row.map(DashboardWorkerRow::try_from).transpose()
     }
 }

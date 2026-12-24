@@ -13,11 +13,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pgqueue::{Error, JobRow, JobStatus, Queue};
+use pgqueue::{Error, JobStatus, Queue};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::{EnqueueResultTestExt, QueueProtocolTestExt, TestDb, hold_row_lock, list_workers, new_job};
+use crate::{EnqueueResultTestExt, QueueProtocolTestExt, TestDb, claim_in, hold_row_lock, list_workers, new_job};
 
 /// Values a caller can supply that carry meaning to SQL, to PostgreSQL's
 /// identifier quoting, or to `LIKE`/`starts_with` patterns.
@@ -1505,22 +1505,6 @@ async fn try_claim_side_of_resolution_lock(
         .bind(key)
         .bind(worker_id.to_string())
         .fetch_one(&mut **transaction)
-        .await
-        .unwrap()
-}
-
-/// Runs the shipped dequeue claim for `worker_id` inside `transaction`, which the caller keeps open — a claim whose
-/// COMMIT is still in flight — or rolls back, for one whose COMMIT never landed.
-async fn claim_in(transaction: &mut sqlx::PgTransaction<'_>, db: &TestDb, worker_id: uuid::Uuid) -> Vec<JobRow> {
-    sqlx::query_as::<_, JobRow>(pgqueue::__test_support::dequeue_claim_sql())
-        .bind(db.queue.name())
-        .bind(i16::MIN)
-        .bind(i16::MAX)
-        .bind(1_i64)
-        .bind(worker_id)
-        .bind(true)
-        .bind(pgqueue::__test_support::claim_resolution_lock_key(&db.database))
-        .fetch_all(&mut **transaction)
         .await
         .unwrap()
 }
