@@ -1,0 +1,2 @@
+# A release has to be three days old before it installs.
+minimumReleaseAge: 4320

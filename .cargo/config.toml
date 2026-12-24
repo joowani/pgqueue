@@ -1,0 +1,3 @@
+# A release has to be three days old before Cargo picks it for Cargo.lock. Versions already locked are unaffected.
+[registry]
+global-min-publish-age = "3 days"
