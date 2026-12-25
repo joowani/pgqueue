@@ -940,10 +940,6 @@ pub const DEQUEUE_PROBE: &str = "%AS intake_open%";
 /// near-identical batch abort opens with `WITH requested AS` and never matches.
 pub const FINISH_STATEMENT: &str = "WITH candidate AS%";
 
-/// The per-queue statement `/api/queues` fans out. Distinctive enough on its
-/// `has_live_workers` signal, which nothing else selects.
-pub const QUEUE_SIGNALS_STATEMENT: &str = "%AS has_live_workers%";
-
 /// A JSON document of `depth` nested objects wrapped around `null`.
 pub fn nested_json(depth: usize) -> serde_json::Value {
     let mut value = serde_json::Value::Null;

@@ -2,9 +2,9 @@
 # Schema: https://www.schemastore.org/prek.json
 # 0.5.4 is the first release that reads `hide_status` and `include_deleted` from this file.
 minimum_prek_version = "0.5.4"
-# A commit runs every hook except the dependency audit, the Clippy feature checks, and the Rust test and stress suites,
-# which are slow or need the network. A push runs every hook, exactly as CI's `prek run --all-files --stage pre-push`
-# does, so a push that passes locally passes CI.
+# A commit runs every hook except the dependency audit, the Clippy feature checks, the package build, and the Rust test
+# and stress suites, which are slow or need the network. A push runs every hook, exactly as CI's `prek run --all-files
+# --stage pre-push` does, so a push that passes locally passes CI.
 # Install both with `prek install`.
 default_install_hook_types = ["pre-commit", "pre-push"]
 
@@ -13,8 +13,9 @@ default_install_hook_types = ["pre-commit", "pre-push"]
 #   4    fast read-only checks: built-ins, parity, shellcheck, actionlint, zizmor, line width, migrations, dashboard
 #        tests, rustfmt (plus pre-push dependency audit)
 #   5    Clippy (all targets/features on commit)
-#   6    pre-push Clippy feature-isolation checks (default, dashboard, and opentelemetry builds)
-#   7-8  pre-push Rust test and stress suites, run one after another since both share PostgreSQL
+#   6-7  pre-push Clippy feature-isolation checks (default, dashboard, and opentelemetry builds) and package build, one
+#        after the other since either may empty the target directory
+#   8-9  pre-push Rust test and stress suites, run one after another since both share PostgreSQL
 fail_fast = true
 
 # Report only failing hooks locally, with their output in full. CI passes `--no-hide-status`.
@@ -169,7 +170,8 @@ always_run = true
 pass_filenames = false
 priority = 4
 
-# `sqlx::migrate!()` reads the migrations and `sqlx.toml` at compile time, and a test embeds the README.
+# `sqlx::migrate!()` reads the migrations and `sqlx.toml` at compile time, the crate embeds the dashboard's files, and a
+# test embeds the README.
 [[repos.hooks]]
 id = "check-rust"
 name = "run clippy"
@@ -185,6 +187,7 @@ files = { glob = [
     "rust-toolchain.toml",
     "pgqueue/sqlx.toml",
     "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
     "shell/scripts/check",
 ] }
 include_deleted = true
@@ -206,12 +209,38 @@ files = { glob = [
     "rust-toolchain.toml",
     "pgqueue/sqlx.toml",
     "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
     "shell/scripts/check",
 ] }
 include_deleted = true
 pass_filenames = false
 require_serial = true
 priority = 6
+
+# A release uploads the crates without building them, so a file the package lacks has to show here.
+[[repos.hooks]]
+id = "check-package"
+name = "build the packages a release uploads"
+entry = "shell/scripts/check package"
+language = "system"
+stages = ["pre-push"]
+files = { glob = [
+    ".cargo/config.toml",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "**/LICENSE",
+    "Cargo.lock",
+    "README.md",
+    "rust-toolchain.toml",
+    "pgqueue/sqlx.toml",
+    "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
+    "shell/scripts/check",
+] }
+include_deleted = true
+pass_filenames = false
+require_serial = true
+priority = 7
 
 # The test and stress hooks run on push rather than commit, to keep commits fast. Besides what clippy reads, the Rust
 # suite reads the database settings, the embedded dashboard, and its own fixtures.
@@ -238,7 +267,7 @@ files = { glob = [
 include_deleted = true
 pass_filenames = false
 require_serial = true
-priority = 7
+priority = 8
 
 [[repos.hooks]]
 id = "test-stress"
@@ -261,4 +290,4 @@ files = { glob = [
 include_deleted = true
 pass_filenames = false
 require_serial = true
-priority = 8
+priority = 9

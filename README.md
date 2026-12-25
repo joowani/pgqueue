@@ -129,6 +129,10 @@ async fn main() -> anyhow::Result<()> {
 `Queue::connect` sets up the `pgqueue` schema in the database, so its role must be allowed to create it. Every worker on
 a queue must register every job. Use separate queues for workers with different jobs.
 
+A job's payload, result, and metadata (`JobBuilder::meta`) may each take up to 1 MiB of JSON, and its dedupe key up to
+255 bytes. Enqueuing a job over these limits returns `Error::Config`, and a result over 1 MiB fails the job for good
+after its handler has run. Store larger data elsewhere and put a reference to it in the job.
+
 `Queue::enqueue_in` and `Queue::enqueue_batch_in` publish inside your own transaction, which holds each dedupe key's
 lock until it ends. Every such lock takes an entry of PostgreSQL's lock table, which all sessions on the server share,
 so one transaction may hold half of the table that `max_locks_per_transaction` × `max_connections` sizes, and at least
@@ -274,7 +278,7 @@ it does to export spans, since without one there is no trace context to save.
 
 - The context is stored under the reserved key `pgqueue:trace` in the job's `meta`. Handlers do not see the key, but
   `Queue::fetch_job`, `Queue::jobs_page`, the dashboard, and custom consumers do.
-- A job whose `meta` is not a JSON object, or has no room left under the size limit, is enqueued without a context.
+- A job whose `meta` is not a JSON object, or has no room left under the limit of 1 MiB, is enqueued without a context.
 - A deduplicated enqueue keeps the first caller's context. Cron jobs have none.
 
 ## Dashboard

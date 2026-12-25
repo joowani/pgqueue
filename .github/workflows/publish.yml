@@ -59,9 +59,11 @@ jobs:
     name: Publish Crates
     needs: check
     runs-on: ubuntu-latest
-    # Covers the packaging and publishing builds and two crates.io index waits of up to five minutes each.
-    timeout-minutes: 30
+    # Covers two crates.io index waits of up to five minutes each.
+    timeout-minutes: 20
     environment: crates-io
+    # Whatever runs in this job can use these, so the crates are built in the check job, along with the code of their
+    # dependencies, and only uploaded here.
     permissions:
       contents: write
       id-token: write

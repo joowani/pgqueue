@@ -47,28 +47,33 @@ fi
 
 user_agent="pgqueue release workflow (https://github.com/joowani/pgqueue)"
 
-# A released migration can never change. The migrator refuses a database whose history records another checksum for a
-# version, so editing one in place leaves every database that release migrated unable to connect. The latest release
-# carries every migration released so far. 0.5.0 started them over, so those of 0.4 have nothing to be compared with.
-# An answer this cannot read stops the release rather than skipping the comparison.
-released="$(curl --silent --show-error --fail --user-agent "$user_agent" "https://crates.io/api/v1/crates/pgqueue" |
-    sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p')"
-if [[ ! $released =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+# A released migration can never change or go away. The migrator refuses a database whose history does not match its own
+# migrations, so either leaves every database that release migrated unable to connect. The latest release carries those
+# of every release before it. Any higher one was yanked, but the databases it migrated are still there, so only a
+# release below it can lack its migrations, such as 0.5.2 once 0.6.0 is yanked. An answer this cannot read stops the
+# release rather than skipping the comparison.
+crate="$(curl --silent --show-error --fail --user-agent "$user_agent" "https://crates.io/api/v1/crates/pgqueue")"
+released="$(sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p' <<<"$crate")"
+bases="$({ grep -oE '"num":"[0-9]+\.[0-9]+\.[0-9]+"' <<<"$crate" || true; } | cut -d '"' -f 4 | sort -V |
+    awk -v latest="$released" '$0 == latest { found = 1 } found')"
+if [[ -z $bases ]]; then
     echo "crates.io did not name the latest pgqueue release, so its migrations cannot be compared" >&2
     exit 1
 fi
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-curl --silent --show-error --fail --location --user-agent "$user_agent" \
-    "https://static.crates.io/crates/pgqueue/pgqueue-$released.crate" | tar -xzf - -C "$scratch"
-if [[ $released != 0.4.* ]]; then
-    for path in "$scratch/pgqueue-$released"/migrations/*.sql; do
-        if ! cmp -s "$path" "pgqueue/migrations/${path##*/}"; then
-            echo "pgqueue/migrations/${path##*/} differs from pgqueue $released; add a new migration instead" >&2
+for base in $bases; do
+    curl --silent --show-error --fail --location --user-agent "$user_agent" \
+        "https://static.crates.io/crates/pgqueue/pgqueue-$base.crate" | tar -xzf - -C "$scratch"
+    for path in "$scratch/pgqueue-$base"/migrations/*.sql; do
+        migration="pgqueue/migrations/${path##*/}"
+        [[ ! -e $migration ]] && ! printf '%s\n' "$base" "$version" | sort -V -C && continue
+        if ! cmp -s "$path" "$migration"; then
+            echo "$migration is missing or differs from pgqueue $base; restore it, and add a new migration instead" >&2
             exit 1
         fi
     done
-fi
+done
 
 # A migration the latest release lacks makes this release breaking: processes of any older release refuse a database
 # it migrated, so a fleet mid-deploy stops connecting. It must not reach `pgqueue = "x.y"` users through `cargo update`,
@@ -123,8 +128,9 @@ fi
 
 # Package and verify both crates first, so a crate that does not build or package fails before the tag below claims
 # the version, which would then have to be deleted by hand to release a fix from another commit. A refusal by
-# crates.io itself still comes after the tag.
-cargo package --workspace --locked
+# crates.io itself still comes after the tag. The build runs code from every dependency, so CI has the check job do it
+# (`shell/scripts/check package`), and nothing is built where that code could take the release credentials.
+cargo package --workspace --locked --features pgqueue/dashboard,pgqueue/opentelemetry ${CI:+--no-verify}
 
 # Claim the version for this commit before anything irreversible: once the tag exists, a run from any other commit
 # stops at the tag check above. Tagging only after publishing let a run repeated after a failed release tag, and
@@ -152,13 +158,13 @@ crate_exists() {
 }
 
 # Publish both crates in dependency order; `publish.timeout` raises cargo's 60s index wait to 300s.
-publish_timeout=(-Z publish-timeout --config publish.timeout=300)
+publish=(cargo publish --locked --no-verify -Z publish-timeout --config publish.timeout=300)
 if ! crate_exists pgqueue-macros; then
-    cargo publish --workspace --locked "${publish_timeout[@]}"
+    "${publish[@]}" --workspace
 elif ! crate_exists pgqueue; then
     # An earlier run published pgqueue-macros and stopped there. Published alone, pgqueue takes that crate from
     # crates.io, where it is newer than `.cargo/config.toml` lets Cargo pick. Everything else is locked.
-    cargo publish --locked -p pgqueue "${publish_timeout[@]}" --config 'resolver.incompatible-publish-age="allow"'
+    "${publish[@]}" -p pgqueue --config 'resolver.incompatible-publish-age="allow"'
 else
     echo "both crates are already published at $version; nothing to do"
 fi

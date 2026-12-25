@@ -17,7 +17,9 @@ use pgqueue::{Error, JobStatus, Queue};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::{EnqueueResultTestExt, QueueProtocolTestExt, TestDb, claim_in, hold_row_lock, list_workers, new_job};
+use crate::{
+    EnqueueResultTestExt, QueueProtocolTestExt, Stats, TestDb, claim_in, hold_row_lock, list_workers, new_job,
+};
 
 /// Values a caller can supply that carry meaning to SQL, to PostgreSQL's
 /// identifier quoting, or to `LIKE`/`starts_with` patterns.
@@ -50,15 +52,12 @@ const HOSTILE: &[(&str, &str)] = &[
 /// semicolon therefore has to survive identifier quoting rather than parameter
 /// binding, which is a different code path with a different failure mode.
 ///
-/// `enqueue_and_wait` alone does *not* establish that. `QueueNotifyListener::start`
-/// is documented "never fails" — a refused `LISTEN` only sets the health watch and
-/// logs — and `JobHandle::wait` has a polling fallback that resolves inside the
-/// waiter's budget regardless, so a derived identifier PostgreSQL rejected would
-/// still let every assertion here pass. The explicit `PgListener` below is what
-/// pins the claim: it `LISTEN`s on exactly the identifier the crate derives, and
-/// then requires the completion `NOTIFY` to arrive on it, with no fallback to hide
-/// behind. The end-to-end wait is kept beside it because it covers the rest of the
-/// path.
+/// `enqueue_and_wait` alone does *not* establish that. `QueueNotifyListener::ensure_running` never fails — a refused
+/// `LISTEN` only sets the health watch and logs — and `JobHandle::wait` has a polling fallback that resolves inside the
+/// waiter's budget regardless, so a derived identifier PostgreSQL rejected would still let every assertion here pass.
+/// The explicit `PgListener` below is what pins the claim: it `LISTEN`s on exactly the identifier the crate derives,
+/// and then requires the completion `NOTIFY` to arrive on it, with no fallback to hide behind. The end-to-end wait is
+/// kept beside it because it covers the rest of the path.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_hostile_queue_names_survive_the_listen_notify_path(pool: PgPool) {
     // Plus one name long enough to be *truncated*. `channel_name` cuts to 46 bytes
@@ -1314,25 +1313,15 @@ async fn test_a_blocked_resolver_leaves_its_worker_claiming(pool: PgPool) {
         assert_eq!(held.iter().map(|job| job.id).collect::<Vec<_>>(), [stuck_id]);
 
         let row_lock = hold_row_lock(db.queue.pool(), stuck_id).await;
+        // Counted rather than caught in the act: past its first try, the resolver holds its lock for milliseconds.
+        let mut stats = Stats::new(&db.database).await;
+        let passes = stats.since_now("WITH owned AS MATERIALIZED%").await;
         pgqueue::__test_support::drop_armed_dequeue_claim_guard(
             &db.queue,
             worker_id,
             &[(held[0].id, held[0].attempts, held[0].started_at)],
         );
-        crate::wait_until(
-            Duration::from_secs(5),
-            Duration::from_millis(10),
-            "the resolver never took its exclusive resolution lock",
-            || async {
-                !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock_shared($1, hashtext($2))")
-                    .bind(pgqueue::__test_support::claim_resolution_lock_key(&db.database))
-                    .bind(worker_id.to_string())
-                    .fetch_one(db.queue.pool())
-                    .await
-                    .unwrap()
-            },
-        )
-        .await;
+        stats.wait_for_calls(&passes, 1, "the resolver never passed over the locked row").await;
 
         let next = db.queue.enqueue_raw(new_job("unacked_locked_row", |_| {})).await.unwrap().job_id();
         let claimed = crate::wait_for_some(
@@ -1540,13 +1529,13 @@ async fn test_the_queues_idle_transaction_timeout_bounds(pool: PgPool) {
     {
         let db = TestDb::new(crate::pool_with_max(&pool, 1).await).await;
         let worker_id = uuid::Uuid::now_v7();
-        db.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(30)).await.unwrap();
-        let creation = crate::idle_bounds_seen(&pool).await;
-        assert_eq!(creation[0], ("UPDATE workers".to_owned(), "0".to_owned()));
-        assert!(creation[1..].iter().any(|(writer, _)| writer == "INSERT workers"));
-        assert!(creation[1..].iter().all(|(_, setting)| setting == crate::QUEUE_TRANSACTION_IDLE_BOUND));
-        db.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(30)).await.unwrap();
-        assert_eq!(crate::idle_bounds_seen(&pool).await, [("UPDATE workers".to_owned(), "0".to_owned())]);
+        for heartbeat in [
+            "a consumer's first heartbeat",
+            "a consumer's later heartbeat",
+        ] {
+            db.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(30)).await.unwrap();
+            assert_idle_bounded(&pool, heartbeat).await;
+        }
 
         let keyless = db.queue.enqueue_raw(new_job("idle_bound", |_| {})).await.unwrap().job_id();
         let seen = crate::idle_bounds_seen(&pool).await;
@@ -1588,7 +1577,7 @@ async fn test_the_queues_idle_transaction_timeout_bounds(pool: PgPool) {
         assert_idle_bounded(&pool, "a lease write held to a deadline").await;
 
         assert!(db.queue.abort_job(keyless, "terminal").await.unwrap());
-        crate::idle_bounds_seen(&pool).await;
+        assert_idle_bounded(&pool, "an abort").await;
         assert!(db.queue.retry_job(keyless, "again").await.unwrap());
         assert_idle_bounded(&pool, "a manual retry").await;
 

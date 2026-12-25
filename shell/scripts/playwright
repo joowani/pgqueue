@@ -6,8 +6,9 @@
 #
 # The script's default export receives { page, context, browser, origin, args } and runs with the page at the
 # dashboard's origin: http://localhost:8080, where the dashboard example serves, unless PLAYWRIGHT_ORIGIN names another.
-# Paths in the script resolve from the repository root. Chrome runs headed, but in the background: on macOS, the app
-# that was in front gets the focus back once Chrome opens. Set PLAYWRIGHT_SIZE=WIDTHxHEIGHT to change the viewport,
+# Paths in the script resolve from the repository root. Chrome runs headed, but does not take the focus on macOS: its
+# windows open behind those of the other apps, so click Chrome in the Dock to watch. Only a window that a page opens by
+# itself comes to the front, and the dashboard opens none. Set PLAYWRIGHT_SIZE=WIDTHxHEIGHT to change the viewport,
 # 1440x900 by default, and PLAYWRIGHT_ARGS to pass Chrome more flags, separated by spaces. The Playwright version
 # shell/playwright/package.json pins is installed on first use and whenever its lockfile changes; it drives the
 # installed Chrome, so no browser is downloaded.
@@ -37,16 +38,10 @@ if [[ ! -f $stamp || shell/playwright/pnpm-lock.yaml -nt $stamp ]]; then
     touch "$stamp"
 fi
 
-front_app=''
-if [[ $(uname) == Darwin ]]; then
-    front_app="$(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' \
-        2> /dev/null || true)"
-fi
-
 # Node resolves `playwright` from shell/playwright, where it is the one dependency.
 cd shell/playwright
-SCRIPT="$script" FRONT_APP="$front_app" REPO_ROOT="${PWD%/shell/playwright}" exec node --input-type=module - "$@" <<'JS'
-import { execFile } from 'node:child_process';
+SCRIPT="$script" REPO_ROOT="${PWD%/shell/playwright}" exec node --input-type=module - "$@" <<'JS'
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 
@@ -56,11 +51,11 @@ process.chdir(process.env.REPO_ROOT);
 
 const extra = (process.env.PLAYWRIGHT_ARGS ?? '').split(' ').filter((arg) => arg !== '');
 const args = [`--window-size=${width},${height}`, ...extra];
-const browser = await chromium.launch({ channel: 'chrome', headless: false, args });
-if (process.env.FRONT_APP) {
-  const app = process.env.FRONT_APP.replaceAll('"', '\\"');
-  execFile('osascript', ['-e', `tell application "${app}" to activate`], () => {});
-}
+const chrome =
+  process.platform === 'darwin'
+    ? { executablePath: resolve('shell/playwright/chrome-in-background.mjs') }
+    : { channel: 'chrome' };
+const browser = await chromium.launch({ ...chrome, headless: false, args });
 try {
   const context = await browser.newContext({ viewport: { width, height } });
   const page = await context.newPage();

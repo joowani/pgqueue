@@ -12,11 +12,7 @@
 //! `sqlx::migrate!()` read `create-schemas` and `table-name` from it at expansion time, and naming any
 //! `rerun-if-changed` at all replaces cargo's default "rerun on any change in the package", so leaving it
 //! untracked left a warm tree using the *old* history table.
-//!
-//! The dashboard's assets are the same input a third time: `include_dir!`, without its nightly-only tracking, expands
-//! to one `include_bytes!` per file, so an added or removed asset left a warm tree serving the old set.
 fn main() {
     println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=sqlx.toml");
-    println!("cargo:rerun-if-changed=dashboard");
 }

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::cron_test::{set_cron_due, wait_for_schedule};
 use crate::{
-    EnqueueResultTestExt, HandlerGate, QUEUE_SIGNALS_STATEMENT, QueueProtocolTestExt, Stats, TestDb, hold_row_lock,
-    lock_waiters, new_job, stop_run, test_timers, wait_for_some, wait_for_worker_intake_closed, wait_until,
+    EnqueueResultTestExt, HandlerGate, QueueProtocolTestExt, TestDb, hold_row_lock, lock_waiters, new_job, stop_run,
+    test_timers, wait_for_some, wait_for_worker_intake_closed, wait_until,
 };
 use axum::Router;
 use axum::body::Body;
@@ -218,8 +218,8 @@ async fn test_dashboard_config_validation_and_startup_warnings(pool: PgPool) {
     let unprotected = dashboard([db.queue.clone()]).router().unwrap();
     assert_eq!(get_json(&unprotected, "/api/queues").await.0, StatusCode::OK);
 
-    // 4. Refuses a short initial password.
-    match dashboard([db.queue.clone()]).basic_auth("admin", "short").router() {
+    // 4. Refuses an initial password that is one character short.
+    match dashboard([db.queue.clone()]).basic_auth("admin", "s3cretp").router() {
         Err(Error::Config(message)) => assert!(message.contains("at least 8 characters"), "{message}"),
         Err(error) => panic!("unexpected error: {error}"),
         Ok(_) => panic!("a short dashboard password built a router"),
@@ -807,6 +807,28 @@ async fn test_dashboard_jobs_listing_pagination_and_query_validation(pool: PgPoo
             assert_eq!(get_json(&router, bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
         }
 
+        // What axum itself refuses is answered like the API's other errors, in the JSON the page reads.
+        for (method, path) in [
+            ("GET", "/api/queues/%FF/jobs"),
+            ("GET", "/api/queues/%FF/workers"),
+            ("GET", "/api/queues/%FF/job-names"),
+            ("GET", "/api/queues/listing_filter/jobs/not-an-id"),
+            ("GET", "/api/queues/listing_filter/workers/not-an-id"),
+            ("POST", "/api/queues/listing_filter/jobs/not-an-id/retry"),
+            ("POST", "/api/queues/listing_filter/jobs/not-an-id/abort"),
+        ] {
+            let refusal = (StatusCode::BAD_REQUEST, json!({"error": "This address has an invalid queue name or ID."}));
+            assert_eq!(request(&router, method, path, None).await, refusal, "{method} {path}");
+        }
+        for path in [
+            "/api/queues/listing_filter/jobs?limit=ten",
+            "/api/queues/listing_filter/workers?limit=ten",
+            "/api/queues/listing_filter/job-names?limit=1",
+        ] {
+            let refusal = (StatusCode::BAD_REQUEST, json!({"error": "invalid query parameter"}));
+            assert_eq!(get_json(&router, path).await, refusal, "{path}");
+        }
+
         // Overlong job names and prefixes (255 ok, 256 refused before query).
         let longest = "n".repeat(255);
         let overlong = "n".repeat(256);
@@ -954,12 +976,18 @@ async fn test_dashboard_body_shaping_truncation_and_unparseable_json(pool: PgPoo
     {
         let db = TestDb::with(pool.clone(), |b| b.name("body_shape")).await;
         let id = db.queue.enqueue_raw(new_job("body-shape", |_| {})).await.unwrap().unwrap();
+        sqlx::query("UPDATE pgqueue.jobs SET attempts = 2, refunds = 2, max_attempts = 3 WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let router = dashboard([db.queue.clone()]).router().unwrap();
 
         let (status, body) = get_json(&router, "/api/queues/body_shape/jobs").await;
         assert_eq!(status, StatusCode::OK);
         let summary = body["jobs"][0].as_object().unwrap();
         assert_eq!(summary["id"], id.to_string());
+        assert_eq!(summary["refunds"], 2, "the page takes the claims given back off the attempts it shows");
         for field in ["payload", "result", "error", "meta"] {
             assert!(!summary.contains_key(field), "list summary unexpectedly included {field}");
         }
@@ -1142,6 +1170,22 @@ async fn test_dashboard_body_shaping_truncation_and_unparseable_json(pool: PgPoo
         assert_eq!(body["job"]["payload_truncated"], json!(false));
         assert_eq!(body["job"]["payload_unparsed"], json!(true), "the page must not print it as a stored string");
         assert_eq!(body["job"]["meta_unparsed"], json!(false));
+
+        sqlx::query(
+            "INSERT INTO pgqueue.workers (id, queue, stats, metadata, expires_at)
+             VALUES ($1, 'unreadable', $2::jsonb, '{}', now() + interval '60 seconds')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, body) = get_json(&router, "/api/queues/unreadable/workers").await;
+        assert_eq!(status, StatusCode::OK);
+        let worker = &body["workers"][0];
+        assert_eq!(worker["stats"], json!(stored));
+        assert_eq!(worker["stats_unparsed"], json!(true), "the page must not show it as never reported");
+        assert_eq!(worker["metadata_unparsed"], json!(false));
     }
 
     // 6. Bodies go out exactly as PostgreSQL printed them. Compared as text, since the tests' own `serde_json` keeps
@@ -1425,8 +1469,8 @@ async fn test_dashboard_authentication_sessions_cookies_and_csrf_guards(pool: Pg
         let response = dashboard_change_password(&router, &cookie, "s3cretpw", "newsecret").await;
         assert_eq!(response.status(), StatusCode::OK);
         let rotated_max_age = cookie_max_age(&response);
-        assert!(rotated_max_age < issued_max_age, "issued {issued_max_age}, rotated {rotated_max_age}");
-        assert!(rotated_max_age + 60 >= issued_max_age, "issued {issued_max_age}, rotated {rotated_max_age}");
+        let remaining = issued_max_age - 60..=issued_max_age;
+        assert!(remaining.contains(&rotated_max_age), "issued {issued_max_age}, rotated {rotated_max_age}");
         let rotated_cookie = session_cookie(&response);
         assert_ne!(rotated_cookie, cookie);
 
@@ -1923,9 +1967,9 @@ async fn test_standalone_dashboard_server_lifecycle_limits_and_per_client_thrott
     }
 
     // 6. Dual-stack per-client login throttling charges each guess to the peer that made it.
-    if dual_stack_loopback_available().await.is_some() {
+    if let Some(port) = dual_stack_port().await {
         let served =
-            dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").secure_cookies(false).serve_on("::", 0);
+            dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").secure_cookies(false).serve_on("::", port);
         let (bound, shutdown, server) = run_dashboard(served).await;
         let attacker = SocketAddr::from(([127, 0, 0, 1], bound.port()));
         let operator = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], bound.port()));
@@ -2997,31 +3041,54 @@ async fn test_health_probe_round_outlives_the_request_that_started_it(pool: PgPo
     lock.rollback().await.unwrap();
 }
 
-/// The fan-out returns on the first failing queue, and dropping a bare
-/// `JoinHandle` *detaches* its task rather than cancelling it.
+/// Each queue may have a database of its own. One that was down or slow took the whole overview with it, and with that
+/// the only links to the other queues.
 #[sqlx::test(migrations = "./migrations")]
-async fn test_a_failed_queue_signal_cancels_the_siblings_still_waiting(pool: PgPool) {
-    let db = TestDb::new(crate::pool_with_max(&pool, 1).await).await;
-    let mut stats = Stats::new(&db.database).await;
-    let doomed_pool = crate::pool_with_max(&pool, 1).await;
-    let doomed = Queue::builder("postgres://unused").pool(doomed_pool.clone()).name("doomed").connect().await.unwrap();
-    doomed_pool.close().await;
+async fn test_a_queue_that_cannot_report_does_not_hide_the_others(pool: PgPool) {
+    const ROUND_WAIT: Duration = Duration::from_millis(500);
+    let db = TestDb::new(pool.clone()).await;
+    let connect = async |name: &str| {
+        let own_pool = crate::pool_with_max(&pool, 1).await;
+        let queue = Queue::builder("postgres://unused").pool(own_pool.clone()).name(name).connect().await.unwrap();
+        (queue, own_pool)
+    };
+    let (down, down_pool) = connect("down").await;
+    down_pool.close().await;
+    let mut queues = vec![down.clone(), db.queue.clone()];
+    let mut held = Vec::new();
+    for name in ["busy-1", "busy-2", "busy-3"] {
+        let (busy, busy_pool) = connect(name).await;
+        held.push(busy_pool.acquire().await.unwrap());
+        queues.push(busy);
+    }
 
-    let held = db.queue.pool().acquire().await.unwrap();
-    let signals = stats.since_now(QUEUE_SIGNALS_STATEMENT).await;
-
-    let router = dashboard([doomed, db.queue.clone()]).router().unwrap();
-    let (status, _) = get_json(&router, "/api/queues").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let router =
+        pgqueue::__test_support::dashboard_round_wait_timeout_override(dashboard(queues), ROUND_WAIT).router().unwrap();
+    let (recorded, recording) = crate::RecordedEvents::start("message");
+    let started = std::time::Instant::now();
+    let (status, body) = get_json(&router, "/api/queues").await;
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::OK);
+    // One wait for all of them, not one after another.
+    assert!(took < ROUND_WAIT * 3, "three queues that did not answer held the overview up for {took:?}");
+    let failed = "Something went wrong on the dashboard server. Its log has the details.";
+    assert_eq!(body["queues"][0], json!({ "name": "down", "error": failed }));
+    assert_eq!(recorded.matching("dashboard api error").len(), 1, "the log has no details");
+    drop(recording);
+    assert_eq!((&body["queues"][1]["name"], &body["queues"][1]["execution"]), (&json!("default"), &json!("idle")));
+    for (index, name) in [(2, "busy-1"), (3, "busy-2"), (4, "busy-3")] {
+        assert_eq!(body["queues"][index], json!({ "name": name, "error": "The database took too long to answer." }));
+    }
 
     drop(held);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        stats.delta(&signals).await,
-        0,
-        "a round that has already answered must not go on spending the \
-         worker's pool on the queues it never reported"
-    );
+    wait_until(Duration::from_secs(5), Duration::from_millis(20), "the busy queues never reported", || async {
+        let (_, body) = get_json(&router, "/api/queues").await;
+        (2..5).all(|index| body["queues"][index]["execution"] == "idle")
+    })
+    .await;
+
+    let (status, body) = get_json(&dashboard([down]).router().unwrap(), "/api/queues").await;
+    assert_eq!((status, body), (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": failed })));
 }
 
 /// Wedged probes, overview polls, listing reads, and `/health` outside the
@@ -3085,7 +3152,7 @@ async fn test_wedged_probes_reads_and_overview_handle_table_locks_cleanly(pool: 
     assert_eq!(health_res.expect("/health parked on the round").0, StatusCode::SERVICE_UNAVAILABLE);
     let (overview_status, overview_body) = overview_res.expect("/api/queues parked on the round");
     assert_eq!(overview_status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(overview_body["error"], "The database took too long to report on the queues.");
+    assert_eq!(overview_body["error"], "The database took too long to answer.");
     assert_eq!(read_res.expect("read waited indefinitely").0, StatusCode::SERVICE_UNAVAILABLE);
 
     let limited_health = limited_health.expect("/health queued behind the request limiter");
@@ -3212,13 +3279,13 @@ async fn test_dashboard_cross_site_origin_and_allowed_hosts_guards(pool: PgPool)
             );
         }
         assert_eq!(dashboard_login(&router, "s3cretpw").await.status(), StatusCode::SEE_OTHER);
-        let refused = dashboard_login_from_site(&router, None, "same-site", "s3cretpw").await;
+        let refused = dashboard_login_from_site(&router, None, "same-site", "s3cretpw&next=/queues/default").await;
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-        assert!(
-            String::from_utf8(axum::body::to_bytes(refused.into_body(), usize::MAX).await.unwrap().to_vec())
-                .unwrap()
-                .contains("Cross-site login posts are refused.")
-        );
+        let form = axum::body::to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        let form = std::str::from_utf8(&form).unwrap();
+        assert!(form.contains("Cross-site login posts are refused."));
+        // Signing in again from the form still opens the page asked for.
+        assert!(form.contains(r#"name="next" value="/queues/default""#), "{form}");
     }
 
     // 3. Origin fallback without Fetch Metadata; `Sec-Fetch-Site: same-origin` stays authoritative.
@@ -3512,15 +3579,21 @@ async fn test_dashboard_authentication_throttling_and_trusted_proxy_hops(pool: P
         assert!(compared <= 32, "{compared} compared, {refused} refused");
     }
 
-    // 3. Password change throttles guessing and refuses oversized JSON bodies with 413.
+    // 3. Password change throttles guessing. It and the sign-in form refuse oversized bodies with a 413 people can
+    // read.
     {
         let router = dashboard([db.queue.clone()]).basic_auth("admin", "s3cretpw").router().unwrap();
         let cookie = login_cookie(&router).await;
         let oversized = "x".repeat(8 * 1024);
-        assert_eq!(
-            dashboard_change_password(&router, &cookie, "s3cretpw", &oversized).await.status(),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
+        let change = dashboard_change_password(&router, &cookie, "s3cretpw", &oversized).await;
+        assert_eq!(change.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let answer = axum::body::to_bytes(change.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&answer).unwrap(), json!({ "error": "The password is too long." }));
+        let sign_in = send_login(&router, login_request(), &oversized).await;
+        assert_eq!(sign_in.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let page = axum::body::to_bytes(sign_in.into_body(), usize::MAX).await.unwrap();
+        let page = String::from_utf8_lossy(&page);
+        assert!(page.contains("Invalid username or password.") && page.contains("<form"), "{page}");
         let mut refused = 0;
         for attempt in 0..40 {
             let response = dashboard_change_password(&router, &cookie, &format!("wrong-{attempt}"), "newsecret").await;
@@ -3676,15 +3749,19 @@ async fn http_login(address: SocketAddr, password: &str) -> String {
     .await
 }
 
-/// `Some(())` when a listener bound to `::` accepts an IPv4 loopback connection,
-/// which is how one process is reached from two peer addresses.
-async fn dual_stack_loopback_available() -> Option<()> {
-    let listener = tokio::net::TcpListener::bind("[::]:0").await.ok()?;
-    let port = listener.local_addr().ok()?.port();
-    let connect = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)));
-    tokio::time::timeout(Duration::from_secs(2), connect).await.ok()?.ok()?;
-    listener.accept().await.ok()?;
-    Some(())
+/// A port on which a listener bound to `::` accepts IPv4 loopback connections too, which is how one process is reached
+/// from two peer addresses. `None` on a host without such listeners.
+async fn dual_stack_port() -> Option<u16> {
+    loop {
+        let listener = tokio::net::TcpListener::bind("[::]:0").await.ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let connect = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)));
+        let _client = tokio::time::timeout(Duration::from_secs(2), connect).await.ok()?.ok()?;
+        // Another program can listen on this port of 127.0.0.1 alone, and then it gets the connection.
+        if let Ok(accepted) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await {
+            return accepted.is_ok().then_some(port);
+        }
+    }
 }
 
 async fn dashboard_login_with_origin(

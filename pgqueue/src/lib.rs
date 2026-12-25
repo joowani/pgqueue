@@ -149,9 +149,10 @@ pub use worker::{
 /// when a shutdown gives up waiting on it, keeps running beside the next occurrence, as can an attempt whose worker's
 /// lease stalled (see [`WorkerTimers::worker_info`](crate::WorkerTimers::worker_info)).
 ///
-/// Like [`macro@job`], the annotated function must be a free function at module or block scope,
-/// `#[expect(...)]` on it behaves as `#[allow(...)]`, and a `#[deprecated]` one needs
-/// `deny(deprecated)` rather than an enclosing `forbid(deprecated)`.
+/// As with [`macro@job`], the package must itself depend on `pgqueue`, and on one version of it only. The
+/// annotated function must be a free function at module or block scope. `#[expect(...)]` on it behaves as
+/// `#[allow(...)]`, and a `#[deprecated]` one needs `deny(deprecated)` rather than an enclosing
+/// `forbid(deprecated)`.
 ///
 /// Every attribute [`macro@job`] accepts is accepted here too, plus:
 ///
@@ -223,6 +224,23 @@ pub use pgqueue_macros::cron;
 /// its kind and message instead, so an `Aborted` one returned during a shutdown gives the attempt back rather than
 /// failing it, and a `Decode` or `Extract` one fails the job for good, however many attempts it has left. A handler
 /// returning anything else fails to compile with an error naming the trait that encodes this, `IntoJobResult`.
+///
+/// The payload, the result and [`meta`](JobBuilder::meta) of a job may each take up to 1 MiB of JSON, nested at most
+/// 127 levels deep and without NUL characters. Keep larger data elsewhere, and put a reference to it in the job.
+/// Enqueuing a job that breaks these limits returns [`Error::Config`], which refuses a batch as a whole. A result that
+/// breaks them fails the job for good, after its handler has run.
+///
+/// Payloads and results are stored as `jsonb`. A NaN or infinite float, which JSON cannot represent, is refused rather
+/// than stored as `null`, and `-0.0` reads back as `0.0`. If any crate in the build enables serde_json's
+/// `arbitrary_precision` feature, serde_json cannot read back every float held in a `#[serde(tag = "...")]` or
+/// `#[serde(untagged)]` enum or in a `#[serde(flatten)]` field: one closer to zero than `1e-5`, or too large for a
+/// 64-bit integer, is stored but then fails to decode, which fails the job for good or, in a result, whoever waits for
+/// it. In such a build, send such a float as a string.
+///
+/// The package that uses this macro must itself depend on `pgqueue`, under any name, and on one version of it only: the
+/// expansion refers to the crate by the name that package's `Cargo.toml` gives it. The macro does not compile through
+/// another crate's re-export, and with two versions a job can belong to the one its worker does not come from. To use
+/// two, give each a package of its own.
 ///
 /// The annotated function must be a free function at module or block scope: the expansion writes a
 /// struct and three `impl` blocks beside it, none of which is legal inside another `impl` or a
@@ -549,6 +567,12 @@ pub mod __test_support {
         builder.with_lost_claims_timeout(timeout)
     }
 
+    /// Shortens how long a cron scheduling pass may take, and for how long a burst waits for a lock that a cron needs,
+    /// so a test need not wait the shipped minute for either to end.
+    pub fn worker_cron_pass_timeout(builder: WorkerBuilder, timeout: Duration) -> WorkerBuilder {
+        builder.with_cron_pass_timeout(timeout)
+    }
+
     /// Overrides the worker's shutdown bounds and retry interval for tests.
     pub use crate::worker::WorkerShutdownTimeouts;
 
@@ -628,7 +652,7 @@ pub mod __test_support {
     /// refund and the unhandled delay, as a worker missing the job's handler
     /// does.
     pub async fn requeue_unhandled(queue: &Queue, job: &JobRow) -> Result<bool, Error> {
-        queue.database().requeue_unhandled(job, crate::database::FinalizeMode::Consumer).await
+        queue.database().requeue_unhandled(job, crate::database::FinalizeMode::Consumer { in_doubt: false }).await
     }
 
     /// Raw access to guarded finalization.
@@ -639,24 +663,27 @@ pub mod __test_support {
         result: Option<Value>,
         error: Option<&str>,
     ) -> Result<bool, Error> {
-        queue.database().finish(job, status, result.as_ref(), error, crate::database::FinalizeMode::Consumer).await
+        queue
+            .database()
+            .finish(job, status, result.as_ref(), error, crate::database::FinalizeMode::Consumer { in_doubt: false })
+            .await
     }
 
     /// Raw access to guarded retry.
     pub async fn retry(queue: &Queue, job: &JobRow, error: &str) -> Result<bool, Error> {
-        queue.database().retry(job, error, crate::database::FinalizeMode::Consumer).await
+        queue.database().retry(job, error, crate::database::FinalizeMode::Consumer { in_doubt: false }).await
     }
 
     /// Raw access to the requeue of an attempt the sweeper marked for abort, on
     /// behalf of the worker that still owns it.
     pub async fn retry_swept(queue: &Queue, job: &JobRow) -> Result<bool, Error> {
-        queue.database().retry_swept(job, crate::database::FinalizeMode::Consumer).await
+        queue.database().retry_swept(job, crate::database::FinalizeMode::Consumer { in_doubt: false }).await
     }
 
     /// Raw access to the requeue a worker performs for an attempt it gave up on
     /// at shutdown.
     pub async fn requeue_shutdown(queue: &Queue, job: &JobRow, error: &str) -> Result<bool, Error> {
-        queue.database().requeue_shutdown(job, error, crate::database::FinalizeMode::Consumer).await
+        queue.database().requeue_shutdown(job, error, crate::database::FinalizeMode::Consumer { in_doubt: false }).await
     }
 
     /// One claim as the dequeue commit guard records it: the row's id, the attempt number the claim wrote, and the
@@ -748,9 +775,10 @@ pub mod __test_support {
         queue.database().set_lock_timeouts(worker, waiter);
     }
 
-    /// Shortens the per-operation I/O timeout for unacknowledged-claim recovery on `queue` for tests.
-    pub fn set_recovery_io_timeout(queue: &Queue, timeout: Duration) {
-        queue.database().set_recovery_io_timeout(timeout);
+    /// Shortens how long `queue` waits for an answer before it takes a connection for gone: `timeout` in its claim
+    /// recovery, its waits and its workers' checks of idle connections, and six times that in an application's calls.
+    pub fn set_io_timeout(queue: &Queue, timeout: Duration) {
+        queue.database().set_io_timeout(timeout);
     }
 
     /// Shortens the initial and maximum fallback poll intervals used by [`crate::JobHandle::wait`] for tests.

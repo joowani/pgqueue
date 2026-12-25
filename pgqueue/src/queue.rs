@@ -10,12 +10,13 @@ use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::{PgListener, PgPool, PgPoolOptions};
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::Error;
 #[cfg(feature = "_test")]
 use crate::database::DatabaseEnqueueResult;
-use crate::database::{Database, DatabaseConnectOptions};
+use crate::database::{Database, DatabaseConnectOptions, FinalizeMode, leaves_in_doubt};
 #[cfg(feature = "_test")]
 use crate::job::{EnqueueResult, JobRequest};
 use crate::job::{JobFilter, JobRow, JobStatus, MIN_TIMESTAMPTZ, validate_dedupe_key};
@@ -107,7 +108,10 @@ pub struct QueueStats {
     /// Exhausting the attempts by way of the [`Sweeper`] counts
     /// under [`QueueStats::aborted`] instead — see [`QueueCounts::failed`].
     pub failed: u64,
-    /// Retries scheduled.
+    /// Attempts whose job went back to the queue: those that failed with
+    /// attempts left, those given back at a shutdown, those a custom consumer
+    /// dropped unfinished, and those the [`Sweeper`] recovered. Jobs run again
+    /// with [`Queue::retry_job`] count as well.
     pub retried: u64,
     /// Jobs aborted, including attempts the [`Sweeper`]
     /// recovered with no attempts left.
@@ -241,7 +245,29 @@ pub(crate) struct QueueNotifyListener {
     next_done_key: AtomicU64,
     connected: Arc<AtomicBool>,
     health: watch::Sender<Option<String>>,
-    task: tokio::task::JoinHandle<()>,
+    /// Whether `task` runs, until its [`ListenerExit`] says otherwise.
+    running: Arc<AtomicBool>,
+    task: std::sync::Mutex<Option<AbortOnDropHandle<()>>>,
+}
+
+/// Reports that a listener's task has ended. While the queue is in use, only the end of the runtime it was started on
+/// does that, and the subscribers may well be on another one. They were left to polling for good, under a healthy
+/// report.
+struct ListenerExit {
+    connected: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    health: watch::Sender<Option<String>>,
+}
+
+impl Drop for ListenerExit {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::Release);
+        self.health.send_modify(|health| {
+            *health = Some("notification listener stopped with the runtime it ran on".to_string());
+            // Before the watch is unlocked again, so that the health of a listener started from here on comes after.
+            self.running.store(false, Ordering::Release);
+        });
+    }
 }
 
 /// One waiter's registration in [`QueueNotifyListener`]'s completion map.
@@ -349,10 +375,13 @@ fn listener_pool(options: &sqlx::postgres::PgConnectOptions) -> PgPool {
 
 async fn connect_notify_listener(
     pool: &PgPool,
+    queries: &PgPool,
     notify_channel: &str,
     done_channel: &str,
     timeout: Duration,
 ) -> Result<PgListener, sqlx::Error> {
+    // An application that rotates its credentials gives them to the pool it knows.
+    pool.set_connect_options((*queries.connect_options()).clone());
     let mut listener = PgListener::connect_with(pool).await?;
     // Pool acquisition has its own deadline, but LISTEN runs after it. A connection lost during subscription must
     // reach the reconnect loop too, instead of waiting forever before the idle-session probe can start.
@@ -367,39 +396,66 @@ async fn connect_notify_listener(
 }
 
 impl QueueNotifyListener {
+    pub(crate) fn new() -> Self {
+        Self {
+            wakeup: broadcast::Sender::new(16),
+            done: Arc::default(),
+            next_done_key: AtomicU64::new(0),
+            connected: Arc::default(),
+            health: watch::Sender::new(None),
+            running: Arc::default(),
+            task: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Starts the listener on the current runtime, unless it runs already. [`Database::notify_listener`] asks for that
+    /// each time the listener is needed, so one that ended with its runtime comes back.
+    ///
     /// Never fails: a listener that cannot connect yet starts disconnected and
     /// heals through the same reconnect loop that covers a listener lost later.
     /// Starting it any other way would make a momentary refusal — the dedicated
     /// LISTEN connection lives outside the query pool, so it can be refused
     /// while the pool is perfectly usable — permanent for this queue handle.
-    pub(crate) fn start(database: &Database) -> Self {
+    pub(crate) fn ensure_running(&self, database: &Database) {
+        if self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let mut task = self.task.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Made before the task, whose runtime may drop it without ever polling it.
+        let exit = ListenerExit {
+            connected: Arc::clone(&self.connected),
+            running: Arc::clone(&self.running),
+            health: self.health.clone(),
+        };
         // LISTEN is held for this queue handle's lifetime. Keep it outside the
         // query pool so independently constructed queues cannot reserve every
         // slot of a shared pool. Lazy so construction cannot fail on a refused
         // connection.
-        let connect_options = (*database.pool().connect_options()).clone();
-        let pool = listener_pool(&connect_options);
+        let queries = database.pool().clone();
+        let pool = listener_pool(&queries.connect_options());
         let probe = database.listener_probe();
         let reconnect = database.listener_reconnect();
         let notify_channel = database.notify_channel().to_string();
         let done_channel = database.done_channel().to_string();
 
-        let (wakeup, _) = broadcast::channel(16);
-        let done: Arc<QueueDoneWaiters> = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let connected = Arc::new(AtomicBool::new(false));
-        let (health, _) = watch::channel(None);
         let queue_name = database.name().to_string();
-        let wakeup_tx = wakeup.clone();
-        let done_tx = Arc::clone(&done);
-        let connected_flag = Arc::clone(&connected);
-        let health_tx = health.clone();
-        let task = tokio::spawn(async move {
+        let wakeup_tx = self.wakeup.clone();
+        let done_tx = Arc::clone(&self.done);
+        let connected_flag = Arc::clone(&self.connected);
+        let health_tx = self.health.clone();
+        *task = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            let _exit = exit;
+            let connect = || connect_notify_listener(&pool, &queries, &notify_channel, &done_channel, probe.timeout);
             // `None` sends the loop straight to its reconnect arm, so the
             // first subscription and every later one share one code path.
-            let mut listener = match connect_notify_listener(&pool, &notify_channel, &done_channel, probe.timeout).await
-            {
+            let mut listener = match connect().await {
                 Ok(listener) => {
                     connected_flag.store(true, Ordering::Release);
+                    // Says so only of a listener that was started again.
+                    health_tx.send_if_modified(|error| error.take().is_some());
                     // As after a reconnect: a job enqueued before the subscription notified nobody, so a fetcher that
                     // polled just before it would leave the job until its next poll.
                     let _ = wakeup_tx.send(());
@@ -420,7 +476,7 @@ impl QueueNotifyListener {
                 // Polling covers the notifications lost while it is rebuilt.
                 let Some(active_listener) = listener.as_mut() else {
                     tokio::time::sleep(reconnect_delay).await;
-                    match connect_notify_listener(&pool, &notify_channel, &done_channel, probe.timeout).await {
+                    match connect().await {
                         Ok(reconnected) => {
                             reconnect_delay = reconnect.initial;
                             listener = Some(reconnected);
@@ -510,9 +566,7 @@ impl QueueNotifyListener {
                     }
                 }
             }
-        });
-
-        Self { wakeup, done, next_done_key: AtomicU64::new(0), connected, health, task }
+        })));
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -546,12 +600,6 @@ impl QueueNotifyListener {
     }
 }
 
-impl Drop for QueueNotifyListener {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 /// A handle to one named queue in the fixed `pgqueue` Postgres schema.
 ///
 /// Cheap to clone (internally an `Arc`); clones share the connection pool and
@@ -561,6 +609,10 @@ impl Drop for QueueNotifyListener {
 /// pooling mode. PGQueue uses a dedicated `LISTEN` session for wakeups and a
 /// session-scoped advisory lock for sweeper leadership. PgBouncer transaction
 /// and statement pooling do not preserve those guarantees and are unsupported.
+///
+/// A call fails once the database has sent nothing for a minute, or for an hour
+/// in the case of [`Queue::purge_queued_jobs`]. For a shorter limit, put
+/// `tokio::time::timeout` around the call.
 #[derive(Clone)]
 pub struct Queue {
     database: Arc<Database>,
@@ -629,6 +681,9 @@ pub struct Attempt {
     row: JobRow,
     runtime: Option<tokio::runtime::Handle>,
     settled: std::sync::atomic::AtomicBool,
+    /// The status that a transition was to leave the row in, for as long as nobody knows whether it did: it is still
+    /// under way, was dropped, or never got its reply.
+    in_doubt: std::sync::Mutex<Option<JobStatus>>,
 }
 
 impl Consumer {
@@ -662,6 +717,7 @@ impl Consumer {
                 row,
                 runtime: runtime.clone(),
                 settled: std::sync::atomic::AtomicBool::new(false),
+                in_doubt: std::sync::Mutex::new(None),
             })
             .collect())
     }
@@ -704,15 +760,36 @@ impl Attempt {
         &self.row
     }
 
+    /// Makes one try at a transition to `status`, and tells it whether the last try at the same one went unanswered, so
+    /// that it can recognize its own outcome (see [`Database::recorded_before`]).
+    async fn transition(
+        &self,
+        status: JobStatus,
+        attempt: impl AsyncFnOnce(FinalizeMode) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let in_doubt = || self.in_doubt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = in_doubt().replace(status);
+        let outcome = attempt(FinalizeMode::Consumer { in_doubt: before == Some(status) }).await;
+        *in_doubt() = match &outcome {
+            Ok(true) => None,
+            Ok(false) if before == Some(status) => None,
+            Err(error) if leaves_in_doubt(error) => Some(status),
+            // Refused, which says nothing about an earlier try at another status.
+            Ok(false) | Err(_) => before,
+        };
+        outcome
+    }
+
     /// Moves this attempt to a terminal state if it still owns the row.
     ///
     /// The capability is borrowed so callers can retry after a transient
     /// infrastructure error or apply a fallback after a refused transition.
+    /// A try that failed, or was dropped, before the database answered may
+    /// have been recorded. The same call then answers `true`.
     pub async fn finish(&self, status: JobStatus, result: Option<Value>, error: Option<&str>) -> Result<bool, Error> {
+        let database = &self.queue.database;
         let finished = self
-            .queue
-            .database
-            .finish(&self.row, status, result.as_ref(), error, crate::database::FinalizeMode::Consumer)
+            .transition(status, async |mode| database.finish(&self.row, status, result.as_ref(), error, mode).await)
             .await?;
         // A refused abort settles it too: finishing as aborted accepts every row this attempt still owns, so the
         // refusal means the row has moved on, and the drop recovery could only find the same.
@@ -731,10 +808,13 @@ impl Attempt {
     /// acknowledgment is [`Attempt::finish`] as aborted.
     ///
     /// The capability is borrowed so callers can retry after a transient
-    /// infrastructure error, finish an exhausted final attempt as failed, or
-    /// acknowledge an abort that landed mid-attempt by finishing as aborted.
+    /// infrastructure error, as with [`Attempt::finish`], finish an exhausted
+    /// final attempt as failed, or acknowledge an abort that landed mid-attempt
+    /// by finishing as aborted.
     pub async fn retry(&self, error: &str) -> Result<bool, Error> {
-        let retried = self.queue.database.retry(&self.row, error, crate::database::FinalizeMode::Consumer).await?;
+        let database = &self.queue.database;
+        let retried =
+            self.transition(JobStatus::Queued, async |mode| database.retry(&self.row, error, mode).await).await?;
         if retried {
             self.settled.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -816,6 +896,14 @@ impl QueueBuilder {
     /// PgBouncer also refuses a startup parameter that sqlx sends by default, so
     /// build such a pool from options with `extra_float_digits(None)`, as a
     /// queue connected from a URL does.
+    ///
+    /// A failover can leave idle connections that never answer again. sqlx tests
+    /// an idle connection before handing it out, but waits for the answer until
+    /// the pool's `acquire_timeout` (30 seconds by default) fails the operation. A
+    /// queue connected from a URL gives up on such a connection after 10 seconds
+    /// and opens another. For the same here, build the pool with
+    /// `test_before_acquire(false)` and a `before_acquire` hook that pings the
+    /// connection under a timeout and returns `Ok(false)` if it runs out.
     pub fn pool(mut self, pool: PgPool) -> Self {
         self.pool = Some(pool);
         self
@@ -963,9 +1051,10 @@ impl QueueBuilder {
     /// while it does not exist yet, plus ownership of what the migrations alter.
     /// A migration a role without it cannot apply fails rather than being
     /// recorded half done. A deployment with a restricted application role can
-    /// run the published `pgqueue-migrate` command with the schema owner before
-    /// starting the application. Migration history does not detect or repair tables, indexes,
-    /// or other objects changed manually after a migration ran.
+    /// run the published `pgqueue-migrate` command before starting the
+    /// application, with the schema owner's connection URL in `DATABASE_URL`.
+    /// Migration history does not detect or repair tables, indexes, or other
+    /// objects changed manually after a migration ran.
     ///
     /// # Durability
     ///
@@ -1097,10 +1186,11 @@ impl Queue {
     /// with the row it guarded, so the lock still covers exactly the decision
     /// it was taken for.
     ///
-    /// PostgreSQL's default `READ COMMITTED` isolation is required to observe a
-    /// dedupe-key owner that commits while this call waits for its lock. At
-    /// `REPEATABLE READ` or `SERIALIZABLE`, retry the whole transaction if such
-    /// a concurrent owner is outside the caller's snapshot.
+    /// Publish keyed jobs at PostgreSQL's default `READ COMMITTED` isolation. At `REPEATABLE READ` or `SERIALIZABLE`,
+    /// this call sees the key as it was when the transaction took its snapshot. It fails with `40001` if another
+    /// transaction has published the key since, and the whole transaction then has to be retried. And if the job that
+    /// held the key has finished since, that job still counts as live: the call returns
+    /// [`EnqueueResult::Deduplicated`], and nothing is published.
     #[cfg(feature = "_test")]
     pub async fn enqueue_raw_in(
         &self,
@@ -1119,6 +1209,10 @@ impl Queue {
     /// the next sweep so result waiters can resolve the aborted result.
     /// Returns `false` if the job wasn't queued or running (it is terminal,
     /// missing, or an abort is already pending).
+    ///
+    /// After an `Err`, the abort may have been requested all the same, since
+    /// the database's answer can be lost with its connection. The same call
+    /// then returns `false`, and [`Queue::fetch_job`] shows the job's status.
     pub async fn abort_job(&self, job_id: Uuid, reason: &str) -> Result<bool, Error> {
         self.database.abort(job_id, reason).await
     }
@@ -1134,6 +1228,10 @@ impl Queue {
     /// observes it as a missing job. Scheduled jobs are queued jobs and are
     /// purged too; running attempts are never touched, and a row a claim is
     /// locking at that instant is skipped rather than waited for.
+    ///
+    /// The database has an hour to answer. For a shorter limit, put
+    /// `tokio::time::timeout` around the call: a purge that is dropped before
+    /// it commits deletes nothing.
     pub async fn purge_queued_jobs(&self, name: Option<&str>, limit: u32) -> Result<u64, Error> {
         validate_name_filter(name)?;
         self.database.purge_queued_jobs(name, limit).await
@@ -1145,6 +1243,10 @@ impl Queue {
     /// retry. A terminal occurrence can be retried once; returns `false`
     /// if it is not terminal, was already retried, or its dedupe key already
     /// belongs to a live occurrence.
+    ///
+    /// After an `Err`, the fresh occurrence may exist all the same, since the
+    /// database's answer can be lost with its connection. The same call then
+    /// returns `false`, and the terminal row's [`JobRow::retried_at`] is set.
     ///
     /// A cron occurrence is retried *without* the schedule's dedupe key — carrying it would
     /// collide with the schedule loop's next occurrence and refuse the retry — so the rerun is a
@@ -1169,7 +1271,8 @@ impl Queue {
     /// Unlike [`Queue::retry_job`], this exposes the new occurrence's ID, so
     /// callers can fetch it with [`Queue::fetch_job`] or abort it with
     /// [`Queue::abort_job`]. Returns `None` under the same conditions that
-    /// make `retry_job` return `false`.
+    /// make `retry_job` return `false`, after a lost answer included. The new
+    /// occurrence is then among [`Queue::jobs_page`]'s.
     ///
     /// The rerun cannot be waited on, though: [`JobHandle::wait`] needs a
     /// [`JobHandle`], which only the enqueue methods create, and handles held
@@ -1340,16 +1443,7 @@ mod listener_tests {
 
     #[tokio::test]
     async fn test_dropping_waiters_preserves_other_registrations_for_the_same_job() {
-        let (wakeup, _) = broadcast::channel(16);
-        let (health, _) = watch::channel(None);
-        let listener = QueueNotifyListener {
-            wakeup,
-            done: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            connected: Arc::new(AtomicBool::new(false)),
-            health,
-            next_done_key: AtomicU64::new(0),
-            task: tokio::spawn(std::future::pending()),
-        };
+        let listener = QueueNotifyListener::new();
         let id = Uuid::now_v7();
         let mut keep = listener.subscribe_done(id);
         let others = (0..1024).map(|_| listener.subscribe_done(id)).collect::<Vec<_>>();

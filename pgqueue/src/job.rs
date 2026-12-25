@@ -2021,7 +2021,10 @@ pub(crate) fn validate_dedupe_key(key: &str) -> Result<(), Error> {
 /// stores numbers as `numeric`, which has no signed zero, so the sign is lost in
 /// PostgreSQL rather than here. A handler that distinguishes the two — reading
 /// a sign bit to recover a direction, say — must encode that distinction some
-/// other way. Everything else about the value survives bit for bit.
+/// other way. Everything else about the value survives bit for bit, but not
+/// always readably: `jsonb` prints `1e-7` without its exponent, and in a build
+/// with `arbitrary_precision` serde_json cannot decode that inside a tagged,
+/// untagged or flattened type. [`macro@crate::job`] documents the limit.
 pub(crate) fn encode_json<T: Serialize>(value: &T) -> Result<Value, serde_json::Error> {
     serde_json::to_value(CheckedJson(value))
 }
@@ -2768,6 +2771,9 @@ impl<J: JobType> JobBuilder<J> {
     /// Dedupe identity: at most one live (non-terminal) job per
     /// `(queue, dedupe_key)`. Enqueueing a duplicate returns
     /// `Ok(EnqueueResult::Deduplicated(handle))`.
+    ///
+    /// The key may be up to 255 bytes long, without NUL characters. Enqueueing
+    /// a job with any other key returns [`Error::Config`].
     pub fn dedupe_key(mut self, key: impl Into<String>) -> Self {
         self.dedupe_key = Some(key.into());
         self
@@ -2847,7 +2853,8 @@ impl<J: JobType> JobBuilder<J> {
         self
     }
 
-    /// Attaches arbitrary JSON metadata to the row.
+    /// Attaches arbitrary JSON metadata to the row, within the limits that
+    /// [`macro@crate::job`] documents.
     pub fn meta(mut self, meta: Value) -> Self {
         self.meta = meta;
         self
@@ -2971,10 +2978,10 @@ impl Queue {
     /// typed handle to the existing job. It is an error when that row belongs
     /// to a different job type.
     ///
-    /// An `Err` means the publish is *indeterminate*, not that it did not
-    /// happen: a future dropped after the statement reached the server may
-    /// still commit its insert. Retrying on error can therefore publish the job
-    /// twice — pass a [`JobBuilder::dedupe_key`] when the caller retries.
+    /// An `Err` means the publish is *indeterminate*, not that it did not happen: a future dropped after the statement
+    /// reached the server may still commit its insert, and so may one that fails because the database left it
+    /// unanswered for a minute. Retrying on error can therefore publish the job twice — pass a
+    /// [`JobBuilder::dedupe_key`] when the caller retries.
     pub async fn enqueue<J: JobType>(&self, job: JobBuilder<J>) -> Result<EnqueueResult<JobHandle<J>>, Error> {
         let (new_job, delay) = job.into_parts()?;
         let retentions = new_job.config.retentions();
@@ -2982,11 +2989,9 @@ impl Queue {
         typed_enqueue_result::<J>(self, result, retentions)
     }
 
-    /// Enqueues jobs of one type as a batch, with one insert and at most one
-    /// wakeup notification for all of them, where [`Queue::enqueue`] pays for
-    /// a round trip and a notification per job. A batch without dedupe keys is
-    /// one round trip; one with keys runs in a short transaction, which takes
-    /// a few.
+    /// Enqueues jobs of one type as a batch, with one insert and at most one wakeup notification for all of them, where
+    /// [`Queue::enqueue`] pays for a round trip and a notification per job. The batch runs in a short transaction,
+    /// which takes a few round trips.
     ///
     /// Results come back in input order. A job whose dedupe key is held by a live job, or by an earlier job in the same
     /// batch, is reported as [`EnqueueResult::Deduplicated`] with a handle to that holder, exactly as
@@ -3030,7 +3035,7 @@ impl Queue {
     ) -> Result<Vec<EnqueueResult<JobHandle<J>>>, Error> {
         let (batch, _) = collect_batch(jobs)?;
         let retentions = batch.iter().map(|(job, _)| job.config.retentions()).collect::<Vec<_>>();
-        let results = self.database().enqueue_batch_validated_in(transaction, batch).await?;
+        let results = self.database().enqueue_batch_validated_in(transaction, &batch).await?;
         typed_batch_results::<J>(self, results, retentions)
     }
 
@@ -3055,10 +3060,11 @@ impl Queue {
     /// [`Error::Config`] before it locks or inserts anything, and the transaction stays usable. A key the transaction
     /// already holds counts once. Commit a large keyed publish in chunks, or raise `max_locks_per_transaction`.
     ///
-    /// PostgreSQL's default `READ COMMITTED` isolation is required to observe a
-    /// dedupe-key owner that commits while this call waits for its lock. At
-    /// `REPEATABLE READ` or `SERIALIZABLE`, retry the whole transaction if such
-    /// a concurrent owner is outside the caller's snapshot.
+    /// Publish keyed jobs at PostgreSQL's default `READ COMMITTED` isolation. At `REPEATABLE READ` or `SERIALIZABLE`,
+    /// this call sees the key as it was when the transaction took its snapshot. It fails with `40001` if another
+    /// transaction has published the key since, and the whole transaction then has to be retried. And if the job that
+    /// held the key has finished since, that job still counts as live: the call returns
+    /// [`EnqueueResult::Deduplicated`], and nothing is published.
     pub async fn enqueue_in<J: JobType>(
         &self,
         transaction: &mut sqlx::PgTransaction<'_>,
@@ -3289,7 +3295,8 @@ impl<J: JobType> JobHandle<J> {
             // Queued aborts intentionally remain until sweep, so a caller that
             // already aborted may still read that terminal result. Running or
             // deleted rows cannot provide a reliable result.
-            if let Some(outcome) = self.queue.database().job_outcome(self.id, true, deadline).await?
+            let database = self.queue.database();
+            if let Some(outcome) = database.job_outcome(self.id, true, deadline, &mut database.io_timeout()).await?
                 && outcome.status.is_terminal()
             {
                 return resolve(outcome);
@@ -3339,7 +3346,11 @@ impl<J: JobType> JobHandle<J> {
         // backs off: short waits stay snappy while long waits settle at the
         // maximum instead of hammering the pool even though completions arrive
         // push-based.
-        let (initial_poll_interval, max_poll_interval) = self.queue.database().wait_poll_intervals();
+        let database = self.queue.database();
+        let (initial_poll_interval, max_poll_interval) = database.wait_poll_intervals();
+        // For each read's answer. A connection that went silent under one held the wait for as long as it had left,
+        // or for good without a timeout, whatever became of the job.
+        let mut patience = database.io_timeout();
 
         // Read the outcome first. A retained terminal row needs no notification and
         // remains readable even when PostgreSQL has blocked writes to the table.
@@ -3396,7 +3407,7 @@ impl<J: JobType> JobHandle<J> {
                 // outcomes that mean something — a missing job, a failed job, an
                 // expired result — are unaffected.
                 let polled_at = tokio::time::Instant::now();
-                let outcome = match self.queue.database().job_outcome(self.id, true, deadline).await {
+                let outcome = match database.job_outcome(self.id, true, deadline, &mut patience).await {
                     Ok(outcome) => outcome,
                     // Retrying cannot reopen the pool or make an unreadable stored result decodable.
                     Err(
@@ -3429,7 +3440,7 @@ impl<J: JobType> JobHandle<J> {
                 claimed_seen_at =
                     matches!(outcome.status, JobStatus::Running | JobStatus::Aborting).then_some(polled_at);
                 if registering && !outcome.awaited && !rechecking {
-                    match self.queue.database().mark_awaited(self.id, deadline).await {
+                    match database.mark_awaited(self.id, deadline).await {
                         Ok(true) => registering = false,
                         Ok(false) => {
                             // A finish before registration emits no notification. Recheck
@@ -3441,13 +3452,13 @@ impl<J: JobType> JobHandle<J> {
                             return Err(error);
                         }
                         Err(error) => {
-                            // A persistent failure such as a read-only role must not repeat on every poll.
                             tracing::warn!(
                                 job.id = %self.id,
                                 %error,
                                 "could not register for completion; polling"
                             );
-                            registering = false;
+                            // What the server refuses, as it does a read-only role, must not repeat on every poll.
+                            registering = !matches!(error, Error::Db(sqlx::Error::Database(_)));
                         }
                     }
                 }
@@ -3474,7 +3485,7 @@ impl<J: JobType> JobHandle<J> {
                     // The subscription is keyed by this job's id, so an event here is always ours. Re-fetch for its
                     // result; if retention already removed the row, resolve from the event alone.
                     event = done.recv() => {
-                        match self.queue.database().job_outcome(self.id, true, deadline).await {
+                        match database.job_outcome(self.id, true, deadline, &mut patience).await {
                             Ok(Some(outcome)) if outcome.status.is_terminal() => return resolve(outcome),
                             Ok(Some(_)) => {}
                             Ok(None) => return resolve_deleted(event),

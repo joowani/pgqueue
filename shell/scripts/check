@@ -6,7 +6,7 @@ cd "${BASH_SOURCE[0]%/*}/../.."
 
 # Each check is a function, so prek can run it as its own hook, scoped to the files it reads. Name checks to run only
 # those, as in `shell/scripts/check fmt clippy`; with no arguments, every check runs, cheapest first.
-checks=(parity migrations width fmt audit clippy clippy-features)
+checks=(parity migrations width fmt audit clippy clippy-features package)
 
 # CI installs the exact versions pinned in .tool-versions and validates them strictly. Locally, allow patch drift
 # (major for nodejs, major.minor for all other tools) so Homebrew and cargo installs stay unpinned across machines,
@@ -191,6 +191,13 @@ clippy_features() {
     cargo clippy --locked --quiet --workspace --lib --bins -- -D warnings
     cargo clippy --locked --quiet --package pgqueue --lib --features dashboard -- -D warnings
     cargo clippy --locked --quiet --package pgqueue --lib --features opentelemetry -- -D warnings
+}
+
+# Build both crates, optional features included, from the files a release uploads. `shell/scripts/publish` does not in
+# CI, where the code of a dependency would run next to the release credentials.
+package() {
+    maybe_clean_target
+    cargo package --locked --quiet --workspace --allow-dirty --features pgqueue/dashboard,pgqueue/opentelemetry
 }
 
 if (( $# == 0 )); then

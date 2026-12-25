@@ -317,6 +317,27 @@ async fn panics_weird(_: ()) -> anyhow::Result<()> {
     std::panic::panic_any(42u32); // non-string panic payload
 }
 
+/// Panics whenever it is dropped, with another one like it.
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        std::panic::panic_any(PanicsOnDrop);
+    }
+}
+
+#[pgqueue::job(max_attempts = 1)]
+async fn panics_twice(_: ()) -> anyhow::Result<()> {
+    std::panic::panic_any(PanicsOnDrop); // panic payload that panics as it is dropped
+}
+
+#[pgqueue::job(max_attempts = 1)]
+async fn panics_when_stopped(_: (), gate: JobState<HandlerGate>) -> anyhow::Result<()> {
+    let _panics = PanicsOnDrop;
+    gate.0.park().await;
+    Ok(())
+}
+
 #[pgqueue::job(max_attempts = 5)]
 async fn needs_missing_state(_: (), missing: JobState<Uuid>) -> anyhow::Result<()> {
     let _ = missing;
@@ -1078,16 +1099,23 @@ async fn test_worker_retries_failures_and_contains_panics_and_aborted_errors(poo
     let boom = db.queue.enqueue(panics::job(())).await.unwrap().unwrap();
     let boom_static = db.queue.enqueue(panics_static::job(())).await.unwrap().unwrap();
     let boom_weird = db.queue.enqueue(panics_weird::job(())).await.unwrap().unwrap();
+    let boom_twice = db.queue.enqueue(panics_twice::job(())).await.unwrap().unwrap();
+    let stopped = db.queue.enqueue(panics_when_stopped::job(())).await.unwrap().unwrap();
 
     let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let gate = HandlerGate::default();
     let worker = test_worker(db.queue.clone())
         .register_job(always_fails)
         .register_job(gives_up_as_aborted)
         .register_job(panics)
         .register_job(panics_static)
         .register_job(panics_weird)
+        .register_job(panics_twice)
+        .register_job(panics_when_stopped)
         .register_job(record)
         .state(log)
+        .state(gate.clone())
+        .abort_grace(Duration::ZERO)
         .concurrency(2)
         .build()
         .unwrap();
@@ -1110,13 +1138,21 @@ async fn test_worker_retries_failures_and_contains_panics_and_aborted_errors(poo
     let row = wait_terminal(&db.queue, boom_weird.id(), 10).await;
     assert_eq!((row.status, row.error.as_deref()), (JobStatus::Failed, Some("panic: handler panicked")));
 
+    let row = wait_terminal(&db.queue, boom_twice.id(), 10).await;
+    assert_eq!((row.status, row.error.as_deref()), (JobStatus::Failed, Some("panic: handler panicked")));
+
+    gate.started().await;
+    assert!(stopped.abort("stopped by an operator").await.unwrap());
+    let row = wait_terminal(&db.queue, stopped.id(), 10).await;
+    assert_eq!((row.status, row.error.as_deref()), (JobStatus::Aborted, Some("stopped by an operator")));
+
     // Enqueued after every panic has settled so completion proves the worker survived them.
     let fine = db.queue.enqueue(record::job(Payload { tag: "survivor".into() })).await.unwrap().unwrap();
     assert_eq!(wait_terminal(&db.queue, fine.id(), 10).await.status, JobStatus::Complete);
 
     stop_run(&token, run).await;
     let stats = db.queue.stats();
-    assert_eq!((stats.complete, stats.failed, stats.retried), (1, 5, 2));
+    assert_eq!((stats.complete, stats.failed, stats.retried, stats.aborted), (1, 6, 2, 1));
 }
 
 /// The subject is the *worker's own* attempt timeout, so the sweeper must not
@@ -2460,6 +2496,109 @@ async fn test_a_capped_burst_waits_for_its_claims_to_return_to_the_queue(pool: P
     assert_eq!(lost.fetch_job().await.unwrap().status, JobStatus::Queued);
 }
 
+/// The process often ends with a worker that is stopped, and then so did the recovery of a claim that had lost its
+/// connection. The jobs were left `running` without ever having started, and the sweeper aborted them.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_stopping_worker_waits_for_its_claims_to_return_to_the_queue(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let build = |queue: Queue, hard_shutdown: Duration| {
+        let worker =
+            test_worker(queue).register_job(counts).state(Arc::new(AtomicU32::new(0))).shutdown_grace(Duration::ZERO);
+        let timeouts = WorkerShutdownTimeouts { hard_shutdown, ..WorkerShutdownTimeouts::default() };
+        pgqueue::__test_support::worker_shutdown_timeouts(worker, timeouts).build().unwrap()
+    };
+    // Whether the recovery, held up by a lock on the job's row, gets through before the worker gives up on it.
+    for recovers in [true, false] {
+        let worker = build(db.queue.clone(), Duration::from_secs(if recovers { 10 } else { 1 }));
+        let lost = db.queue.enqueue(counts::job(())).await.unwrap().unwrap();
+        let claimed = pgqueue::__test_support::dequeue(&db.queue, 1, worker.id()).await.unwrap().remove(0);
+        let lock = hold_row_lock(&pool, lost.id()).await;
+        pgqueue::__test_support::drop_armed_dequeue_claim_guard(
+            &db.queue,
+            worker.id(),
+            &[(claimed.id, claimed.attempts, claimed.started_at)],
+        );
+        let health = worker.health();
+        let token = CancellationToken::new();
+        let run = tokio::spawn(worker.run_until(token.clone()));
+        wait_until(Duration::from_secs(10), Duration::from_millis(10), "the worker did not start", || async {
+            health.snapshot().status == WorkerHealthStatus::Ready
+        })
+        .await;
+        token.cancel();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!run.is_finished(), "the worker stopped while its own claim was being recovered");
+        if recovers {
+            lock.rollback().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), run).await.expect("no end").unwrap().unwrap();
+            let job = lost.fetch_job().await.unwrap();
+            assert_eq!((job.status, job.refunds), (JobStatus::Queued, 1));
+            assert!(lost.abort("done with it").await.unwrap());
+        } else {
+            let ended = tokio::time::timeout(Duration::from_secs(30), run).await.expect("no end").unwrap();
+            let error = ended.expect_err("its claim is still not back in the queue");
+            assert!(error.to_string().contains("lost connection"), "{error}");
+            lock.rollback().await.unwrap();
+            wait_status(&db.queue, lost.id(), JobStatus::Queued, 30).await;
+            assert!(lost.abort("done with it").await.unwrap());
+        }
+    }
+}
+
+/// A claim that is still waiting for its reply is cut off by the shutdown itself, and its job goes back to the queue
+/// too. Where several threads run the worker, it could look for lost claims before its fetcher was gone, and find none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_claim_cut_off_by_a_shutdown_returns_to_the_queue() {
+    const GATE: i32 = 929;
+    const WORKERS: usize = 8;
+    let url = crate::fresh_database("cut_off_claims").await;
+    let (_, database) = url.rsplit_once('/').unwrap();
+    let pool = PgPool::connect(&url).await.unwrap();
+    Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+    // Every claim waits at the gate to commit.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION wait_to_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock({GATE}, hashtext(current_database())); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER wait_to_commit AFTER UPDATE ON pgqueue.jobs DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW WHEN (NEW.status = 'running') EXECUTE FUNCTION wait_to_commit()"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gate = hold_gate(&pool, GATE, database).await;
+
+    let mut relays = Vec::new();
+    let mut runs = tokio::task::JoinSet::new();
+    let token = CancellationToken::new();
+    for index in 0..WORKERS {
+        let (relay, queue) = relayed_queue_named(&pool, 2, &format!("cut-off-{index}")).await;
+        queue.enqueue(counts::job(())).await.unwrap().unwrap();
+        let worker =
+            test_worker(queue).register_job(counts).state(Arc::new(AtomicU32::new(0))).shutdown_grace(Duration::ZERO);
+        let timeouts =
+            WorkerShutdownTimeouts { hard_shutdown: Duration::from_secs(2), ..WorkerShutdownTimeouts::default() };
+        let worker = pgqueue::__test_support::worker_shutdown_timeouts(worker, timeouts).build().unwrap();
+        runs.spawn(worker.run_until(token.clone()));
+        relays.push(relay);
+    }
+    wait_until(Duration::from_secs(10), Duration::from_millis(10), "not every worker claimed its job", || async {
+        lock_waiters(&pool, None).await == WORKERS as i64
+    })
+    .await;
+    for relay in &relays {
+        relay.silence_open_connections();
+    }
+    token.cancel();
+    gate.rollback().await.unwrap();
+    while let Some(ended) = tokio::time::timeout(Duration::from_secs(30), runs.join_next()).await.expect("no end") {
+        let error = ended.unwrap().expect_err("its fetcher was still waiting for a reply");
+        assert!(error.to_string().contains("fetcher shutdown timed out"), "{error}");
+    }
+    let returned =
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs WHERE status = 'queued' AND refunds = 1");
+    assert_eq!(returned.fetch_one(&pool).await.unwrap(), WORKERS as i64);
+}
+
 /// A burst gives up on its lost claims only once it has nothing else to do: ended while a job still runs, it would have
 /// cut that job short for the sake of another. And the claims of other workers on the same [`Queue`] are not its own.
 #[sqlx::test(migrations = "./migrations")]
@@ -2861,11 +3000,13 @@ async fn test_idle_worker_polls_at_its_poll_interval_while_a_ready_row_is_locked
         .poll_interval(Duration::from_millis(400))
         .build()
         .unwrap();
+    let ramp = stats.since_now(DEQUEUE_CLAIM).await;
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run_until(shutdown.clone()));
 
-    // Let the startup ramp (~190ms worst case) finish before measuring steady-state polling.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The worker claims seven times in quick succession, twice as far apart each time, before it settles down. A slot
+    // that goes idle and the listener's subscription can each have it claim once more right after that.
+    stats.wait_for_calls(&ramp, 9, "the worker never tried for the locked row").await;
     let claims = stats.since_now(DEQUEUE_CLAIM).await;
     let probes = stats.since_now(DEQUEUE_PROBE).await;
 
@@ -4108,6 +4249,87 @@ async fn test_notification_listener_recovers_after_a_refused_start() {
     );
 }
 
+/// The listener runs on the runtime of whoever needed it first, and a worker can be on another one that lives longer.
+/// The listener ended with its runtime for good, and the worker went on polling and called itself healthy.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_worker_restarts_a_listener_that_ended_with_its_runtime(pool: PgPool) {
+    let db = TestDb::new(pool).await;
+    let (subscribed, subscription) = tokio::sync::oneshot::channel();
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let queue = db.queue.clone();
+    let listening = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        runtime.block_on(async { pgqueue::__test_support::listener_wakeups(&queue).recv().await }).unwrap();
+        subscribed.send(()).unwrap();
+        let _ = ended.recv();
+    });
+    tokio::time::timeout(Duration::from_secs(10), subscription).await.expect("the listener never subscribed").unwrap();
+    let listener = pgqueue::__test_support::listener_health(&db.queue);
+
+    // It polls once an hour, so only the listener can tell it of a job in time.
+    let worker = test_worker(db.queue.clone())
+        .register_job(repro_noop)
+        .poll_interval(Duration::from_secs(3_600))
+        .build()
+        .unwrap();
+    let health = worker.health();
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+    let first = db.queue.enqueue(repro_noop::job(())).await.unwrap().unwrap();
+    assert_eq!(wait_terminal(&db.queue, first.id(), 10).await.status, JobStatus::Complete);
+
+    drop(end);
+    // Nothing else runs on this thread meanwhile, so the worker has yet to notice.
+    listening.join().unwrap();
+    assert!(listener.borrow().is_some(), "the listener ended without saying so");
+    wait_until(Duration::from_secs(10), Duration::from_millis(10), "the listener was not started again", || async {
+        listener.borrow().is_none()
+    })
+    .await;
+    let second = db.queue.enqueue(repro_noop::job(())).await.unwrap().unwrap();
+    assert_eq!(wait_terminal(&db.queue, second.id(), 10).await.status, JobStatus::Complete);
+    wait_until(Duration::from_secs(10), Duration::from_millis(10), "the worker stayed degraded", || async {
+        health.snapshot().failures.is_empty()
+    })
+    .await;
+    stop_run(&token, run).await;
+}
+
+/// An application that rotates its credentials sets new options on the pool it gave the queue. The listener kept the
+/// ones the pool started with, so once its session was lost it was refused for good.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_the_listener_reconnects_with_the_options_its_pool_has_by_then(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    pgqueue::__test_support::set_listener_reconnect_delays(
+        &db.queue,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    let mut wakeups = pgqueue::__test_support::listener_wakeups(&db.queue);
+    tokio::time::timeout(Duration::from_secs(10), wakeups.recv())
+        .await
+        .expect("the listener never subscribed")
+        .unwrap();
+
+    pool.set_connect_options(pool.connect_options().as_ref().clone().application_name("rotated"));
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wakeups.recv()).await.expect("the listener never came back").unwrap();
+    let names = sqlx::query_scalar::<_, String>(
+        "SELECT application_name FROM pg_stat_activity
+         WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(names, ["rotated"]);
+}
+
 /// A sustained outage must not be retried at a fixed cadence: the reconnect
 /// delay doubles per failed attempt, so a long outage costs one connection
 /// attempt (and one warn) per capped interval — and the listener must still
@@ -4159,9 +4381,9 @@ async fn test_notification_listener_reconnect_backs_off_during_an_outage() {
 /// A TCP relay to the test database whose open connections can all be silenced at once: from then on they pass no bytes
 /// either way while both of their sockets stay open, which is how a connection a NAT or load balancer dropped for
 /// idleness looks to each end. Connections opened after that are relayed normally — unless the relay has been told to
-/// refuse them, closing each as it arrives, or to stall them, holding each open without ever passing it on. The open
-/// ones can also be cut instead, which closes both of their sockets.
-struct SilenceableRelay {
+/// refuse them, closing each at its first message, or to stall them, holding each open without ever passing it on. The
+/// open ones can also be cut instead, which closes both of their sockets.
+pub(crate) struct SilenceableRelay {
     generation: tokio::sync::watch::Sender<u64>,
     cutting: Arc<std::sync::atomic::AtomicBool>,
     accepted: Arc<AtomicUsize>,
@@ -4169,7 +4391,7 @@ struct SilenceableRelay {
     accepting: Arc<std::sync::atomic::AtomicU8>,
     /// What [`STALL_STATEMENT`] stalls a connection for sending, until one has been.
     stalling: Arc<Mutex<Option<Stall>>>,
-    /// Engages upload throttling in [`SLOW_UPLINK`] mode once the server sends `"refused"`.
+    /// Whether the server has sent the `"refused"` from which on a [`SLOW_LINK`] is slow.
     slow_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -4186,7 +4408,7 @@ const STALL: u8 = 2;
 const STALL_LISTEN: u8 = 3;
 const STALL_EVERY_LISTEN: u8 = 4;
 const STALL_STATEMENT: u8 = 5;
-const SLOW_UPLINK: u8 = 6;
+const SLOW_LINK: u8 = 6;
 
 impl SilenceableRelay {
     /// A relay to the server of `pool`, and the options that connect to the same database through it.
@@ -4212,7 +4434,11 @@ impl SilenceableRelay {
                 let mode = accept.load(Ordering::SeqCst);
                 match mode {
                     REFUSE => {
-                        drop(client);
+                        // Closed before the client's first message is read, it would report one of several errors.
+                        tokio::spawn(async move {
+                            let mut client = client;
+                            let _ = tokio::io::AsyncReadExt::read(&mut client, &mut [0; 1024]).await;
+                        });
                         continue;
                     }
                     STALL => {
@@ -4247,7 +4473,7 @@ impl SilenceableRelay {
                                 // minute PostgreSQL gives a login.
                                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                 let mut buffer = [0; 4096];
-                                if mode == SLOW_UPLINK {
+                                if mode == SLOW_LINK {
                                     loop {
                                         let read = client_read.read(&mut buffer).await?;
                                         if read == 0 {
@@ -4295,7 +4521,7 @@ impl SilenceableRelay {
                             },
                             async {
                                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                                if mode != SLOW_UPLINK {
+                                if mode != SLOW_LINK {
                                     tokio::io::copy(&mut server_read, &mut client_write).await?;
                                     return client_write.shutdown().await;
                                 }
@@ -4307,7 +4533,9 @@ impl SilenceableRelay {
                                     if read == 0 {
                                         return client_write.shutdown().await;
                                     }
-                                    if !slow_out.load(Ordering::SeqCst) {
+                                    if slow_out.load(Ordering::SeqCst) {
+                                        tokio::time::sleep(Duration::from_micros(2 * read as u64)).await;
+                                    } else {
                                         tail.extend_from_slice(&buffer[..read]);
                                         if tail.windows(TRIGGER.len()).any(|bytes| bytes == TRIGGER) {
                                             slow_out.store(true, Ordering::SeqCst);
@@ -4344,19 +4572,24 @@ impl SilenceableRelay {
         (Self { generation, cutting, accepting, accepted, stalling, slow_active }, relayed_options)
     }
 
-    fn silence_open_connections(&self) {
+    pub(crate) fn silence_open_connections(&self) {
         self.generation.send_modify(|generation| *generation += 1);
     }
 
     /// Closes the open connections, as a server that failed over does.
-    fn cut_open_connections(&self) {
+    pub(crate) fn cut_open_connections(&self) {
         self.cutting.store(true, Ordering::SeqCst);
         self.silence_open_connections();
     }
 
-    /// Closes every connection opened from now on as it arrives, leaving the open ones relayed.
-    fn refuse_new_connections(&self) {
+    /// Closes every connection opened from now on at its first message, leaving the open ones relayed.
+    pub(crate) fn refuse_new_connections(&self) {
         self.accepting.store(REFUSE, Ordering::SeqCst);
+    }
+
+    /// How many connections have been opened to the relay, whatever became of them.
+    pub(crate) fn opened_connections(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 
     /// Accepts every connection opened from now on and never passes it on, leaving the open ones relayed.
@@ -4364,12 +4597,12 @@ impl SilenceableRelay {
         self.accepting.store(STALL, Ordering::SeqCst);
     }
 
-    /// Passes on what connections send at no more than half a megabyte a second once the server returns `"refused"`.
-    fn slow_down_uploads_after_refusal(&self) {
-        self.accepting.store(SLOW_UPLINK, Ordering::SeqCst);
+    /// Passes on what either side sends at no more than half a megabyte a second once the server returns `"refused"`.
+    fn slow_down_after_refusal(&self) {
+        self.accepting.store(SLOW_LINK, Ordering::SeqCst);
     }
 
-    fn has_slowed_uploads(&self) -> bool {
+    fn has_slowed_down(&self) -> bool {
         self.slow_active.load(Ordering::SeqCst)
     }
 
@@ -4405,7 +4638,7 @@ async fn assert_recovery_replaces_a_silent_connection(pool: &PgPool, refund: boo
     let options = options.application_name(app_name);
     let relayed = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
     let queue = Queue::builder("postgres://unused").name(queue_name).pool(relayed).connect().await.unwrap();
-    pgqueue::__test_support::set_recovery_io_timeout(&queue, Duration::from_millis(300));
+    pgqueue::__test_support::set_io_timeout(&queue, Duration::from_millis(300));
     let worker_id = Uuid::now_v7();
     let consumer = queue.consumer(worker_id);
     consumer.heartbeat(json!({}), None, Duration::from_secs(60)).await.unwrap();
@@ -4760,7 +4993,7 @@ async fn test_sweep_leadership_fails_over_when_the_leader_cannot_sweep() {
     let pool_a = sqlx::postgres::PgPoolOptions::new()
         .min_connections(3)
         .max_connections(3)
-        .acquire_timeout(Duration::from_millis(500))
+        .acquire_timeout(Duration::from_secs(1))
         .connect(&client_url)
         .await
         .unwrap();
@@ -5170,7 +5403,7 @@ async fn test_raw_protocol_statement_counts_probes_and_attempt_events(pool: PgPo
         "a drained queue has no ready work behind an underfilled batch"
     );
 
-    // 3. Finishing an attempt the sweeper marked `aborting` costs one round trip.
+    // 3. Finishing an attempt the sweeper marked `aborting` costs one round trip, a batch of its own.
     let swept_q = db.another_queue(|b| b.name("swept_finish")).await;
     let owner = Uuid::now_v7();
     swept_q.write_worker_info(owner, json!({}), None, Duration::from_secs(30)).await.unwrap();
@@ -5184,12 +5417,13 @@ async fn test_raw_protocol_statement_counts_probes_and_attempt_events(pool: PgPo
         .await
         .unwrap();
     assert_eq!(status, "aborting", "the sweeper did not mark the attempt");
+    let batches = stats.since_now("SELECT id, attempts, status FROM pgqueue.finish_batch(%").await;
     let finishes = stats.since_now(FINISH_STATEMENT).await;
     assert!(
         swept_q.finish(&job, JobStatus::Complete, Some(json!("ok")), None).await.unwrap(),
         "the owner must still be able to finish an attempt the sweeper marked"
     );
-    assert_eq!(stats.delta(&finishes).await, 1);
+    assert_eq!((stats.delta(&batches).await, stats.delta(&finishes).await), (1, 0));
 
     // 4. `retry scheduled` reports the spent attempt (excluding shutdown refunds) alongside the claim number.
     let retry_q = db.another_queue(|b| b.name("retry_event")).await;
@@ -6765,7 +6999,7 @@ async fn relayed_queue(pool: &PgPool, size: u32) -> (SilenceableRelay, Queue) {
     relayed_queue_named(pool, size, "default").await
 }
 
-async fn relayed_queue_named(pool: &PgPool, size: u32, name: &str) -> (SilenceableRelay, Queue) {
+pub(crate) async fn relayed_queue_named(pool: &PgPool, size: u32, name: &str) -> (SilenceableRelay, Queue) {
     let (relay, options) = SilenceableRelay::start(pool).await;
     let options = options.application_name(&format!("relayed-{name}"));
     let relayed = sqlx::postgres::PgPoolOptions::new()
@@ -7254,6 +7488,32 @@ async fn test_a_shutdown_refund_cut_off_before_its_commit_does_not_take_the_othe
     assert!(relay.has_stalled_the_statement(), "the shutdown sent no shared refund");
 }
 
+/// A shared refund that is committed just as its connection is lost counts for each attempt it gave back. Sent again,
+/// it finds none of them left, and each attempt was then reported as one the database had not confirmed.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_shutdown_refund_that_loses_its_reply_is_still_counted(pool: PgPool) {
+    const ATTEMPTS: usize = 5;
+    let (relay, queue) = relayed_queue(&pool, 4).await;
+    queue.enqueue_batch((0..ATTEMPTS).map(|_| succeeds_during_abort::job(()))).await.unwrap();
+    slow_down_commits(&pool, "OLD.status = 'running'", 40).await;
+    let (events, _recording) = crate::RecordedEvents::start("message");
+
+    let timeouts = WorkerShutdownTimeouts {
+        shutdown_step: Duration::from_millis(600),
+        shutdown_write: Duration::from_millis(900),
+        force_finalize: Duration::from_millis(1800),
+        hard_shutdown: Duration::from_millis(3600),
+        retry_interval: Duration::from_millis(50),
+    };
+    let (refunded, ()) = tokio::join!(
+        refunds_of_a_forced_shutdown(&pool, &queue, ATTEMPTS, timeouts, || {}),
+        cut_during_commits(&pool, &relay, 1)
+    );
+    assert_eq!(refunded, ATTEMPTS as i64);
+    assert_eq!(queue.stats().retried, ATTEMPTS as u64);
+    assert!(events.matching("job result was not confirmed by the database").is_empty());
+}
+
 /// An attempt gives up on its refund before the worker stops waiting for its own tasks. The run used to end with the
 /// last attempt all the same, and took the refund still being sent with it.
 #[sqlx::test(migrations = "./migrations")]
@@ -7399,6 +7659,40 @@ async fn slow_down_job_updates(pool: &PgPool, ms: u32) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(slow_update)).execute(pool).await.unwrap();
 }
 
+/// Has a transaction take `ms` longer to commit for each job it inserted or updated as `change`, a condition on `OLD`
+/// and `NEW`, says.
+pub(crate) async fn slow_down_commits(pool: &PgPool, change: &str, ms: u32) {
+    let slow_commit = format!(
+        "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF {change} THEN PERFORM pg_sleep({ms} / 1000.0); END IF; RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT OR UPDATE ON pgqueue.jobs DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION slow_commit()"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(slow_commit)).execute(pool).await.unwrap();
+}
+
+/// Waits until `statements` different statements are committing as [`slow_down_commits`] has them. The server goes
+/// through with a commit whose client is gone, and only then finds that out.
+pub(crate) async fn wait_for_slow_commits(pool: &PgPool, statements: i64) {
+    wait_until(Duration::from_secs(10), Duration::from_millis(5), "nothing was being committed", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(DISTINCT query) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event = 'PgSleep'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == statements
+    })
+    .await;
+}
+
+/// Cuts every connection of `relay` in the middle of those commits.
+async fn cut_during_commits(pool: &PgPool, relay: &SilenceableRelay, statements: i64) {
+    wait_for_slow_commits(pool, statements).await;
+    relay.cut_open_connections();
+}
+
 /// Jobs that finished while the worker was still taking work keep their outcomes when it is stopped with the write that
 /// records them on a connection that no longer answers. That write used to be given all the time there was, and then to
 /// keep its connection, the only one here, from the write that replaced it.
@@ -7500,6 +7794,493 @@ async fn test_a_silent_finalization_retry_leaves_a_shutdown_time_for_another(poo
         .await
         .unwrap();
     assert_eq!(status, "complete");
+}
+
+/// A connection that goes silent under one of a wait's statements costs the wait that statement. The wait used to stay
+/// on it for as long as its caller would, or for good without a timeout, whatever became of the job.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_wait_outlasts_a_connection_that_goes_silent_under_it(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    // Its read of the job, and its registration for the completion notification.
+    for statement in ["pgqueue.job_outcome(", "SET awaited = true"] {
+        let (relay, queue) = stalled_queue(&pool, |relay| relay.stall_statement(statement)).await;
+        pgqueue::__test_support::set_io_timeout(&queue, Duration::from_millis(300));
+        let handle = queue.enqueue(repro_noop::job(())).await.unwrap().unwrap();
+        let id = handle.id();
+        let wait = tokio::spawn(async move { handle.wait(None).await });
+        wait_until(Duration::from_secs(10), Duration::from_millis(10), "the wait sent no such statement", || async {
+            relay.has_stalled_the_statement()
+        })
+        .await;
+        wait_until(Duration::from_secs(10), Duration::from_millis(10), "the wait did not register", || async {
+            sqlx::query_scalar::<_, bool>("SELECT awaited FROM pgqueue.jobs WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        })
+        .await;
+
+        let worker = test_worker(db.queue.clone())
+            .register_job(repro_noop)
+            .burst(true)
+            .dequeue_timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        worker.run_until(CancellationToken::new()).await.unwrap();
+        let waited = tokio::time::timeout(Duration::from_secs(10), wait).await;
+        waited.expect("the wait is still on the silent connection").unwrap().unwrap();
+    }
+}
+
+/// A read that takes long is not one whose connection is gone. Cut off after the same time each time, a large result on
+/// a slow connection would never reach its caller.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_wait_gives_a_slow_read_more_time_each_time(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let handle = db.queue.enqueue(repro_noop::job(())).await.unwrap().unwrap();
+    let worker = test_worker(db.queue.clone())
+        .register_job(repro_noop)
+        .burst(true)
+        .dequeue_timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    worker.run_until(CancellationToken::new()).await.unwrap();
+    sqlx::raw_sql(
+        "ALTER FUNCTION pgqueue.job_outcome(uuid, text, boolean, integer) RENAME TO fast_job_outcome;
+         CREATE FUNCTION pgqueue.job_outcome(uuid, text, boolean, integer)
+         RETURNS TABLE (status text, attempts integer, awaited boolean, result jsonb, error text)
+         LANGUAGE sql AS $$
+             SELECT pg_sleep(0.5);
+             SELECT * FROM pgqueue.fast_job_outcome($1, $2, $3, $4)
+         $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pgqueue::__test_support::set_io_timeout(&db.queue, Duration::from_millis(100));
+    pgqueue::__test_support::set_wait_poll_intervals(&db.queue, Duration::from_millis(1), Duration::from_millis(1));
+    let waited = tokio::time::timeout(Duration::from_secs(10), handle.wait(None)).await;
+    waited.expect("the slow read was never given enough time").unwrap();
+}
+
+/// A failover can silence every idle connection of a pool at once. SQLx pings an idle one before it hands that out, for
+/// up to the pool's whole `acquire_timeout`, so each of them held up another operation for half a minute.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_silenced_pool_holds_up_one_operation_and_not_one_for_each_connection(pool: PgPool) {
+    // 1. The queue's own pool gives up on the ping early, and does not ping the others.
+    let (relay, options) = SilenceableRelay::start(&pool).await;
+    let url = sqlx::ConnectOptions::to_url_lossy(&options);
+    let queue = Queue::builder(url.as_str()).connections(3, 3).connect().await.unwrap();
+    relay.silence_open_connections();
+    let reader = queue.clone();
+    let read = tokio::spawn(async move { reader.counts().await });
+    // Has it wait for the answer, and then lets that wait's ten seconds pass at once.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::pause();
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    tokio::time::resume();
+    let answered = tokio::time::timeout(Duration::from_secs(5), read).await;
+    answered.expect("the operation is still on the silent connection").unwrap().unwrap();
+    for _ in 0..3 {
+        let answered = tokio::time::timeout(Duration::from_secs(5), queue.counts()).await;
+        answered.expect("another silent connection held up another operation").unwrap();
+    }
+
+    // 2. Nor does it need the first operation to wait that long.
+    let (relay, options) = SilenceableRelay::start(&pool).await;
+    let url = sqlx::ConnectOptions::to_url_lossy(&options);
+    let queue = Queue::builder(url.as_str()).connections(3, 3).connect().await.unwrap();
+    relay.silence_open_connections();
+    let abandoned = tokio::time::timeout(Duration::from_millis(1500), queue.counts()).await;
+    abandoned.expect_err("the silent connection answered");
+    for _ in 0..3 {
+        let answered = tokio::time::timeout(Duration::from_secs(5), queue.counts()).await;
+        answered.expect("another silent connection held up another operation").unwrap();
+    }
+
+    // 3. The application's pool is not the queue's to configure, so there an operation fails first.
+    let (relay, options) = SilenceableRelay::start(&pool).await;
+    let relayed = sqlx::postgres::PgPoolOptions::new()
+        .min_connections(4)
+        .max_connections(4)
+        // Long enough to connect on a busy machine too.
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with(options)
+        .await
+        .unwrap();
+    let queue = Queue::builder("postgres://unused").pool(relayed).connect().await.unwrap();
+    pgqueue::__test_support::set_io_timeout(&queue, Duration::from_millis(300));
+    relay.silence_open_connections();
+    let refused = pgqueue::__test_support::dequeue(&queue, 1, Uuid::now_v7()).await.unwrap_err();
+    assert!(matches!(refused, Error::Db(sqlx::Error::PoolTimedOut)), "{refused}");
+    for _ in 0..3 {
+        pgqueue::__test_support::dequeue(&queue, 1, Uuid::now_v7()).await.expect("another silent connection was used");
+    }
+}
+
+/// One call an application makes on a queue, on one of a consumer's attempts included.
+type Call = fn(Queue, Arc<pgqueue::Attempt>) -> std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
+
+/// Every such call that sends a statement of its own, and the text a relay recognizes that statement by.
+const CALLS: [(&str, Call); 16] = [
+    ("pgqueue.enqueue_keyless(", |queue, _| {
+        Box::pin(async move { queue.enqueue(registration_collision_a::job(())).await.map(drop) })
+    }),
+    ("pgqueue.enqueue_keyed(", |queue, _| {
+        Box::pin(async move { queue.enqueue(registration_collision_a::job(()).dedupe_key("one")).await.map(drop) })
+    }),
+    ("INSERT INTO pgqueue.jobs (", |queue, _| {
+        Box::pin(async move { queue.enqueue_batch([registration_collision_a::job(())]).await.map(drop) })
+    }),
+    ("pgqueue.lock_and_read_dedupe_holders(", |queue, _| {
+        Box::pin(async move {
+            queue.enqueue_batch([registration_collision_a::job(()).dedupe_key("batched")]).await.map(drop)
+        })
+    }),
+    ("FROM pgqueue.jobs WHERE id = $1", |queue, _| {
+        Box::pin(async move { queue.fetch_job(Uuid::nil()).await.map(drop) })
+    }),
+    ("ORDER BY enqueued_at DESC", |queue, _| {
+        Box::pin(async move { queue.jobs_page(pgqueue::JobFilter::default()).await.map(drop) })
+    }),
+    ("AS oldest_ready_at", |queue, _| Box::pin(async move { queue.counts().await.map(drop) })),
+    ("ORDER BY started_at, id", |queue, _| {
+        Box::pin(async move { queue.workers_page(pgqueue::WorkerFilter::default()).await.map(drop) })
+    }),
+    ("WITH doomed AS (", |queue, _| {
+        Box::pin(async move { queue.purge_queued_jobs(Some("absent"), 1).await.map(drop) })
+    }),
+    ("AS notify_skipped", |queue, _| Box::pin(async move { queue.abort_job(Uuid::nil(), "called").await.map(drop) })),
+    ("SET retried_at = now()", |queue, _| {
+        Box::pin(async move { queue.retry_job(Uuid::nil(), "called").await.map(drop) })
+    }),
+    ("FROM pgqueue.cron_schedules", |queue, _| {
+        Box::pin(async move {
+            queue.cron_schedules().await?;
+            queue.remove_cron_schedule("absent").await.map(drop)
+        })
+    }),
+    ("INSERT INTO pgqueue.workers", |queue, _| {
+        Box::pin(async move { queue.consumer(Uuid::now_v7()).heartbeat(json!({}), None, Duration::from_secs(9)).await })
+    }),
+    ("WITH requeued AS (", |_, attempt| Box::pin(async move { attempt.retry("called").await.map(drop) })),
+    ("pgqueue.finish_batch(", |_, attempt| {
+        Box::pin(async move { attempt.finish(JobStatus::Complete, None, None).await.map(drop) })
+    }),
+    // Sent for a row that is no longer the attempt's.
+    ("FROM finished) AS finished", |_, attempt| {
+        Box::pin(async move {
+            attempt.finish(JobStatus::Aborted, None, None).await?;
+            attempt.finish(JobStatus::Complete, None, None).await.map(drop)
+        })
+    }),
+];
+
+/// One attempt for [`CALLS`] to settle, of a job that may run again.
+async fn claim_attempt(queue: &Queue) -> Arc<pgqueue::Attempt> {
+    queue.enqueue_raw(crate::with_config("called", |config| config.max_attempts = 2)).await.unwrap();
+    let consumer = leased_consumer(queue, Uuid::now_v7()).await;
+    Arc::new(consumer.dequeue(1).await.unwrap().remove(0))
+}
+
+/// An application can give up on a call at any time, and does so when its connection stops answering. The call then
+/// used to keep its place in the pool until the operating system gave up on the connection too, a quarter of an hour
+/// later.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_call_on_a_silent_connection_can_be_dropped_and_ends_by_itself(pool: PgPool) {
+    let (relay, options) = SilenceableRelay::start(&pool).await;
+    // Nothing prepared, so every statement carries its text for the relay to recognize.
+    let options = options.statement_cache_capacity(0);
+    let relayed = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+    let queue = Queue::builder("postgres://unused").pool(relayed.clone()).connect().await.unwrap();
+    let attempt = claim_attempt(&queue).await;
+    // The next call opens a connection, and only one opened by then has its statement stalled.
+    let stall_next = async |statement| {
+        relayed.acquire().await.unwrap().close().await.unwrap();
+        relay.stall_statement(statement);
+    };
+
+    for (statement, call) in CALLS {
+        stall_next(statement).await;
+        tokio::select! {
+            answered = call(queue.clone(), Arc::clone(&attempt)) => panic!("{statement} was answered: {answered:?}"),
+            () = wait_until(Duration::from_secs(5), Duration::from_millis(2), "a call sent no statement", || async {
+                relay.has_stalled_the_statement()
+            }) => {}
+        }
+        let freed = tokio::time::timeout(Duration::from_secs(3), relayed.acquire()).await;
+        freed.unwrap_or_else(|_| panic!("{statement}: the dropped call kept its place in the pool")).unwrap();
+    }
+
+    // Nor does a call that nobody drops wait for good. A purge, which can take long, waits for an hour.
+    stall_next("WITH doomed AS (").await;
+    let purging = queue.clone();
+    let purge = tokio::spawn(async move { purging.purge_queued_jobs(None, 1).await });
+    wait_until(Duration::from_secs(5), Duration::from_millis(2), "the purge sent no statement", || async {
+        relay.has_stalled_the_statement()
+    })
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60 * 60)).await;
+    tokio::task::yield_now().await;
+    assert!(!purge.is_finished(), "a purge had less than its hour");
+    tokio::time::advance(Duration::from_secs(2 * 60)).await;
+    tokio::time::resume();
+    let failed = tokio::time::timeout(Duration::from_secs(5), purge).await.expect("a purge waits for good").unwrap();
+    assert!(matches!(failed, Err(Error::Db(sqlx::Error::Io(_)))), "{failed:?}");
+
+    pgqueue::__test_support::set_io_timeout(&queue, Duration::from_millis(50));
+    pgqueue::__test_support::set_lock_timeouts(&queue, Duration::from_millis(50), Duration::from_millis(50));
+    let mut unanswered = CALLS.to_vec();
+    unanswered.retain(|(statement, _)| *statement != "WITH doomed AS (");
+    unanswered.push(("pgqueue.enqueue_keyless(", |queue, _| {
+        Box::pin(async move { queue.enqueue_and_wait(registration_collision_a::job(()), None).await })
+    }));
+    for (statement, call) in unanswered {
+        stall_next(statement).await;
+        let failed = tokio::time::timeout(Duration::from_secs(5), call(queue.clone(), Arc::clone(&attempt))).await;
+        let failed = failed.unwrap_or_else(|_| panic!("{statement} waits for an answer that never comes"));
+        assert!(matches!(failed, Err(Error::Db(sqlx::Error::Io(_)))), "{statement}: {failed:?}");
+    }
+}
+
+/// PostgreSQL does not notice that a client is gone while its statement waits for a lock. If calls dropped then left
+/// their sessions waiting, one long migration could use up every connection the server has. Calls that are not dropped
+/// outlast the lock.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_call_dropped_in_a_lock_wait_leaves_no_session_waiting(pool: PgPool) {
+    let db = TestDb::new(pool_with_max(&pool, 4).await).await;
+    pgqueue::__test_support::set_lock_timeouts(&db.queue, Duration::from_millis(100), Duration::from_millis(100));
+    let attempt = claim_attempt(&db.queue).await;
+    let holder = lock_every_table(&pool).await;
+    for (statement, call) in CALLS {
+        tokio::select! {
+            answered = call(db.queue.clone(), Arc::clone(&attempt)) => {
+                panic!("{statement} did not wait for the lock: {answered:?}")
+            }
+            () = wait_until(Duration::from_secs(5), Duration::from_millis(2), "a call met no lock", || async {
+                lock_waiters(&pool, None).await > 0
+            }) => {}
+        }
+        wait_until(
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            "a dropped call left its session waiting",
+            || async { lock_waiters(&pool, None).await == 0 },
+        )
+        .await;
+    }
+
+    let mut calls = tokio::task::JoinSet::new();
+    for (statement, call) in CALLS {
+        let answer = call(db.queue.clone(), Arc::clone(&attempt));
+        calls.spawn(async move { (statement, answer.await) });
+    }
+    // Several times as long as one of their waits.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    holder.rollback().await.unwrap();
+    while let Some(answered) = calls.join_next().await {
+        let (statement, answered) = answered.unwrap();
+        answered.unwrap_or_else(|error| panic!("{statement} did not outlast the lock: {error}"));
+    }
+}
+
+/// An administrator can end a session, or shut the server down, and the server then says so. Some calls reported only
+/// that their connection was gone, which is what their rollback had failed with.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_call_reports_why_the_server_ended_its_session(pool: PgPool) {
+    let db = TestDb::new(pool_with_max(&pool, 4).await).await;
+    let attempt = claim_attempt(&db.queue).await;
+    let _holder = lock_every_table(&pool).await;
+    for (statement, call) in CALLS {
+        let answer = tokio::spawn(call(db.queue.clone(), Arc::clone(&attempt)));
+        wait_until(Duration::from_secs(5), Duration::from_millis(2), "a call outlived its session", || async {
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            answer.is_finished()
+        })
+        .await;
+        let error = answer.await.unwrap().unwrap_err();
+        let reason =
+            matches!(&error, Error::Db(sqlx::Error::Database(error)) if error.code().as_deref() == Some("57P01"));
+        assert!(reason, "{statement}: {error:?}");
+    }
+}
+
+/// Holds every table a call of [`CALLS`] needs, as a migration does.
+async fn lock_every_table(pool: &PgPool) -> sqlx::PgTransaction<'static> {
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::raw_sql("LOCK TABLE pgqueue.jobs, pgqueue.workers, pgqueue.cron_schedules IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder
+}
+
+/// A large batch takes longer to send over a slow link than other calls take to be answered. Its connection was then
+/// taken for one that had gone silent, on every try.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_large_batch_has_time_to_be_sent_over_a_slow_link(pool: PgPool) {
+    let (_relay, queue) = queue_on_a_slow_link(&pool).await;
+    let started = tokio::time::Instant::now();
+    queue.enqueue_batch([finalizes_by_payload::job("x".repeat(1_000_000))]).await.unwrap();
+    assert!(started.elapsed() > SLOW_LINK_ANSWER_TIMEOUT, "the link was too fast to tell");
+}
+
+/// A page can hold a hundred megabytes, and its rows keep arriving for as long as the link takes. Given only as long as
+/// other answers, a large page failed on every try.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_large_page_has_time_to_arrive_over_a_slow_link(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO pgqueue.jobs (queue, name, payload)
+         SELECT 'default', 'large', to_jsonb(repeat('x', 100_000)) FROM generate_series(1, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pgqueue.workers (id, queue, stats, started_at, expires_at)
+         SELECT gen_random_uuid(), 'default', to_jsonb(repeat('x', 100_000)), now(), now() + interval '1 hour'
+         FROM generate_series(1, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (relay, queue) = queue_on_a_slow_link(&pool).await;
+
+    let started = tokio::time::Instant::now();
+    let jobs = async { (queue.jobs_page(pgqueue::JobFilter::default()).await, started.elapsed()) };
+    let workers = async { (queue.workers_page(pgqueue::WorkerFilter::default()).await, started.elapsed()) };
+    let ((jobs, jobs_took), (workers, workers_took)) = tokio::join!(jobs, workers);
+    assert_eq!((jobs.unwrap().len(), workers.unwrap().len()), (10, 10));
+    assert!(jobs_took.min(workers_took) > SLOW_LINK_ANSWER_TIMEOUT, "the link was too fast to tell");
+
+    // A connection that goes silent partway through a page still fails the call.
+    let reading = queue.clone();
+    let page = tokio::spawn(async move { reading.jobs_page(pgqueue::JobFilter::default()).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    relay.silence_open_connections();
+    let failed = tokio::time::timeout(Duration::from_secs(10), page).await.expect("the call waits for good").unwrap();
+    assert!(matches!(failed, Err(Error::Db(sqlx::Error::Io(_)))), "{failed:?}");
+}
+
+/// How long a call of [`queue_on_a_slow_link`] waits for an answer that does not begin to arrive.
+const SLOW_LINK_ANSWER_TIMEOUT: Duration = Duration::from_millis(250 * 6);
+
+/// A queue whose link passes on half a megabyte a second.
+async fn queue_on_a_slow_link(pool: &PgPool) -> (SilenceableRelay, Queue) {
+    let (relay, queue) = stalled_queue(pool, SilenceableRelay::slow_down_after_refusal).await;
+    pgqueue::__test_support::set_io_timeout(&queue, SLOW_LINK_ANSWER_TIMEOUT / 6);
+    pgqueue::__test_support::set_lock_timeouts(&queue, Duration::from_millis(50), Duration::from_millis(50));
+    sqlx::query("SELECT 'refused'").execute(queue.pool()).await.unwrap();
+    assert!(relay.has_slowed_down());
+    (relay, queue)
+}
+
+/// A consumer that gets no answer makes the same call again, as its documentation says. Told only that the row was no
+/// longer its own, it took a job it had completed for one that was aborted, and nothing counted the outcome.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_consumer_recognizes_its_own_transition_after_a_lost_reply(pool: PgPool) {
+    slow_down_commits(&pool, "OLD.status = 'running'", 500).await;
+    let (relay, queue) = relayed_queue(&pool, 2).await;
+    let transitions: [(&str, Call); 2] = [
+        ("finish", |_, attempt| {
+            Box::pin(async move {
+                assert!(attempt.finish(JobStatus::Complete, Some(json!(1)), None).await?, "it finished the job");
+                Ok(())
+            })
+        }),
+        ("retry", |_, attempt| {
+            Box::pin(async move {
+                assert!(attempt.retry("called").await?, "it requeued the job");
+                Ok(())
+            })
+        }),
+    ];
+    for (name, transition) in transitions {
+        let attempt = claim_attempt(&queue).await;
+        let lost = transition(queue.clone(), Arc::clone(&attempt));
+        let (lost, ()) = tokio::join!(lost, cut_during_commits(&pool, &relay, 1));
+        lost.expect_err("the connection was cut before the reply");
+        // The job did not fail, so that is still refused, and leaves open what became of the lost call.
+        assert!(!attempt.finish(JobStatus::Failed, None, Some("called")).await.unwrap(), "{name}");
+        let again = transition(queue.clone(), Arc::clone(&attempt)).await;
+        again.unwrap_or_else(|error| panic!("{name}: {error}"));
+        sqlx::query("DELETE FROM pgqueue.jobs").execute(&pool).await.unwrap();
+    }
+    let stats = queue.stats();
+    assert_eq!((stats.complete, stats.retried, stats.failed), (1, 1, 0), "each outcome counts once");
+}
+
+/// An outcome that is committed just as its connection is lost is reported once the next try finds it on the row, even
+/// when the job has run again since. That try was only refused, so nothing counted the outcome, and a failed job never
+/// logged the line that alerts match.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_an_outcome_recorded_on_a_lost_connection_is_still_reported(pool: PgPool) {
+    let db = TestDb::with(pool.clone(), |builder| builder.sweep_grace(Duration::from_secs(60))).await;
+    let completes = db.queue.enqueue(succeeds_during_abort::job(())).await.unwrap().unwrap();
+    let fails = db.queue.enqueue(fails_during_abort::job(())).await.unwrap().unwrap();
+    let retries = db.queue.enqueue(fails_as_sweeper_marks::job(())).await.unwrap().unwrap();
+    slow_down_commits(&pool, "OLD.status = 'running'", 500).await;
+    let (relay, queue) = relayed_queue(&pool, 4).await;
+    let gate = HandlerGate::default();
+    let worker = pgqueue::__test_support::worker_shutdown_timeouts(
+        test_worker(queue.clone())
+            .register_job(succeeds_during_abort)
+            .register_job(fails_during_abort)
+            .register_job(fails_as_sweeper_marks)
+            .state(gate.clone())
+            .concurrency(3),
+        WorkerShutdownTimeouts { retry_interval: Duration::from_millis(50), ..WorkerShutdownTimeouts::default() },
+    )
+    .build()
+    .unwrap();
+    let worker_id = worker.id();
+    let (events, _recording) = crate::RecordedEvents::start("message");
+    let token = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(token.clone()));
+    for _ in 0..3 {
+        gate.started().await;
+    }
+    for _ in 0..3 {
+        gate.release();
+    }
+    // The finishes share a statement, and the retry has one of its own.
+    cut_during_commits(&pool, &relay, 2).await;
+
+    wait_until(Duration::from_secs(15), Duration::from_millis(20), "an outcome was not counted", || async {
+        let stats = queue.stats();
+        (stats.complete, stats.failed, stats.retried) == (2, 1, 1)
+    })
+    .await;
+    assert_eq!(events.matching("job failed").len(), 1);
+    assert_eq!(events.matching("job attempt failed; retrying").len(), 1);
+    assert!(events.matching("job result was not confirmed by the database").is_empty());
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), "the worker did not count an outcome", || async {
+        let workers = list_workers(&db.queue).await;
+        let stats = &workers.iter().find(|worker| worker.id == worker_id).expect("the worker is running").stats;
+        (&stats["complete"], &stats["failed"], &stats["retried"]) == (&json!(2), &json!(1), &json!(1))
+    })
+    .await;
+    stop_run(&token, run).await;
+    let stats = queue.stats();
+    assert_eq!((stats.complete, stats.failed, stats.retried, stats.aborted), (2, 1, 1, 0));
+    for (id, status, attempts) in [
+        (completes.id(), JobStatus::Complete, 1),
+        (fails.id(), JobStatus::Failed, 1),
+        (retries.id(), JobStatus::Complete, 2),
+    ] {
+        let row = db.queue.fetch_job(id).await.unwrap().unwrap();
+        assert_eq!((row.status, row.attempts), (status, attempts));
+    }
 }
 
 /// Finished jobs share a batch, but not one whose connection has stopped answering: the jobs after it go out on
@@ -7647,7 +8428,7 @@ async fn returns_a_megabyte(_: (), state: JobState<HandlerGate>) -> anyhow::Resu
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_result_that_is_slow_to_upload_is_recorded_during_a_shutdown(pool: PgPool) {
     let (relay, options) = SilenceableRelay::start(&pool).await;
-    relay.slow_down_uploads_after_refusal();
+    relay.slow_down_after_refusal();
     let relayed = sqlx::postgres::PgPoolOptions::new().max_connections(3).connect_with(options).await.unwrap();
     let queue = Queue::builder("postgres://unused").pool(relayed).connect().await.unwrap();
     let id = queue.enqueue(returns_a_megabyte::job(())).await.unwrap().unwrap().id();
@@ -7681,7 +8462,7 @@ async fn test_a_result_that_is_slow_to_upload_is_recorded_during_a_shutdown(pool
     state.release();
     tokio::time::timeout(Duration::from_secs(30), run).await.expect("worker did not stop").unwrap().unwrap();
 
-    assert!(relay.has_slowed_uploads(), "the single-row fallback upload was not throttled");
+    assert!(relay.has_slowed_down(), "the single-row fallback upload was not throttled");
     let status: String = sqlx::query_scalar("SELECT status::text FROM pgqueue.jobs WHERE id = $1")
         .bind(id)
         .fetch_one(&pool)

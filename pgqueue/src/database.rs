@@ -11,7 +11,7 @@ use serde_json::Value;
 use sqlx::error::BoxDynError;
 use sqlx::migrate::Migrate;
 use sqlx::pool::PoolConnection;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgTypeInfo, PgValueRef};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow, PgTypeInfo, PgValueRef};
 use sqlx::{ConnectOptions, Connection, Decode, Postgres, Transaction, Type};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -163,8 +163,8 @@ async fn find_migration_status(connection: &mut PgConnection) -> Result<Migratio
 /// resolver, which finds its rows `queued` and settles nothing.
 ///
 /// Half a minute is far beyond the round trip a live client takes between statements, and close to the recovery a
-/// crashed worker's attempts already get from lease expiry. Only a keyed batch, whose insert can take longer to send,
-/// gets more: see [`MIN_BATCH_UPLOAD_RATE`]. `idle_in_transaction_session_timeout` rather than
+/// crashed worker's attempts already get from lease expiry. Only a batch, whose insert can take longer to send, gets
+/// more: see [`MIN_BATCH_UPLOAD_RATE`]. `idle_in_transaction_session_timeout` rather than
 /// `transaction_timeout`, which would also end the lock waits these transactions make on purpose — a keyed enqueue
 /// queued behind a caller's transaction that holds its key, say. Only ever lowered, so an operator's stricter setting
 /// stays in force; transaction-local, so the session's own setting is back at commit or rollback, and a caller's
@@ -180,7 +180,7 @@ async fn find_migration_status(connection: &mut PgConnection) -> Result<Migratio
 static BEGIN_BOUNDED_TRANSACTION_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| begin_sql(IDLE_TRANSACTION_TIMEOUT, None));
 const IDLE_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30);
-/// How fast a keyed batch must reach the server, in bytes a second: two megabits. The server counts a session idle
+/// How fast a batch must reach the server, in bytes a second: two megabits. The server counts a session idle
 /// until its next message has arrived in full, so [`IDLE_TRANSACTION_TIMEOUT`] also ran while the insert was sent, and
 /// a large batch on a slow link failed on every try.
 const MIN_BATCH_UPLOAD_RATE: usize = 256 * 1024;
@@ -206,7 +206,8 @@ static BEGIN_CLAIM_TRANSACTION_SQL: std::sync::LazyLock<String> =
 fn begin_sql(idle_timeout: Duration, lock_timeout: Option<Duration>) -> String {
     let idle_ms = idle_timeout.as_millis();
     let lock_timeout = lock_timeout.map_or_else(String::new, |limit| {
-        let ms = limit.as_millis();
+        // PostgreSQL reads zero as "wait forever".
+        let ms = duration_to_ms(limit).clamp(1, i64::from(i32::MAX));
         format!(
             "CASE WHEN lock = interval '0' OR lock > interval '{ms}ms' \
                   THEN set_config('lock_timeout', '{ms}ms', true) END, "
@@ -238,11 +239,10 @@ struct PoolConnectionGuard {
 /// path rather than handing a potentially stalled or lock-blocked connection to SQLx's unbounded `return_to_pool`
 /// ping.
 ///
-/// Callers whose transaction takes locks with **no** server-side `lock_timeout` call [`GuardedTransaction::disarm`]
-/// right after `BEGIN`: PostgreSQL ignores TCP close while a backend waits on a lock
-/// (`client_connection_check_interval` defaults to 0), so closing the socket on drop would let the pool open
-/// replacements while old backends accumulate until PostgreSQL's server-wide `max_connections` is reached. Disarming
-/// caps abandoned unbounded lock waiters at the pool's own `max_connections` instead.
+/// So every lock wait in the transaction needs a limit the server enforces: PostgreSQL ignores a closed connection
+/// while its backend waits for a lock (`client_connection_check_interval` defaults to 0), and the pool opens a
+/// replacement. Without the limit, abandoned backends accumulate until PostgreSQL's server-wide `max_connections` is
+/// reached.
 struct GuardedTransaction<'a> {
     transaction: Transaction<'a, Postgres>,
     close_on_drop: &'a mut bool,
@@ -255,12 +255,6 @@ impl<'a> GuardedTransaction<'a> {
 
     fn into_inner(self) -> Transaction<'a, Postgres> {
         self.transaction
-    }
-
-    /// Disarms `close_on_drop` for transactions that wait on locks without a server-side `lock_timeout`; see
-    /// [`GuardedTransaction`].
-    fn disarm(&mut self) {
-        *self.close_on_drop = false;
     }
 
     async fn commit(self) -> Result<(), sqlx::Error> {
@@ -332,10 +326,10 @@ impl PoolConnectionGuard {
         &mut self,
         sql: impl sqlx::SqlSafeStr,
     ) -> Result<GuardedTransaction<'_>, sqlx::Error> {
-        // Keep the connection armed across BEGIN and the whole transaction body until `commit()`, `rollback()`, or an
-        // explicit `disarm()` for deadline-less lock waits: SQLx 0.9.0 can miss the rollback when BEGIN is cancelled
-        // before recording depth, and dropping a bounded or non-blocking transaction with `close_on_drop == false`
-        // sends the connection to SQLx's unbounded `return_to_pool` ping while still holding its pool slot.
+        // Keep the connection armed across BEGIN and the whole transaction body until `commit()` or `rollback()`: SQLx
+        // 0.9.0 can miss the rollback when BEGIN is cancelled before recording depth, and dropping a transaction with
+        // `close_on_drop == false` sends the connection to SQLx's unbounded `return_to_pool` ping while still holding
+        // its pool slot.
         self.close_on_drop = true;
         let transaction = self.connection.begin_with(sql).await?;
         Ok(GuardedTransaction { transaction, close_on_drop: &mut self.close_on_drop })
@@ -382,18 +376,9 @@ mod connection_guard_tests {
     async fn test_connection_guard_handles_cancellation_outcomes_and_reuse(pool: PgPool) {
         let queue = connect_single_connection_queue(&pool).await;
 
-        // 1. Disarmed transaction reuses its connection on drop.
+        // 1. Completed begin preserves commit, rollback, and uncommitted-drop semantics & connection reuse.
         let original_pid =
             sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
-        let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
-        let mut transaction = connection.begin_transaction().await.unwrap();
-        transaction.disarm();
-        drop(transaction);
-        drop(connection);
-        let reused_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
-        assert_eq!(reused_pid, original_pid, "a disarmed transaction must return its connection to the pool on drop");
-
-        // 2. Completed begin preserves commit, rollback, and uncommitted-drop semantics & connection reuse.
         for outcome in ["commit", "rollback", "drop"] {
             let worker_id = Uuid::now_v7();
             let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
@@ -442,7 +427,7 @@ mod connection_guard_tests {
             assert!(lease, "the pooled connection must return to autocommit after {outcome}");
         }
 
-        // 3. Cancelled BEGIN discards its connection and preserves autocommit on the shared pool.
+        // 2. Cancelled BEGIN discards its connection and preserves autocommit on the shared pool.
         let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
         let before_cancel_pid =
             sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(connection.connection()).await.unwrap();
@@ -469,7 +454,7 @@ mod connection_guard_tests {
             sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(queue.pool()).await.unwrap();
         assert_ne!(replacement_pid, before_cancel_pid, "cancelled BEGIN must discard its connection");
 
-        // 4. Cancelled transaction behind a lock does not pin its pool slot.
+        // 3. Cancelled transaction behind a lock does not pin its pool slot.
         let mut gate = pool.begin().await.unwrap();
         sqlx::raw_sql("SELECT pg_advisory_xact_lock(17293402)").execute(&mut *gate).await.unwrap();
         let mut connection = PoolConnectionGuard::new(queue.pool().acquire().await.unwrap());
@@ -908,7 +893,7 @@ pub(crate) struct Database {
     #[cfg(feature = "_test")]
     waiter_lock_timeout_ms: AtomicU64,
     #[cfg(feature = "_test")]
-    recovery_io_timeout_ms: AtomicU64,
+    io_timeout_ms: AtomicU64,
     #[cfg(feature = "_test")]
     wait_initial_poll_ms: AtomicU64,
     #[cfg(feature = "_test")]
@@ -972,24 +957,6 @@ pub(crate) enum DatabaseCronAuthority {
     /// Another transaction held the schedule row through the lock deadline, so nothing was written and
     /// nothing is known: the cron stays unreconciled for a later pass to retry.
     Contended,
-}
-
-/// How long reconciling one cron waits for its schedule row's lock before giving the row up until a later pass.
-///
-/// The upsert locks the row it conflicts with even when its `WHERE` then writes nothing, so it waits for whatever holds
-/// the row: a peer's publication for a round trip or two, which this outlasts many times over — or an operator's
-/// `SELECT ... FOR UPDATE`, or a session left open in a transaction, for as long as they last. Nothing on the server
-/// bounded that second wait. A worker reconciles every cron at startup, so a restart while such a row was held kept the
-/// new worker `Starting` for a minute per held row; its scheduling loop retried the reconciliation ahead of every
-/// cron, so none of them was published while the row stayed held; and each pass the loop abandoned at its deadline
-/// left the wait queued on the server, where the ping sqlx runs before pooling a connection again waited it out, so
-/// every pass kept one more pooled connection until the worker had none left for anything.
-const CRON_RECONCILE_LOCK_WAIT: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy)]
-pub(crate) enum CronPass {
-    Continuous { lock_wait: Duration },
-    Burst { through: Timestamp, deadline: tokio::time::Instant },
 }
 
 pub(crate) enum DatabaseCronScheduleResult {
@@ -1119,11 +1086,11 @@ const CLAIMED_DOCUMENTS: [&str; 3] = ["payload", "result", "meta"];
 /// writer could cause with one `INSERT`. Such a row can never run, so the claim fails it instead (see
 /// [`Database::fail_unreadable_claims`]) and hands out the rest. Any other column that fails to decode still fails
 /// the claim, which rolls back as before.
-fn decode_claimed_rows(rows: &[sqlx::postgres::PgRow]) -> Result<(Vec<JobRow>, Vec<UnreadableClaim>), sqlx::Error> {
+fn decode_claimed_rows(rows: &[PgRow]) -> Result<(Vec<JobRow>, Vec<UnreadableClaim>), sqlx::Error> {
     let mut jobs = Vec::with_capacity(rows.len());
     let mut unreadable = Vec::new();
     for row in rows {
-        match <JobRow as sqlx::FromRow<'_, sqlx::postgres::PgRow>>::from_row(row) {
+        match <JobRow as sqlx::FromRow<'_, PgRow>>::from_row(row) {
             Ok(job) => jobs.push(job),
             // Only a document serde_json could not read is this row's alone. Any other failure on these columns — a
             // type mismatch after the schema drifted, a `jsonb` format this sqlx does not speak — would fail every
@@ -1330,24 +1297,16 @@ struct RecoveryContext {
     claim_lock_key: i32,
     claim_recoveries: watch::Sender<Vec<Uuid>>,
     runtime: Option<tokio::runtime::Handle>,
-    #[cfg(feature = "_test")]
     io_timeout: Duration,
 }
 
-impl RecoveryContext {
-    fn io_timeout(&self) -> Duration {
-        #[cfg(feature = "_test")]
-        {
-            self.io_timeout
-        }
-        #[cfg(not(feature = "_test"))]
-        {
-            RECOVERY_IO_TIMEOUT
-        }
-    }
-}
-
-const RECOVERY_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may leave an operation unanswered before it counts as gone. A failover, or a NAT or load
+/// balancer that dropped it for idleness, can silence one without telling either side.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the ping of an idle connection may take before the others that were idle by then are no longer trusted. The
+/// call that waits for the ping may be given up on well before [`IO_TIMEOUT`], and each of the others then cost
+/// another.
+const SLOW_PING: Duration = Duration::from_secs(1);
 const WAIT_INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WAIT_MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -1495,36 +1454,12 @@ fn waiter_lock_deadline(
     deadline.filter(|at| at.saturating_duration_since(tokio::time::Instant::now()) <= waiter_timeout)
 }
 
-/// Bounds every lock wait in `transaction` by the time left until `deadline`, unless the session's own
-/// `lock_timeout` is already the shorter bound. Returns whether this bound is the one in force, so that a refused
-/// lock (`55P03`) can be told apart from the session's setting at work and read as the deadline passing. Already past
-/// the deadline, sets nothing and returns `None`, which the caller reports as the deadline it is.
-///
-/// The client abandoning a statement does not end it on the server. A keyed enqueue dropped at its caller's deadline
-/// while it waited for its key's lock — which a caller transaction that enqueued the same key holds until it ends —
-/// left that lock call queued, and sqlx pings a connection before pooling it again, so the ping waited it out. Every
-/// timed-out call kept a pooled connection for the holder's whole lifetime, and a caller retrying on its `WaitTimeout`
-/// held the entire pool within a few tries. A worker retrying a write held up by a row lock did the same, once per
-/// retry (see [`WriteDeadline`]), and so did the dashboard's Retry and Abort, once per click cut off at its request
-/// deadline (see [`Database::abort_within`]). Bounded here, the server ends the wait at the deadline itself.
+/// Bounds every lock wait in `transaction` by `limit`, and returns the session's own `lock_timeout` that the bound
+/// replaced: `None` when that was shorter, and stays in force. This tells the caller whether a refused lock (`55P03`)
+/// ran into its own limit or into the session's.
 ///
 /// Transaction-local, so the session's setting is back at commit or rollback; and only ever set on a transaction of
-/// the queue's own, never a caller's. The bound is the time left when it is set, and each lock wait after it gets that
-/// much again: whichever statement is still in flight at the deadline keeps its connection at most that much longer,
-/// not for as long as a lock holder stays open.
-async fn bound_lock_waits(
-    transaction: &mut sqlx::PgTransaction<'_>,
-    deadline: tokio::time::Instant,
-) -> Result<Option<bool>, Error> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Ok(None);
-    }
-    Ok(Some(limit_transaction_lock_wait(transaction, remaining).await?.is_some()))
-}
-
-/// Bounds every lock wait in `transaction` by `limit`, and returns the session's own `lock_timeout` that the bound
-/// replaced: `None` when that was shorter, and stays in force.
+/// the queue's own, never a caller's.
 async fn limit_transaction_lock_wait(
     transaction: &mut sqlx::PgTransaction<'_>,
     limit: Duration,
@@ -1548,16 +1483,23 @@ pub(crate) fn is_lock_refusal(error: &Error) -> bool {
     matches!(error, Error::Db(sqlx::Error::Database(error)) if error.code().as_deref() == Some(LOCK_NOT_AVAILABLE))
 }
 
+/// Whether a write that failed with `error` may have been made all the same, because the reply that tells never came.
+pub(crate) fn leaves_in_doubt(error: &Error) -> bool {
+    !matches!(
+        error,
+        Error::Db(sqlx::Error::Database(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed) | Error::Config(_)
+    )
+}
+
 /// The deadline a worker holds one of its writes to, and what it reports for a write that reached it.
 ///
 /// Abandoning a write at its deadline frees the worker's loop, not the write's connection: the statement stays queued
 /// on the server, and sqlx pings a connection before pooling it again, so the ping waits for whatever the statement
-/// waits for. For a write held up by a row lock that is the lock holder's whole lifetime — an operator's
-/// `SELECT ... FOR UPDATE` left open, say — and the worker's loops that retry a write (finalization, the lease
-/// heartbeat) parked one more pooled connection per retry, until the pool, and with it every other loop of the worker,
-/// was gone. Run under a `WriteDeadline` by [`bounded_write`], a write's lock waits end on the server at the same
-/// moment (see [`bound_lock_waits`]), and a wait ended there is reported as the deadline the worker reports itself, so
-/// which side gave up first makes no difference.
+/// waits for. For a write held up by a row lock that is the lock holder's whole lifetime — an operator's `SELECT ...
+/// FOR UPDATE` left open, say — and the worker's loops that retry a write (finalization, the lease heartbeat) parked
+/// one more pooled connection per retry, until the pool, and with it every other loop of the worker, was gone. Run
+/// under a `WriteDeadline` by [`bounded_write`], a write's lock waits end on the server at the same moment, and a wait
+/// ended there is reported as the deadline the worker reports itself, so which side gave up first makes no difference.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteDeadline {
     pub(crate) at: tokio::time::Instant,
@@ -1566,9 +1508,13 @@ pub(crate) struct WriteDeadline {
 
 /// Custom consumers control their own lock waits. Workers use fixed bounds for the first try
 /// and the remaining operation deadline for retries and shutdown.
+///
+/// A try that follows one whose reply never came is `in_doubt`; see [`Database::recorded_before`].
 #[derive(Clone, Copy)]
 pub(crate) enum FinalizeMode {
-    Consumer,
+    Consumer {
+        in_doubt: bool,
+    },
     First {
         hurried: bool,
     },
@@ -1580,6 +1526,7 @@ pub(crate) enum FinalizeMode {
         stopping: bool,
         batched: bool,
         hurried: bool,
+        in_doubt: bool,
     },
 }
 
@@ -1590,13 +1537,31 @@ impl FinalizeMode {
         match self {
             Self::First { .. } => Some(true),
             Self::Bounded { stopping: true, .. } => Some(false),
-            Self::Consumer | Self::Bounded { .. } => None,
+            Self::Consumer { .. } | Self::Bounded { .. } => None,
         }
+    }
+
+    /// This mode for a write that an earlier one, whose reply never came, may have made already.
+    pub(crate) fn doubted(mut self) -> Self {
+        if let Self::Bounded { in_doubt, .. } = &mut self {
+            *in_doubt = true;
+        }
+        self
     }
 
     /// Whether the worker will soon give up on the outcome, since it is stopping or a burst.
     fn hurried(self) -> bool {
         matches!(self, Self::First { hurried: true } | Self::Bounded { hurried: true, .. })
+    }
+
+    /// When a read that follows a refused write has to end, if the write was bounded at all.
+    pub(crate) fn read_deadline(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Bounded { deadline, lock_limit, .. } => {
+                Some(deadline.at.min(tokio::time::Instant::now() + lock_limit))
+            }
+            Self::Consumer { .. } | Self::First { .. } => None,
+        }
     }
 }
 
@@ -1726,9 +1691,6 @@ async fn write_lease_on(
     let transaction = connection.begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str()).await?;
     bounded_write_in(transaction, deadline, None, async move |conn| upsert_lease(conn, query).await).await.0
 }
-
-/// What a burst cron scheduling pass reports when its server-side lock wait reaches the pass deadline.
-pub(crate) const CRON_PASS_DEADLINE_EXCEEDED: &str = "cron scheduling pass exceeded its deadline";
 
 /// Runs `write` as the one statement of a transaction on `connection` whose lock waits end on the server at
 /// `deadline`. A dynamic deadline requires a separate statement to set the remaining lock timeout.
@@ -1997,7 +1959,7 @@ mod lock_wait_bound_tests {
                 crate::CronOptions { revision, misfire: CronMisfirePolicy::FireOnce },
             )
             .unwrap();
-            queue.database().reconcile_cron(&entry, read, None).await.unwrap();
+            queue.database().reconcile_cron(&entry, read, Duration::from_secs(2)).await.unwrap();
             let cron = queue.cron_schedules().await.unwrap().remove(0);
             assert_eq!(cron.next_run_at, entry.next_occurrence(read).unwrap());
             assert_eq!(cron.next_success_due_at, cron.next_run_at, "{expression}");
@@ -2022,7 +1984,7 @@ mod lock_wait_bound_tests {
             crate::CronOptions { revision: 1, misfire: CronMisfirePolicy::FireOnce },
         )
         .unwrap();
-        database.reconcile_cron(&entry, now, None).await.unwrap();
+        database.reconcile_cron(&entry, now, Duration::from_secs(2)).await.unwrap();
         assert_eq!(
             database.matching_crons(std::slice::from_ref(&entry)).await.unwrap(),
             std::slice::from_ref(&entry.dedupe_key)
@@ -2036,26 +1998,32 @@ mod lock_wait_bound_tests {
             .await
             .unwrap();
 
-        // Exclusive table lock on `pgqueue.cron_schedules`: even the initial read must stop at `lock_deadline`.
+        // Whichever lock is held, the server ends the wait for it, and the cron is left for later.
+        let strict_options = pool.connect_options().as_ref().clone().options([("lock_timeout", "100ms")]);
+        let strict_pool = PgPoolOptions::new().max_connections(1).connect_with(strict_options).await.unwrap();
+        let strict_queue = Queue::builder("postgres://unused").pool(strict_pool).connect().await.unwrap();
+        let assert_contended = async |held: &str| {
+            for (database, lock_wait) in [
+                (database, Duration::from_millis(200)),
+                (strict_queue.database(), Duration::from_secs(60)),
+            ] {
+                let refused = database.schedule_cron(&entry, Some(now), lock_wait);
+                let refused = tokio::time::timeout(Duration::from_secs(10), refused).await;
+                let refused = refused.unwrap_or_else(|_| panic!("nothing on the server ended the wait for the {held}"));
+                assert!(matches!(refused, Ok(DatabaseCronScheduleResult::Contended)), "{held}");
+            }
+        };
+
+        // Exclusive table lock on `pgqueue.cron_schedules`, which even the initial read waits for.
         let mut schedules_table_holder = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE pgqueue.cron_schedules IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *schedules_table_holder)
             .await
             .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let refused = tokio::time::timeout(
-            Duration::from_secs(10),
-            database.schedule_cron(&entry, CronPass::Burst { through: now, deadline }),
-        )
-        .await
-        .expect("nothing on the server ended the burst cron schedules-table lock wait");
-        assert!(
-            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
-            "expected cron pass deadline refusal on locked cron_schedules table"
-        );
+        assert_contended("schedules table").await;
         schedules_table_holder.rollback().await.unwrap();
 
-        // Schedule row locked `FOR UPDATE`: burst scheduling must stop at `lock_deadline`.
+        // Schedule row locked `FOR UPDATE`.
         let mut row_holder = pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM pgqueue.cron_schedules WHERE queue = $1 AND dedupe_key = $2 FOR UPDATE")
             .bind(queue.name())
@@ -2063,39 +2031,19 @@ mod lock_wait_bound_tests {
             .execute(&mut *row_holder)
             .await
             .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let refused = tokio::time::timeout(
-            Duration::from_secs(10),
-            database.schedule_cron(&entry, CronPass::Burst { through: now, deadline }),
-        )
-        .await
-        .expect("nothing on the server ended the burst cron schedule-row lock wait");
-        assert!(
-            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
-            "expected cron pass deadline refusal on locked schedule row"
-        );
+        assert_contended("schedule row").await;
         row_holder.rollback().await.unwrap();
 
-        // Dedupe key advisory lock held: burst scheduling must also stop at `lock_deadline`.
+        // Dedupe key advisory lock held.
         let mut key_holder = pool.begin().await.unwrap();
         let mut keyed = JobRequest::new("burst-cron", serde_json::json!({}));
         keyed.dedupe_key = Some(entry.dedupe_key.clone());
         database.enqueue_raw_delayed_in_result(&mut key_holder, keyed, None).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let refused = tokio::time::timeout(
-            Duration::from_secs(10),
-            database.schedule_cron(&entry, CronPass::Burst { through: now, deadline }),
-        )
-        .await
-        .expect("nothing on the server ended the burst cron dedupe lock wait");
-        assert!(
-            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
-            "expected cron pass deadline refusal on locked dedupe key"
-        );
+        assert_contended("dedupe key").await;
         key_holder.rollback().await.unwrap();
 
         // Foreign writer holding an uncommitted unique-index conflict on `pgqueue.jobs` without taking the advisory
-        // lock: the transactional `INSERT` must also map `55P03` to `CRON_PASS_DEADLINE_EXCEEDED`.
+        // lock, which the transactional `INSERT` waits for.
         let mut insert_holder = pool.begin().await.unwrap();
         sqlx::query(
             "INSERT INTO pgqueue.jobs (queue, name, dedupe_key, status, kind)
@@ -2106,34 +2054,14 @@ mod lock_wait_bound_tests {
         .execute(&mut *insert_holder)
         .await
         .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let refused = tokio::time::timeout(
-            Duration::from_secs(10),
-            database.schedule_cron(&entry, CronPass::Burst { through: now, deadline }),
-        )
-        .await
-        .expect("nothing on the server ended the burst cron insert conflict lock wait");
-        assert!(
-            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
-            "expected cron pass deadline refusal on conflicting job insert"
-        );
+        assert_contended("conflicting job").await;
         insert_holder.rollback().await.unwrap();
 
-        // Exclusive table lock on `pgqueue.jobs`: `live_dedupe_holder` (the first query in the transaction touching
-        // `pgqueue.jobs`) must also map `55P03` to `CRON_PASS_DEADLINE_EXCEEDED`.
+        // Exclusive table lock on `pgqueue.jobs`, which `live_dedupe_holder` waits for as the first query in the
+        // transaction to touch that table.
         let mut table_holder = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *table_holder).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let refused = tokio::time::timeout(
-            Duration::from_secs(10),
-            database.schedule_cron(&entry, CronPass::Burst { through: now, deadline }),
-        )
-        .await
-        .expect("nothing on the server ended the burst cron jobs-table lock wait");
-        assert!(
-            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
-            "expected cron pass deadline refusal on locked jobs table"
-        );
+        assert_contended("jobs table").await;
         table_holder.rollback().await.unwrap();
 
         // The publication's own commit waits for the cluster-wide notification lock under the same limit. A deferred
@@ -2147,14 +2075,10 @@ mod lock_wait_bound_tests {
         .execute(&pool)
         .await
         .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let refused = database.schedule_cron(&entry, CronPass::Burst { through: now, deadline }).await;
-        assert!(
-            matches!(refused, Err(Error::WorkerTask(message)) if message == CRON_PASS_DEADLINE_EXCEEDED),
-            "expected cron pass deadline refusal on a refused commit"
-        );
-        let pass = CronPass::Continuous { lock_wait: Duration::from_millis(100) };
-        assert!(matches!(database.schedule_cron(&entry, pass).await, Ok(DatabaseCronScheduleResult::Contended)));
+        for through in [Some(now), None] {
+            let refused = database.schedule_cron(&entry, through, Duration::from_millis(100)).await;
+            assert!(matches!(refused, Ok(DatabaseCronScheduleResult::Contended)), "refused commit");
+        }
     }
 }
 
@@ -2224,9 +2148,47 @@ impl Database {
                 // PgBouncer refuses a connection over this startup parameter, which sqlx sends by default for the sake
                 // of PostgreSQL versions before 12.
                 let connect_options = options.url.parse::<PgConnectOptions>()?.extra_float_digits(None);
+                // When the latest ping that went unanswered for `SLOW_PING` was sent.
+                let silent_since = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
                 PgPoolOptions::new()
                     .min_connections(options.min_connections)
                     .max_connections(options.max_connections)
+                    // SQLx tests an idle connection with nothing but the whole `acquire_timeout` to bound the test.
+                    // After a failover, each of the pool's idle connections cost whoever was handed it half a minute,
+                    // and a worker claimed nothing until it had been through them all.
+                    .test_before_acquire(false)
+                    .before_acquire(move |connection, idle| {
+                        let silent_since = std::sync::Arc::clone(&silent_since);
+                        Box::pin(async move {
+                            let pinged_at = Instant::now();
+                            let locked = || silent_since.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            // What silenced one connection most likely silenced the others that were idle by then.
+                            // They are replaced at once, which costs a sound one no more than a new connection.
+                            if pinged_at.checked_sub(idle.idle_for) < *locked() {
+                                return Ok(false);
+                            }
+                            let mut ping = std::pin::pin!(answer_within(IO_TIMEOUT, connection.ping()));
+                            let answered = match tokio::time::timeout(SLOW_PING, &mut ping).await {
+                                Ok(answered) => answered,
+                                Err(_) => {
+                                    {
+                                        let mut silent_since = locked();
+                                        *silent_since = (*silent_since).max(Some(pinged_at));
+                                    }
+                                    ping.await
+                                }
+                            };
+                            match answered {
+                                Ok(()) => return Ok(true),
+                                Err(sqlx::Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+                                    tracing::warn!("an idle database connection stopped answering; replacing it");
+                                }
+                                // Closed by the server, as a restart does. SQLx reports that at the same level.
+                                Err(error) => tracing::info!(%error, "an idle database connection was closed"),
+                            }
+                            Ok(false)
+                        })
+                    })
                     .connect_with(connect_options)
                     .await?
             }
@@ -2304,7 +2266,7 @@ impl Database {
             #[cfg(feature = "_test")]
             waiter_lock_timeout_ms: AtomicU64::new(WAITER_LOCK_TIMEOUT.as_millis() as u64),
             #[cfg(feature = "_test")]
-            recovery_io_timeout_ms: AtomicU64::new(RECOVERY_IO_TIMEOUT.as_millis() as u64),
+            io_timeout_ms: AtomicU64::new(IO_TIMEOUT.as_millis() as u64),
             #[cfg(feature = "_test")]
             wait_initial_poll_ms: AtomicU64::new(WAIT_INITIAL_POLL_INTERVAL.as_millis() as u64),
             #[cfg(feature = "_test")]
@@ -2400,7 +2362,9 @@ impl Database {
     }
 
     pub(crate) fn notify_listener(&self) -> &QueueNotifyListener {
-        self.notify_listener.get_or_init(|| QueueNotifyListener::start(self))
+        let listener = self.notify_listener.get_or_init(QueueNotifyListener::new);
+        listener.ensure_running(self);
+        listener
     }
 
     pub(crate) fn started_notify_listener(&self) -> Option<&QueueNotifyListener> {
@@ -2470,9 +2434,27 @@ impl Database {
         self.waiter_lock_timeout_ms.store(duration_to_ms(waiter) as u64, Ordering::Relaxed);
     }
 
+    /// [`IO_TIMEOUT`], which tests shorten.
+    pub(crate) fn io_timeout(&self) -> Duration {
+        #[cfg(feature = "_test")]
+        {
+            Duration::from_millis(self.io_timeout_ms.load(Ordering::Relaxed))
+        }
+        #[cfg(not(feature = "_test"))]
+        {
+            IO_TIMEOUT
+        }
+    }
+
+    /// How long a call from outside this crate waits for one answer of the server's. Longer than [`IO_TIMEOUT`],
+    /// because a write given up on while it was only slow may still land, and its caller would then repeat it.
+    fn answer_timeout(&self) -> Duration {
+        self.io_timeout() * 6
+    }
+
     #[cfg(feature = "_test")]
-    pub(crate) fn set_recovery_io_timeout(&self, timeout: Duration) {
-        self.recovery_io_timeout_ms.store(duration_to_ms(timeout) as u64, Ordering::Relaxed);
+    pub(crate) fn set_io_timeout(&self, timeout: Duration) {
+        self.io_timeout_ms.store(duration_to_ms(timeout) as u64, Ordering::Relaxed);
     }
 
     #[cfg(feature = "_test")]
@@ -2526,8 +2508,7 @@ impl Database {
             claim_lock_key: self.claim_resolution_lock_key,
             claim_recoveries: self.claim_recoveries.clone(),
             runtime: self.runtime.clone(),
-            #[cfg(feature = "_test")]
-            io_timeout: Duration::from_millis(self.recovery_io_timeout_ms.load(Ordering::Relaxed)),
+            io_timeout: self.io_timeout(),
         }
     }
 
@@ -2547,7 +2528,7 @@ impl Database {
     /// Told by the advisory lock every claim takes ([`DEQUEUE_CLAIM_SQL`]). A worker makes one claim at a time, so
     /// between two of them it can only be one cut off before its COMMIT, on a connection the server has yet to give up.
     pub(crate) async fn is_claim_open(&self, worker_id: Uuid) -> Result<bool, Error> {
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         let open = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM pg_locks
@@ -2609,8 +2590,7 @@ impl Database {
     }
 
     /// Inserts one job. `awaited` marks the row for its completion notification at insert time, for the enqueue that
-    /// will wait on it, and `deadline` is that caller's. A timed enqueue's lock waits end on the server by that
-    /// deadline, reported as [`Error::WaitTimeout`].
+    /// will wait on it, and `deadline` is that caller's; see [`Database::in_lock_slices`].
     pub(crate) async fn enqueue_raw_delayed_with_id(
         &self,
         mut job: JobRequest,
@@ -2619,90 +2599,24 @@ impl Database {
         deadline: Option<tokio::time::Instant>,
         id: Option<Uuid>,
     ) -> Result<DatabaseEnqueueResult, Error> {
-        // Before a connection is taken, on both branches. Behind `pool.begin()`
-        // the dedupe path answered identical invalid input with whatever the
-        // pool said — `Error::Db(PoolTimedOut)` under load — while the keyless
-        // path answered `Error::Config`, so a permanently invalid job looked
-        // retryable purely because it carried a dedupe key.
+        // Before a connection is taken. Behind `pool.begin()` the dedupe path answered identical invalid input with
+        // whatever the pool said — `Error::Db(PoolTimedOut)` under load — while the keyless path answered
+        // `Error::Config`, so a permanently invalid job looked retryable purely because it carried a dedupe key.
         validate_enqueue(&job, delay)?;
         trace::save(&mut job.meta, trace::current().as_ref());
-        let bound_waits = awaited || deadline.is_some();
-        if !bound_waits {
-            // Autocommit, not an explicit transaction: one statement needs no
-            // `BEGIN`/`COMMIT` to make `Enqueued(id)` the durability claim it reads
-            // as. The wire fact that `RETURNING` puts the `DataRow` on the socket
-            // before the implicit transaction commits at `Sync` is real, but it is
-            // not observable through this API: `fetch_one`/`fetch_optional` drains
-            // the response stream to `ReadyForQuery` before returning — it has to,
-            // because a deferred constraint can turn a row already yielded into an
-            // error — and the server sends `ReadyForQuery` only after the commit.
-            // So a returned id is a committed row.
-            return self.call_enqueue(&job, delay, awaited, id, None, &self.pool).await;
-        }
-
-        // A caller can cancel enqueue_and_wait long before its deadline, even while a keyless
-        // insert waits on a table lock. Limit each wait and release the slot between attempts.
-        let mut session_budget = Duration::MAX;
-        loop {
-            if deadline.is_some_and(|at| at <= tokio::time::Instant::now()) {
-                return Err(Error::WaitTimeout);
+        // Autocommit, not an explicit transaction: one statement needs no `BEGIN`/`COMMIT` to make `Enqueued(id)` the
+        // durability claim it reads as. The wire fact that `RETURNING` puts the `DataRow` on the socket before the
+        // implicit transaction commits at `Sync` is real, but it is not observable through this API:
+        // `fetch_one`/`fetch_optional` drains the response stream to `ReadyForQuery` before returning — it has to,
+        // because a deferred constraint can turn a row already yielded into an error — and the server sends
+        // `ReadyForQuery` only after the commit. So a returned id is a committed row.
+        let job = &job;
+        self.in_lock_slices(deadline, &Patience::default(), || {
+            async move |connection: &mut PoolConnectionGuard, lock_limit| {
+                self.call_enqueue(job, delay, awaited, id, Some(lock_limit), connection.connection()).await
             }
-            let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-            let now = tokio::time::Instant::now();
-            let remaining = deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
-            if remaining.is_zero() {
-                connection.disarm();
-                return Err(Error::WaitTimeout);
-            }
-            let limit = remaining.min(session_budget).min(self.waiter_lock_timeout());
-            let limit_ms = duration_to_ms(limit).clamp(1, i64::from(i32::MAX)) as i32;
-            let sent_limit = Duration::from_millis(limit_ms as u64);
-            let error = match self.call_enqueue(&job, delay, awaited, id, Some(limit_ms), connection.connection()).await
-            {
-                Ok(result) => {
-                    connection.disarm();
-                    return Ok(result);
-                }
-                Err(error) => error,
-            };
-            if !matches!(&error, Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) {
-                return Err(error);
-            }
-            // A trigger's NOWAIT can also report 55P03, even after a long delay. PostgreSQL
-            // raises lock timeouts from ProcessInterrupts. Fail closed if a proxy omits the
-            // source routine rather than guessing from elapsed time or a translated message.
-            let Error::Db(sqlx::Error::Database(refusal)) = &error else {
-                connection.disarm();
-                return Err(error);
-            };
-            let timed_out = refusal
-                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
-                .is_some_and(|pg| pg.code() == LOCK_NOT_AVAILABLE && pg.routine() == Some("ProcessInterrupts"));
-            if !timed_out {
-                connection.disarm();
-                return Err(error);
-            }
-            // The local `lock_timeout` reverted automatically when the statement failed, so
-            // reading it back on this same connection reports the session's own setting.
-            let ms = sqlx::query_scalar::<_, i64>(
-                "SELECT (extract(epoch FROM current_setting('lock_timeout')::interval) * 1000)::bigint",
-            )
-            .fetch_one(connection.connection())
-            .await?;
-            connection.disarm();
-            if ms > 0 {
-                session_budget = session_budget.min(Duration::from_millis(ms as u64));
-            }
-            if sent_limit >= session_budget {
-                return Err(error);
-            }
-            if limit == remaining {
-                return Err(Error::WaitTimeout);
-            }
-            if session_budget != Duration::MAX {
-                session_budget = session_budget.saturating_sub(sent_limit);
-            }
-        }
+        })
+        .await
     }
 
     /// Inserts one plain (non-cron) job, or finds the live job that holds its dedupe key, and emits its enqueue
@@ -2719,9 +2633,10 @@ impl Database {
         delay: Option<Duration>,
         awaited: bool,
         id: Option<Uuid>,
-        lock_timeout_ms: Option<i32>,
+        lock_limit: Option<Duration>,
         executor: impl sqlx::PgExecutor<'e>,
     ) -> Result<DatabaseEnqueueResult, Error> {
+        let lock_timeout_ms = lock_limit.map(|limit| duration_to_ms(limit) as i32);
         let mut wakeup = self.authorize_wakeup(is_due_now(job, delay));
         let notify = wakeup.notify;
         let Some(dedupe_key) = job.dedupe_key.as_deref() else {
@@ -2820,13 +2735,9 @@ impl Database {
         self.call_enqueue(&job, delay, false, None, None, &mut **transaction).await
     }
 
-    /// [`Database::enqueue_raw_delayed_result`] for a batch, in one statement.
-    /// The caller validates each job and the batch limits while collecting, and passes the `bytes` it counted. Results
-    /// come back in input order.
-    ///
-    /// A keyless batch runs as one autocommit statement, for the durability
-    /// reasoning the single keyless enqueue gives; a batch carrying dedupe keys
-    /// runs in a transaction, which its advisory locks need.
+    /// [`Database::enqueue_raw_delayed_result`] for a batch, in one transaction, which the locks of its dedupe keys
+    /// need. The caller validates each job and the batch limits while collecting, and passes the `bytes` it counted.
+    /// Results come back in input order.
     pub(crate) async fn enqueue_batch_validated_result(
         &self,
         batch: EnqueueBatch,
@@ -2835,37 +2746,25 @@ impl Database {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
-        if batch.iter().any(|(job, _)| job.dedupe_key.is_some()) {
-            let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-            let upload = Duration::from_secs((bytes / MIN_BATCH_UPLOAD_RATE) as u64);
-            let begin = begin_sql(IDLE_TRANSACTION_TIMEOUT + upload, None);
-            let mut transaction = connection.begin_transaction_with(sqlx::AssertSqlSafe(begin)).await?;
-            transaction.disarm();
-            let results = match self.enqueue_batch_validated_in(transaction.as_transaction_mut(), batch).await {
-                Ok(results) => results,
-                Err(error) => {
-                    if matches!(&error, Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) {
+        let upload = Duration::from_secs((bytes / MIN_BATCH_UPLOAD_RATE) as u64);
+        let batch = &batch;
+        self.in_lock_slices(None, &Patience { work: upload, ..Patience::default() }, || {
+            async move |connection: &mut PoolConnectionGuard, lock_limit| {
+                let begin = begin_sql(IDLE_TRANSACTION_TIMEOUT + upload, Some(lock_limit));
+                let mut transaction = connection.begin_transaction_with(sqlx::AssertSqlSafe(begin)).await?;
+                let results = self.enqueue_batch_validated_in(transaction.as_transaction_mut(), batch).await;
+                match &results {
+                    Ok(_) => transaction.commit().await?,
+                    // A session the server ended cannot roll back, and `results` says why it was ended.
+                    Err(Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) => {
                         let _ = transaction.rollback().await;
                     }
-                    return Err(error);
+                    Err(_) => {}
                 }
-            };
-            transaction.commit().await?;
-            return Ok(results);
-        }
-        let ids = batch.iter().map(|_| Uuid::now_v7()).collect::<Vec<_>>();
-        let rows = batch.iter().zip(&ids).map(|((job, delay), id)| (*id, job, *delay)).collect::<Vec<_>>();
-        let inserted = self.insert_jobs(&rows, &self.pool).await?;
-        // A keyless row has no conflict target, and a primary-key collision raises rather than skipping, so only a
-        // `BEFORE INSERT` trigger that skips rows can leave one out.
-        if inserted.len() != ids.len() {
-            return Err(Error::Config(format!(
-                "batch insert returned {} of {} keyless rows",
-                inserted.len(),
-                ids.len()
-            )));
-        }
-        Ok(ids.into_iter().map(DatabaseEnqueueResult::Inserted).collect())
+                results
+            }
+        })
+        .await
     }
 
     /// The batch insert under its dedupe locks. Every distinct key is locked
@@ -2887,7 +2786,7 @@ impl Database {
     pub(crate) async fn enqueue_batch_validated_in(
         &self,
         transaction: &mut sqlx::PgTransaction<'_>,
-        batch: EnqueueBatch,
+        batch: &[(JobRequest, Option<Duration>)],
     ) -> Result<Vec<DatabaseEnqueueResult>, Error> {
         let mut keys = batch.iter().filter_map(|(job, _)| job.dedupe_key.as_deref()).collect::<Vec<_>>();
         keys.sort_unstable();
@@ -2953,7 +2852,7 @@ impl Database {
             }
         }
 
-        let inserted = self.insert_jobs(&rows, &mut **transaction).await?.into_iter().collect::<HashSet<_>>();
+        let inserted = self.insert_jobs(&rows, transaction).await?.into_iter().collect::<HashSet<_>>();
         if inserted.len() == rows.len() {
             return Ok(results);
         }
@@ -2999,7 +2898,7 @@ impl Database {
                 },
             );
         }
-        for (result, (job, _)) in results.iter_mut().zip(&batch) {
+        for (result, (job, _)) in results.iter_mut().zip(batch) {
             if let Some(holder) = job.dedupe_key.as_deref().and_then(|key| replacements.get(key)) {
                 *result = holder.deduplicated();
             }
@@ -3016,8 +2915,8 @@ impl Database {
     /// was lost — for as long as they did. The waiting caller's deadline ended only the client's side of that, and sqlx
     /// pings a connection before pooling it again, so the ping waited the write out: every timed-out wait kept a
     /// pooled connection until the holder ended, and a caller retrying on `WaitTimeout` held the whole pool within a
-    /// few tries. Skipped rather than bounded as the keyed enqueue's lock wait is (see [`bound_lock_waits`]), because
-    /// a missed registration costs one poll interval. A timed wait also bounds table locks on the server.
+    /// few tries. Skipped rather than bounded as the keyed enqueue's lock wait is (see [`Database::in_lock_slices`]),
+    /// because a missed registration costs one poll interval. A timed wait also bounds table locks on the server.
     ///
     /// `FOR NO KEY UPDATE` is the lock this `UPDATE` takes on the row anyway, so the row is skipped exactly when the
     /// write would have waited.
@@ -3099,21 +2998,25 @@ impl Database {
     /// leaves one, but releases before 0.5 did: their `cronexpr` skipped December for a schedule on the month's last
     /// day or weekday, and the January cursor they stored would skip that December again. A cursor brought back to an
     /// occurrence a peer has just published is harmless, since the occurrence is already claimed.
+    ///
+    /// The upsert locks the row it conflicts with even when its `WHERE` then writes nothing, so it waits for whatever
+    /// holds the row: a peer's publication for a few round trips, but an operator's `SELECT ... FOR UPDATE`, or a
+    /// session left open in a transaction, for as long as they last. `lock_wait` ends that wait on the server, where a
+    /// caller that stopped waiting would leave it, along with the pooled connection it runs on.
     pub(crate) async fn reconcile_cron(
         &self,
         entry: &JobCronEntry,
         now: Timestamp,
-        lock_wait: Option<Duration>,
+        lock_wait: Duration,
     ) -> Result<DatabaseCronAuthority, Error> {
         let revision = i64::try_from(entry.options.revision)
             .map_err(|_| Error::Config("cron revision must fit PostgreSQL bigint".into()))?;
         let next_run_at = entry.next_occurrence(now)?;
         let policy = entry.options.misfire.kind();
         let grace_ms = entry.options.misfire.grace_ms();
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         let mut tx = connection.begin_transaction().await?;
-        let wait = lock_wait.unwrap_or(CRON_RECONCILE_LOCK_WAIT);
-        limit_transaction_lock_wait(tx.as_transaction_mut(), wait).await?;
+        limit_transaction_lock_wait(tx.as_transaction_mut(), lock_wait).await?;
         let upserted = sqlx::query(
             r#"
             INSERT INTO pgqueue.cron_schedules AS stored (
@@ -3216,18 +3119,20 @@ impl Database {
     }
 
     pub(crate) async fn cron_schedules(&self) -> Result<Vec<CronScheduleInfo>, Error> {
-        let rows = sqlx::query_as::<_, StoredCron>(
-            "SELECT name, dedupe_key, expression, next_run_at, last_success_at,
-                    GREATEST(last_success_at, tracked_since) AS counted_from
-             FROM pgqueue.cron_schedules
-             WHERE queue = $1
-             ORDER BY name, dedupe_key",
-        )
-        .bind(&self.name)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .fetch_rows(|| {
+                sqlx::query(
+                    "SELECT name, dedupe_key, expression, next_run_at, last_success_at,
+                            GREATEST(last_success_at, tracked_since) AS counted_from
+                     FROM pgqueue.cron_schedules
+                     WHERE queue = $1
+                     ORDER BY name, dedupe_key",
+                )
+                .bind(&self.name)
+            })
+            .await?;
         rows.into_iter()
-            .map(|row| {
+            .map(|row: StoredCron| {
                 let next_success_due_at = parse_cron(&row.expression)
                     .and_then(|cron| cron.next_occurrence(row.counted_from))
                     .map_err(|error| Error::Config(format!("stored cron {:?}: {error}", row.dedupe_key)))?;
@@ -3244,14 +3149,15 @@ impl Database {
     }
 
     pub(crate) async fn remove_cron_schedule(&self, dedupe_key: &str) -> Result<bool, Error> {
-        Ok(sqlx::query_scalar::<_, bool>(
-            "DELETE FROM pgqueue.cron_schedules WHERE queue = $1 AND dedupe_key = $2 RETURNING true",
-        )
-        .bind(&self.name)
-        .bind(dedupe_key)
-        .fetch_optional(&self.pool)
-        .await?
-        .is_some())
+        let deleted = self
+            .run_statement(&Patience::default(), || {
+                let delete = sqlx::query("DELETE FROM pgqueue.cron_schedules WHERE queue = $1 AND dedupe_key = $2")
+                    .bind(&self.name)
+                    .bind(dedupe_key);
+                async move |connection: &mut PgConnection| delete.execute(connection).await
+            })
+            .await?;
+        Ok(deleted.rows_affected() != 0)
     }
 
     /// The subset of `dedupe_keys` a scheduling pass has anything to do for:
@@ -3292,33 +3198,23 @@ impl Database {
         Ok(keys.into_iter().collect())
     }
 
+    /// Publishes the cron's occurrence if it is due by now or, in a burst, by its boundary `through`. The server ends
+    /// each wait for a lock after `lock_wait`, or after the session's own `lock_timeout` if that is shorter.
     pub(crate) async fn schedule_cron(
         &self,
         entry: &JobCronEntry,
-        pass: CronPass,
+        through: Option<Timestamp>,
+        lock_wait: Duration,
     ) -> Result<DatabaseCronScheduleResult, Error> {
         let revision = i64::try_from(entry.options.revision)
             .map_err(|_| Error::Config("cron revision must fit PostgreSQL bigint".into()))?;
         let policy = entry.options.misfire.kind();
         let grace_ms = entry.options.misfire.grace_ms();
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         let mut tx = connection.begin_transaction().await?;
-        let mut bounded = false;
-        let mut session_lock_timeout = None;
         let outcome: Result<(DatabaseCronScheduleResult, bool), Error> = async {
             // A direct SQL writer can hold either unique index without taking the advisory lock.
-            let through = match pass {
-                CronPass::Continuous { lock_wait } => {
-                    session_lock_timeout = limit_transaction_lock_wait(tx.as_transaction_mut(), lock_wait).await?;
-                    None
-                }
-                CronPass::Burst { through, deadline } => {
-                    bounded = bound_lock_waits(tx.as_transaction_mut(), deadline)
-                        .await?
-                        .ok_or(Error::WorkerTask(CRON_PASS_DEADLINE_EXCEEDED))?;
-                    Some(through)
-                }
-            };
+            let session_lock_timeout = limit_transaction_lock_wait(tx.as_transaction_mut(), lock_wait).await?;
             let observed = sqlx::query_as::<_, ObservedCron>(
                 r#"
                 SELECT name, expression, revision, misfire_policy, grace_ms,
@@ -3406,7 +3302,7 @@ impl Database {
                 // logged "locked by another transaction; occurrence deferred" for an occurrence that had just been
                 // published, on most occurrences of every cron with more than one worker. A fresh statement sees the
                 // peer's commit, so a row still due here is one somebody holds: a peer still publishing it, or an
-                // outside holder, which the scheduler tells apart by whether its next pass finds the row held again.
+                // outside holder, which the scheduler tells apart by how many passes in a row find the row held.
                 // A burst waited for the lock instead, so its empty claim is not due.
                 let contended = through.is_none()
                     && sqlx::query_scalar::<_, bool>(
@@ -3580,9 +3476,9 @@ impl Database {
             // revision/definition guards here would only add an outcome that cannot
             // occur and so can never be tested.
             //
-            // It also ends the pass's share of lock waits. The commit waits its turn behind every other transaction
-            // that notifies, and with many crons due at once, a share of a few milliseconds rolled back every
-            // publication, pass after pass, on a server whose commits took longer than that.
+            // It also ends a continuous pass's share of lock waits. The commit waits its turn behind every other
+            // transaction that notifies, and with many crons due at once, a share of a few milliseconds rolled back
+            // every publication, pass after pass, on a server whose commits took longer than that.
             let timely = sqlx::query_scalar::<_, bool>(
                 r#"
                 UPDATE pgqueue.cron_schedules
@@ -3600,7 +3496,7 @@ impl Database {
             .bind(&entry.dedupe_key)
             .bind(next_run_at.to_sqlx())
             .bind(publication_deadline.to_sqlx())
-            .bind(&session_lock_timeout)
+            .bind(session_lock_timeout.as_ref().filter(|_| through.is_none()))
             .fetch_one(&mut *tx)
             .await?;
             // An index wait can run past grace even after the advisory lock is ours. Roll
@@ -3611,17 +3507,35 @@ impl Database {
             Ok((result, true))
         }
         .await;
-        let refused = |error| match pass {
-            CronPass::Continuous { .. } => Ok(DatabaseCronScheduleResult::Contended),
-            CronPass::Burst { .. } if bounded => Err(Error::WorkerTask(CRON_PASS_DEADLINE_EXCEEDED)),
-            CronPass::Burst { .. } => Err(error),
-        };
         match outcome {
-            Ok((result, true)) => match tx.commit().await.map_err(Error::from) {
+            // Bounded, so that a connection that goes silent still leaves the pass time to look the occurrence up.
+            Ok((result, true)) => match answer_within(self.io_timeout() * 3, tx.commit()).await.map_err(Error::from) {
                 Ok(()) => Ok(result),
                 // The wait for PostgreSQL's notification lock, refused before anything was committed.
-                Err(error) if is_lock_refusal(&error) => refused(error),
-                Err(error) => Err(error),
+                Err(error) if is_lock_refusal(&error) => Ok(DatabaseCronScheduleResult::Contended),
+                Err(error @ Error::Db(sqlx::Error::Database(_))) => Err(error),
+                Err(error) => {
+                    // The commit may have gone through and lost its reply with the connection. No later pass would find
+                    // the occurrence due, so nothing would ever log that it was published, which alerts wait for.
+                    drop(connection);
+                    let DatabaseCronScheduleResult::Published { id, .. } = result else {
+                        return Err(error);
+                    };
+                    // It holds this lock until it is through.
+                    let ended =
+                        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(length($2)::text || ':' || $2 || $3))")
+                            .bind(self.dedupe_enqueue_lock_key)
+                            .bind(&self.name)
+                            .bind(&entry.dedupe_key);
+                    let published =
+                        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pgqueue.jobs WHERE id = $1)")
+                            .bind(id);
+                    let published = self.worker_query(async move |conn| {
+                        ended.execute(&mut *conn).await?;
+                        published.fetch_one(conn).await
+                    });
+                    if let Ok(true) = published.await { Ok(result) } else { Err(error) }
+                }
             },
             Ok((result, false)) => {
                 tx.rollback().await?;
@@ -3629,16 +3543,10 @@ impl Database {
             }
             Err(error) if is_lock_refusal(&error) => {
                 tx.rollback().await?;
-                refused(error)
+                Ok(DatabaseCronScheduleResult::Contended)
             }
             Err(error) => {
-                if matches!(
-                    &error,
-                    Error::Db(sqlx::Error::Database(_))
-                        | Error::Config(_)
-                        | Error::DedupeRace(_)
-                        | Error::WorkerTask(_)
-                ) {
+                if matches!(&error, Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) {
                     let _ = tx.rollback().await;
                 }
                 Err(error)
@@ -3691,10 +3599,10 @@ impl Database {
     /// one array datum, which PostgreSQL caps at 1 GiB, and `jsonb` stores an array of small numbers in six times its
     /// JSON text: a batch well inside [`crate::MAX_ENQUEUE_BATCH_BYTES`] failed with `54000` after the server parsed
     /// all of it into memory at once.
-    async fn insert_jobs<'e>(
+    async fn insert_jobs(
         &self,
         rows: &[(Uuid, &JobRequest, Option<Duration>)],
-        executor: impl sqlx::PgExecutor<'e>,
+        connection: &mut PgConnection,
     ) -> Result<Vec<Uuid>, Error> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -3794,7 +3702,7 @@ impl Database {
         .bind(&delays)
         .bind(&meta_refs)
         .bind(wakeup.notify)
-        .fetch_all(executor)
+        .fetch_all(connection)
         .await?;
         if !inserted.is_empty() {
             wakeup.commit();
@@ -4052,20 +3960,20 @@ impl Database {
             (Some(_), None) => JOBS_BY_STATUS_SQL,
             (None, None) => JOBS_PAGE_SQL,
         };
-        let mut query =
-            sqlx::query_as::<_, JobRow>(sql).bind(&self.name).bind(before_enqueued_at).bind(before_id).bind(limit);
-        let all;
-        if status.is_some() {
-            query = query.bind(status.as_slice());
-        } else if name.is_some() {
-            all = JobStatus::ALL.map(JobStatus::as_str);
-            query = query.bind(all.as_slice());
-        }
-        if let Some(name) = name {
-            query = query.bind(name);
-        }
-        // Prepared afresh, as in `counts`: a plan cached while the table was nearly empty sorts all of it.
-        Ok(query.persistent(false).fetch_all(&self.pool).await?)
+        let all = JobStatus::ALL.map(JobStatus::as_str);
+        self.fetch_rows(|| {
+            let mut query = sqlx::query(sql).bind(&self.name).bind(before_enqueued_at).bind(before_id).bind(limit);
+            if status.is_some() {
+                query = query.bind(status.as_slice());
+            } else if name.is_some() {
+                query = query.bind(all.as_slice());
+            }
+            if let Some(name) = name {
+                query = query.bind(name);
+            }
+            query
+        })
+        .await
     }
 
     /// Five independent scalar aggregates, not five `FILTER`s over one scan.
@@ -4086,11 +3994,10 @@ impl Database {
     /// the `queued` rows exactly as the single scan did. `oldest_ready_at` is
     /// [`oldest_ready_at_sql!`]'s bounded walk of `jobs_dashboard_ready_idx`.
     ///
-    /// Prepared afresh for each call, which costs a round trip. A plan cached while the table was nearly empty scans
-    /// it, and that walk then scanned it once a step: eleven seconds with 1,000 requeued rows ahead of a 100,000-row
-    /// burst.
+    /// Its transaction has it planned for each call. A plan cached while the table was nearly empty scans it, and that
+    /// walk then scanned it once a step: eleven seconds with 1,000 requeued rows ahead of a 100,000-row burst.
     pub(crate) async fn counts(&self) -> Result<QueueCounts, Error> {
-        Ok(sqlx::query_as::<_, QueueCounts>(concat!(
+        const COUNTS_SQL: &str = concat!(
             r#"
             SELECT
                 (SELECT COUNT(*) FROM pgqueue.jobs
@@ -4109,11 +4016,12 @@ impl Database {
             oldest_ready_at_sql!(),
             r#" AS oldest_ready_at
             "#
-        ))
-        .bind(&self.name)
-        .persistent(false)
-        .fetch_one(&self.pool)
-        .await?)
+        );
+        self.run_statement(&Patience::default(), || {
+            let query = sqlx::query_as::<_, QueueCounts>(COUNTS_SQL).bind(&self.name);
+            async move |connection: &mut PgConnection| query.fetch_one(connection).await
+        })
+        .await
     }
 
     /// Deletes up to `limit` queued jobs of this queue, oldest due first, and
@@ -4125,27 +4033,30 @@ impl Database {
         if limit == 0 {
             return Err(Error::Config("purge limit must be at least one job".into()));
         }
-        let deleted = sqlx::query_scalar::<_, i64>(PURGE_QUEUED_JOBS_SQL)
-            .bind(&self.name)
-            .bind(name)
-            .bind(i64::from(limit))
-            // Prepared afresh, as in `counts`: a plan cached while the table was nearly empty reads all of it twice a
-            // call, and emptying a queue takes many calls.
-            .persistent(false)
-            .fetch_one(&self.pool)
+        // An hour, for a purge of many millions of rows.
+        let patience = Patience { work: self.io_timeout() * 360, ..Patience::default() };
+        let deleted = self
+            .run_statement(&patience, || {
+                let purge = sqlx::query_scalar::<_, i64>(PURGE_QUEUED_JOBS_SQL)
+                    .bind(&self.name)
+                    .bind(name)
+                    .bind(i64::from(limit));
+                async move |connection: &mut PgConnection| purge.fetch_one(connection).await
+            })
             .await?;
         Ok(u64::try_from(deleted).unwrap_or_default())
     }
 
     pub(crate) async fn workers_page(&self, limit: i64, after: Option<WorkerCursor>) -> Result<Vec<WorkerInfo>, Error> {
         let (after_started_at, after_id) = after.map(|cursor| (cursor.started_at, cursor.id)).unzip();
-        Ok(sqlx::query_as::<_, WorkerInfo>(WORKERS_PAGE_SQL)
-            .bind(&self.name)
-            .bind(after_started_at.map(|timestamp| timestamp.to_sqlx()))
-            .bind(after_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?)
+        self.fetch_rows(|| {
+            sqlx::query(WORKERS_PAGE_SQL)
+                .bind(&self.name)
+                .bind(after_started_at.map(|timestamp| timestamp.to_sqlx()))
+                .bind(after_id)
+                .bind(limit)
+        })
+        .await
     }
 
     pub(crate) async fn write_worker_info(
@@ -4157,41 +4068,12 @@ impl Database {
         intake: LeaseIntake,
     ) -> Result<(), Error> {
         validate_worker_info(&stats, metadata.as_ref(), ttl)?;
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-        // Renew an existing lease in one round trip. Take the lock before evaluating the
-        // timestamps, including when another transaction releases the row without changing it.
-        // This consumer controls its session's lock policy, just as on the upsert path.
-        connection.disarm();
-        let renewed = sqlx::query(
-            "UPDATE pgqueue.workers SET stats = $3, metadata = $5, heartbeat_at = clock_timestamp(),
-                 expires_at = clock_timestamp() + ($4::bigint * interval '1 millisecond'),
-                 accepting = accepting OR $6
-             WHERE id = (SELECT id FROM pgqueue.workers WHERE id = $1 AND queue = $2 FOR NO KEY UPDATE)",
-        )
-        .bind(worker_id)
-        .bind(&self.name)
-        .bind(&stats)
-        .bind(duration_to_ms(ttl))
-        .bind(&metadata)
-        .bind(intake.reopens())
-        .execute(connection.connection())
-        .await?;
-        if renewed.rows_affected() == 1 {
-            return Ok(());
-        }
-        // A concurrent insert or delete can delay a new lease. Keep any timestamp
-        // correction in the same transaction so nobody observes an already stale lease.
-        let mut transaction = connection.begin_transaction().await?;
-        transaction.disarm();
-        let query = self.worker_info_query(worker_id, stats, metadata, ttl, intake);
-        let written = match upsert_lease(&mut transaction, query).await {
-            Ok(written) => written,
-            Err(error) => {
-                let _ = transaction.rollback().await;
-                return Err(error.into());
-            }
-        };
-        transaction.commit().await?;
+        let written = self
+            .run_statement(&Patience::default(), || {
+                let query = self.worker_info_query(worker_id, stats.clone(), metadata.clone(), ttl, intake);
+                async move |connection: &mut PgConnection| upsert_lease(connection, query).await
+            })
+            .await?;
         worker_info_written(worker_id, written)
     }
 
@@ -4205,12 +4087,12 @@ impl Database {
     /// went to the back of the queue: with every acquire waiting longer than the deadline but within the acquire
     /// timeout every other worker operation tolerates, no heartbeat ever landed — so a connection is still waited for
     /// under the pool's `acquire_timeout` alone. But an idle one is taken as it is, never through `acquire`, which
-    /// pings it first with nothing but that same 30s timeout to bound the ping: a connection that went dead while
-    /// idle never answers one, and held the write for the whole default lease. Taken as it is, it costs the write
-    /// its deadline instead, and a write that does not come back closes its connection rather than leaving sqlx to
-    /// ping it on the way back into the pool. And a write abandoned on the client alone, behind an operator's
-    /// transaction holding the lease row, kept its connection until that transaction ended, so a retrying loop
-    /// parked one more pooled connection per retry until none was left.
+    /// pings it first and, in a pool the application made, has nothing but that same 30s timeout to bound the ping: a
+    /// connection that went dead while idle never answers one, and held the write for the whole default lease. Taken
+    /// as it is, it costs the write its deadline instead, and a write that does not come back closes its connection
+    /// rather than leaving sqlx to ping it on the way back into the pool. And a write abandoned on the client alone,
+    /// behind an operator's transaction holding the lease row, kept its connection until that transaction ended, so a
+    /// retrying loop parked one more pooled connection per retry until none was left.
     pub(crate) async fn write_worker_lease_within(
         &self,
         worker_id: Uuid,
@@ -4480,7 +4362,7 @@ impl Database {
 
     pub(crate) async fn now(&self) -> Result<Timestamp, Error> {
         // No relation to lock, so this read needs only the cancellation guard.
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         let now =
             sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT now()").fetch_one(connection.connection()).await?;
         connection.disarm();
@@ -4517,34 +4399,38 @@ impl Database {
 
     /// Only read the body the waiter will consume. A scheduled retry can retain a large error for hours,
     /// and an unrelated JSON result from a SQL writer may be too deeply nested to decode.
+    ///
+    /// Without an imminent `deadline`, the read fails once it has gone unanswered for `patience`. That doubles then, in
+    /// case the connection is not gone but slow to deliver a large result.
     pub(crate) async fn job_outcome(
         &self,
         id: Uuid,
         for_waiter: bool,
         deadline: Option<tokio::time::Instant>,
+        patience: &mut Duration,
     ) -> Result<Option<DatabaseJobOutcome>, Error> {
         // A fixed-slice refusal is a failed poll. Let wait_inner apply its usual backoff.
         let waiter_timeout = self.waiter_lock_timeout();
         let deadline = waiter_lock_deadline(deadline, waiter_timeout);
         if deadline.is_none() {
-            let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-            let outcome = sqlx::query_as::<_, DatabaseJobOutcome>(
+            let mut connection = self.acquire().await?;
+            let query = sqlx::query_as::<_, DatabaseJobOutcome>(
                 "SELECT status, attempts, awaited, result, error FROM pgqueue.job_outcome($1, $2, $3, $4)",
             )
             .bind(id)
             .bind(&self.name)
             .bind(for_waiter)
-            .bind(waiter_timeout.as_millis() as i32)
-            .fetch_optional(connection.connection())
-            .await;
-            return match outcome {
+            .bind(waiter_timeout.as_millis() as i32);
+            return match answer_within(*patience, query.fetch_optional(connection.connection())).await {
                 Ok(outcome) => {
                     connection.disarm();
                     Ok(outcome)
                 }
                 Err(error) => {
-                    if matches!(&error, sqlx::Error::Database(_)) {
-                        connection.disarm();
+                    match &error {
+                        sqlx::Error::Database(_) => connection.disarm(),
+                        sqlx::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => *patience *= 2,
+                        _ => {}
                     }
                     Err(error.into())
                 }
@@ -4565,11 +4451,16 @@ impl Database {
     }
 
     pub(crate) async fn job(&self, id: Uuid) -> Result<Option<JobRow>, Error> {
-        Ok(sqlx::query_as::<_, JobRow>(concat!(job_rows_sql!(), "WHERE id = $1 AND queue IS NOT DISTINCT FROM $2"))
+        self.run_statement(&Patience::default(), || {
+            let query = sqlx::query_as::<_, JobRow>(concat!(
+                job_rows_sql!(),
+                "WHERE id = $1 AND queue IS NOT DISTINCT FROM $2"
+            ))
             .bind(id)
-            .bind(&self.name)
-            .fetch_optional(&self.pool)
-            .await?)
+            .bind(&self.name);
+            async move |connection: &mut PgConnection| query.fetch_optional(connection).await
+        })
+        .await
     }
 
     /// A sweeper-marked `aborting` row is claimed too: the sweeper's pending
@@ -4584,10 +4475,8 @@ impl Database {
     }
 
     /// [`Database::abort`], with its wait for the job's row lock ended on the server at `deadline` when one is given
-    /// (see [`bound_lock_waits`]), for a caller that abandons the call there — the dashboard's Abort, cut off at its
-    /// request deadline. A wait still going at the deadline is refused with the `55P03` it is, and a deadline already
-    /// behind the call is reported as [`Error::WaitTimeout`] without the statement being sent; either way the job is
-    /// left as it was.
+    /// (see [`Database::attempt_by`]), for a caller that abandons the call there — the dashboard's Abort, cut off at
+    /// its request deadline. Refused the lock, or past the deadline, it leaves the job as it was.
     pub(crate) async fn abort_within(
         &self,
         id: Uuid,
@@ -4600,8 +4489,7 @@ impl Database {
         // other writer of the column answers `Error::Config`.
         validate_finalization(None, Some(reason))?;
         let reason = truncate_stored_error(reason);
-        let abort = sqlx::query_as::<_, AbortResult>(
-            r#"
+        const ABORT_SQL: &str = r#"
             WITH candidate AS (
                 SELECT id FROM pgqueue.jobs
                 WHERE id = $1
@@ -4637,39 +4525,23 @@ impl Database {
                          THEN pg_notify($4, '{"id":"' || id || '","status":"aborted"}') END) IS NULL
                        AS notify_skipped
             FROM updated
-            "#,
-        )
-        .bind(id)
-        .bind(reason.as_ref())
-        .bind(&self.name)
-        .bind(&self.done_channel)
-        .bind(SWEPT)
-        .bind(swept_marker());
-        let row = match deadline {
-            // One statement commits on its own, without the round trips of a transaction.
-            None => abort.fetch_optional(&self.pool).await?,
-            // In a transaction of its own because the bound is transaction-local. A refused wait rolls it back with
-            // nothing written.
-            Some(deadline) => {
-                let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-                let mut transaction = connection.begin_transaction().await?;
-                if bound_lock_waits(transaction.as_transaction_mut(), deadline).await?.is_none() {
-                    let _ = transaction.rollback().await;
-                    return Err(Error::WaitTimeout);
+            "#;
+        let row = self
+            .attempt_by(deadline, || {
+                let abort = sqlx::query_as::<_, AbortResult>(ABORT_SQL)
+                    .bind(id)
+                    .bind(reason.as_ref())
+                    .bind(&self.name)
+                    .bind(&self.done_channel)
+                    .bind(SWEPT)
+                    .bind(swept_marker());
+                async move |connection: &mut PoolConnectionGuard, lock_limit| {
+                    let begin = sqlx::AssertSqlSafe(begin_sql(IDLE_TRANSACTION_TIMEOUT, Some(lock_limit)));
+                    let abort = async move |connection: &mut PgConnection| abort.fetch_optional(connection).await;
+                    Ok(connection.guarded_query(begin, abort).await?)
                 }
-                let row = match abort.fetch_optional(&mut *transaction).await {
-                    Ok(row) => row,
-                    Err(error) => {
-                        if matches!(&error, sqlx::Error::Database(_)) {
-                            let _ = transaction.rollback().await;
-                        }
-                        return Err(error.into());
-                    }
-                };
-                transaction.commit().await?;
-                row
-            }
-        };
+            })
+            .await?;
 
         let Some(row) = row else {
             return Ok(false);
@@ -4703,18 +4575,7 @@ impl Database {
         // dedupe: carrying it onto a manual retry would collide with the
         // next scheduled occurrence and silently refuse the retry, so cron
         // retries run as keyless one-offs.
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
-        let mut tx = connection.begin_transaction().await?;
-        if let Some(deadline) = deadline {
-            if bound_lock_waits(tx.as_transaction_mut(), deadline).await?.is_none() {
-                let _ = tx.rollback().await;
-                return Err(Error::WaitTimeout);
-            }
-        } else {
-            tx.disarm();
-        }
-        let new_id = sqlx::query_scalar::<_, Uuid>(
-            r#"
+        const RETRY_SQL: &str = r#"
             WITH source AS MATERIALIZED (
                 UPDATE pgqueue.jobs SET retried_at = now()
                 WHERE id = $1
@@ -4759,29 +4620,33 @@ impl Database {
             )
             SELECT id, pg_notify($5, 'enqueue') IS NULL AS notified
             FROM inserted
-            "#,
-        )
-        .bind(id)
-        .bind(reason.as_ref())
-        .bind(&self.name)
-        .bind(self.dedupe_enqueue_lock_key)
-        .bind(&self.notify_channel)
-        .fetch_optional(&mut *tx)
-        .await;
-        let new_id = match new_id {
-            Ok(new_id) => new_id,
-            Err(error) => {
-                if matches!(&error, sqlx::Error::Database(_)) {
-                    let _ = tx.rollback().await;
+            "#;
+        let new_id = self
+            .attempt_by(deadline, || {
+                let retry = sqlx::query_scalar::<_, Uuid>(RETRY_SQL)
+                    .bind(id)
+                    .bind(reason.as_ref())
+                    .bind(&self.name)
+                    .bind(self.dedupe_enqueue_lock_key)
+                    .bind(&self.notify_channel);
+                async move |connection: &mut PoolConnectionGuard, lock_limit| {
+                    let begin = begin_sql(IDLE_TRANSACTION_TIMEOUT, Some(lock_limit));
+                    let mut transaction = connection.begin_transaction_with(sqlx::AssertSqlSafe(begin)).await?;
+                    let new_id = retry.fetch_optional(&mut *transaction).await;
+                    match &new_id {
+                        Ok(Some(_)) => transaction.commit().await?,
+                        // A session the server ended cannot roll back, and `new_id` says why it was ended.
+                        Ok(None) | Err(sqlx::Error::Database(_)) => {
+                            let _ = transaction.rollback().await;
+                        }
+                        Err(_) => {}
+                    }
+                    Ok(new_id?)
                 }
-                return Err(error.into());
-            }
-        };
+            })
+            .await?;
         if new_id.is_some() {
-            tx.commit().await?;
             self.counters.record_retry();
-        } else {
-            tx.rollback().await?;
         }
         Ok(new_id)
     }
@@ -4862,7 +4727,7 @@ impl Database {
             return Err(Error::Config("dequeue limit must be greater than zero".into()));
         }
 
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         let begin_claim_sql = self.begin_claim_sql();
         let mut transaction = connection.begin_transaction_with(sqlx::AssertSqlSafe(begin_claim_sql.clone())).await?;
         let claim = sqlx::query(DEQUEUE_CLAIM_SQL)
@@ -5022,8 +4887,10 @@ impl Database {
 
     /// Finishes the attempt `job` names, if it still owns its row.
     ///
-    /// Worker writes bound table locks before dispatch and shorten the row wait on the first attempt.
-    /// A custom consumer keeps its own session's lock policy.
+    /// Worker writes bound table locks before dispatch and shorten the row wait on the first attempt. A custom consumer
+    /// waits as [`Database::in_lock_slices`] does. Before that, its finish goes out like a worker's in a batch of its
+    /// own: one statement in place of the transaction the guarded finish needs, which nearly halves its cost on a slow
+    /// link. The batch leaves out a row it would have to wait for.
     pub(crate) async fn finish(
         &self,
         job: &JobRow,
@@ -5034,6 +4901,23 @@ impl Database {
     ) -> Result<bool, Error> {
         self.ensure_owns(job)?;
         validate_finalization(result, error)?;
+        if let (FinalizeMode::Consumer { .. }, Some(worker_id)) = (deadline, job.worker_id) {
+            let item = DatabaseFinishBatchItem {
+                id: job.id,
+                attempts: job.attempts,
+                status,
+                result_json: result.map(serde_json::to_string).transpose()?.map(Cow::Owned),
+                error: error.map(str::to_owned),
+            };
+            match answer_within(self.answer_timeout(), self.finish_batch(worker_id, &[item])).await {
+                Ok(finished) if !finished.is_empty() => {
+                    self.count_outcome(status);
+                    return Ok(true);
+                }
+                Ok(_) | Err(Error::Db(sqlx::Error::Database(_))) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let error = error.map(truncate_stored_error);
         self.finish_with_guards(job, status, result, error.as_deref(), deadline).await
     }
@@ -5053,9 +4937,10 @@ impl Database {
         self.finish_with_guards(job, status, result, error.as_deref(), deadline).await
     }
 
-    /// Finishes a batch of validated worker attempts in one statement under `SKIP LOCKED`, returning the
+    /// Finishes a batch of validated attempts in one statement under `SKIP LOCKED`, returning the
     /// `(id, attempts)` pairs that transitioned. Any locked or superseded row is omitted so its caller can fall back
-    /// to single-row guarded finalization.
+    /// to single-row guarded finalization. Each attempt counts its own outcome once it hears of it (see
+    /// [`Database::count_outcome`]).
     pub(crate) async fn finish_batch(
         &self,
         worker_id: Uuid,
@@ -5081,7 +4966,7 @@ impl Database {
             attempts.push(item.attempts);
         }
         let error_refs = errors.iter().map(|error| error.as_deref()).collect::<Vec<_>>();
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         let rows = sqlx::query_as::<_, (Uuid, i32, String)>(
             "SELECT id, attempts, status \
              FROM pgqueue.finish_batch($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
@@ -5113,11 +4998,6 @@ impl Database {
         };
         let mut finished = Vec::with_capacity(rows.len());
         for (id, attempt, status) in rows {
-            match status.as_str() {
-                "complete" => self.counters.record_complete(),
-                "failed" => self.counters.record_failed(),
-                _ => self.counters.record_abort(),
-            }
             tracing::debug!(job.id = %id, status = %status, queue = %self.name, "finished");
             finished.push((id, attempt));
         }
@@ -5226,7 +5106,7 @@ impl Database {
         .bind(swept_marker())
         .bind(duration_to_ms(self.sweep_grace))
         .bind(&self.notify_channel);
-        let requeued = self.worker_query(async move |conn| query.fetch_all(conn).await).await?;
+        let requeued = self.end_abandoned(jobs, JobStatus::Queued, query).await?;
         for _ in &requeued {
             self.counters.record_retry();
         }
@@ -5304,12 +5184,54 @@ impl Database {
         .bind(&self.done_channel)
         .bind(SWEPT)
         .bind(swept_marker());
-        let finished = self.worker_query(async move |conn| query.fetch_all(conn).await).await?;
+        let finished = self.end_abandoned(jobs, JobStatus::Aborted, query).await?;
         for id in &finished {
             self.counters.record_abort();
             tracing::debug!(job.id = %id, status = "aborted", queue = %self.name, "finished");
         }
         Ok(finished)
+    }
+
+    /// Runs `batch`, which leaves the abandoned `jobs` it recovers in `status`, and returns their ids.
+    ///
+    /// The batch can commit and lose its reply with its connection. No later pass finds those jobs stuck, so nothing
+    /// would ever log that they were swept, which alerts wait for. Their rows still tell.
+    async fn end_abandoned(
+        &self,
+        jobs: &[&DatabaseStuckJob],
+        status: JobStatus,
+        batch: sqlx::query::QueryScalar<'_, Postgres, Uuid, sqlx::postgres::PgArguments>,
+    ) -> Result<Vec<Uuid>, Error> {
+        let batch = self.worker_query(async move |conn| batch.fetch_all(conn).await);
+        // Bounded, so that a connection that goes silent still leaves the pass time to ask.
+        let error = match answer_within(self.io_timeout() * 3, batch).await.map_err(Error::from) {
+            Err(error) if leaves_in_doubt(&error) => error,
+            answered => return answered,
+        };
+        let recovered = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            WITH settled AS MATERIALIZED (
+                -- The lock waits for the batch's own transaction, which may still be committing.
+                SELECT id, status, attempts FROM pgqueue.jobs WHERE id = ANY($1::uuid[]) ORDER BY id FOR SHARE
+            )
+            SELECT job.id
+            FROM unnest($1::uuid[], $2::integer[]) AS job(id, attempts)
+            LEFT JOIN settled ON settled.id = job.id
+            WHERE CASE $3
+                -- Another worker may have claimed it since.
+                WHEN 'queued' THEN settled.status = 'queued' OR settled.attempts > job.attempts
+                -- Without a retention, its row was deleted.
+                ELSE settled.id IS NULL OR settled.status = $3 AND settled.attempts = job.attempts
+            END
+            "#,
+        )
+        .bind(jobs.iter().map(|job| job.id).collect::<Vec<_>>())
+        .bind(jobs.iter().map(|job| job.attempts).collect::<Vec<_>>())
+        .bind(status.as_str());
+        match self.worker_query(async move |conn| recovered.fetch_all(conn).await).await {
+            Ok(recovered) if !recovered.is_empty() => Ok(recovered),
+            _ => Err(error),
+        }
     }
 
     async fn finish_with_guards(
@@ -5345,23 +5267,24 @@ impl Database {
         // while it still carries the sweeper's markers. Folding both into one
         // predicate lets the worker finish a swept attempt with one update.
         let owner_reports_abort = status == JobStatus::Aborted;
-        let status = status.as_str();
 
-        let query = sqlx::query_as::<_, FinishResult>(FINISH_GUARDED_SQL)
-            .bind(attempt.id)
-            .bind(status)
-            .bind(result)
-            .bind(error)
-            .bind(attempt.attempts)
-            .bind(attempt.worker_id)
-            .bind(&self.name)
-            .bind(owner_reports_abort)
-            .bind(SWEPT)
-            .bind(swept_marker())
-            .bind(&self.done_channel)
-            .bind(deadline.own_bound());
+        let query = || {
+            sqlx::query_as::<_, FinishResult>(FINISH_GUARDED_SQL)
+                .bind(attempt.id)
+                .bind(status.as_str())
+                .bind(result)
+                .bind(error)
+                .bind(attempt.attempts)
+                .bind(attempt.worker_id)
+                .bind(&self.name)
+                .bind(owner_reports_abort)
+                .bind(SWEPT)
+                .bind(swept_marker())
+                .bind(&self.done_channel)
+                .bind(deadline.own_bound())
+        };
         let row = self.fetch_one_write(query, deadline, None).await?;
-        if !row.finished {
+        if !row.finished && !self.recorded_before(attempt, status, deadline).await? {
             return Ok(false);
         }
         if let Some(error) = unrecorded {
@@ -5371,13 +5294,51 @@ impl Database {
             );
         }
 
+        self.count_outcome(status);
+        tracing::debug!(job.id = %attempt.id, status = status.as_str(), queue = %self.name, "finished");
+        Ok(true)
+    }
+
+    /// Counts an attempt that left its row in `status`, once the attempt hears that this was recorded.
+    pub(crate) fn count_outcome(&self, status: JobStatus) {
         match status {
-            "complete" => self.counters.record_complete(),
-            "failed" => self.counters.record_failed(),
+            JobStatus::Queued => self.counters.record_retry(),
+            JobStatus::Complete => self.counters.record_complete(),
+            JobStatus::Failed => self.counters.record_failed(),
             _ => self.counters.record_abort(),
         }
-        tracing::debug!(job.id = %attempt.id, status, queue = %self.name, "finished");
-        Ok(true)
+    }
+
+    /// Whether an earlier try already left the row in `status`, the write this attempt was just `refused`. A try can
+    /// commit and lose its reply with its connection. Taken for a refusal, its outcome was never counted, and a failed
+    /// job never logged the line alerts match.
+    ///
+    /// Another worker may have claimed a requeued job since, and a row that is gone was deleted as its job finished. A
+    /// row with the sweeper's marker says nothing: the sweeper leaves that where it ends an attempt, and counts it.
+    async fn recorded_before(
+        &self,
+        attempt: AttemptGuard,
+        status: JobStatus,
+        refused: FinalizeMode,
+    ) -> Result<bool, Error> {
+        if !matches!(refused, FinalizeMode::Consumer { in_doubt: true } | FinalizeMode::Bounded { in_doubt: true, .. })
+        {
+            return Ok(false);
+        }
+        let query = sqlx::query_scalar::<_, bool>(
+            "SELECT error IS DISTINCT FROM $5
+                    AND (attempts = $3 AND status = $4 OR attempts > $3 AND $4 = 'queued')
+             FROM pgqueue.jobs WHERE id = $1 AND queue IS NOT DISTINCT FROM $2",
+        )
+        .bind(attempt.id)
+        .bind(&self.name)
+        .bind(attempt.attempts)
+        .bind(status.as_str())
+        .bind(SWEPT);
+        let recorded = self
+            .query_with_deadline(refused.read_deadline(), async move |conn| query.fetch_optional(conn).await)
+            .await?;
+        Ok(recorded.unwrap_or(true))
     }
 
     /// Completes a cron job and records its success on its schedule; see `pgqueue.finish_cron`.
@@ -5388,23 +5349,26 @@ impl Database {
         error: Option<&str>,
         deadline: FinalizeMode,
     ) -> Result<bool, Error> {
-        let query = sqlx::query_as::<_, FinishResult>(FINISH_CRON_SQL)
-            .bind(attempt.id)
-            .bind(result)
-            .bind(error)
-            .bind(attempt.attempts)
-            .bind(attempt.worker_id)
-            .bind(&self.name)
-            .bind(SWEPT)
-            .bind(swept_marker())
-            .bind(&self.done_channel)
-            .bind(deadline.own_bound());
-        let row = self.fetch_one_write(query, deadline, None).await?;
-        if row.finished {
+        let query = || {
+            sqlx::query_as::<_, FinishResult>(FINISH_CRON_SQL)
+                .bind(attempt.id)
+                .bind(result)
+                .bind(error)
+                .bind(attempt.attempts)
+                .bind(attempt.worker_id)
+                .bind(&self.name)
+                .bind(SWEPT)
+                .bind(swept_marker())
+                .bind(&self.done_channel)
+                .bind(deadline.own_bound())
+        };
+        let finished = self.fetch_one_write(query, deadline, None).await?.finished
+            || self.recorded_before(attempt, JobStatus::Complete, deadline).await?;
+        if finished {
             self.counters.record_complete();
             tracing::debug!(job.id = %attempt.id, status = "complete", queue = %self.name, "finished");
         }
-        Ok(row.finished)
+        Ok(finished)
     }
 
     /// See [`Database::finish`] for the lock policy.
@@ -5479,9 +5443,10 @@ impl Database {
     }
 
     /// Requeues a batch of `worker_id`'s claims at shutdown in one statement, under the guards and with the refund of
-    /// [`Database::requeue_shutdown`], and returns the claims it requeued. Each claim is its job's id, its attempt
-    /// number and the error to store. A row another transaction holds locked, and one the guards refuse, is left out,
-    /// for the caller to give back one at a time. `own` is as in [`Database::fetch_one_write`].
+    /// [`Database::requeue_shutdown`], and returns the claims it requeued, for the caller to count as in
+    /// [`Database::finish_batch`]. Each claim is its job's id, its attempt number and the error to store. A row another
+    /// transaction holds locked, and one the guards refuse, is left out, for the caller to give back one at a time.
+    /// `own` is as in [`Database::fetch_one_write`].
     pub(crate) async fn requeue_shutdown_batch(
         &self,
         claims: &[(Uuid, i32, &str)],
@@ -5492,19 +5457,18 @@ impl Database {
         for (_, _, error) in claims {
             validate_finalization(None, Some(error))?;
         }
-        let query = sqlx::query_as::<_, (Vec<Uuid>, Vec<i32>)>(REQUEUE_SHUTDOWN_BATCH_SQL)
-            .bind(claims.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
-            .bind(claims.iter().map(|(_, attempts, _)| *attempts).collect::<Vec<_>>())
-            .bind(worker_id)
-            .bind(&self.name)
-            .bind(claims.iter().map(|(_, _, error)| truncate_stored_error(error)).collect::<Vec<_>>())
-            .bind(SWEPT)
-            .bind(swept_marker())
-            .bind(&self.notify_channel);
+        let query = || {
+            sqlx::query_as::<_, (Vec<Uuid>, Vec<i32>)>(REQUEUE_SHUTDOWN_BATCH_SQL)
+                .bind(claims.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
+                .bind(claims.iter().map(|(_, attempts, _)| *attempts).collect::<Vec<_>>())
+                .bind(worker_id)
+                .bind(&self.name)
+                .bind(claims.iter().map(|(_, _, error)| truncate_stored_error(error)).collect::<Vec<_>>())
+                .bind(SWEPT)
+                .bind(swept_marker())
+                .bind(&self.notify_channel)
+        };
         let (requeued, attempts) = self.fetch_one_write(query, deadline, own).await?;
-        for _ in &requeued {
-            self.counters.record_retry();
-        }
         Ok(requeued.into_iter().zip(attempts).collect())
     }
 
@@ -5546,13 +5510,13 @@ impl Database {
     /// claim on: decrementing it would let a displaced attempt's writes land on
     /// the row again. The refund is therefore permanent and cumulative, and it
     /// shows. A job configured with three attempts that four rolling restarts
-    /// caught mid-flight carries `attempts = 4, max_attempts = 7` afterwards, so
-    /// the dashboard renders `4/7` where an untouched job of the same
-    /// configuration renders `0/3`. What the pair *means* is unchanged — the
-    /// difference is still the three tries the job was given, none of them spent
-    /// on a shutdown — but neither numeral is the one it was enqueued with. The
-    /// row's `refunds = 4` is what tells the two apart wherever the attempts
-    /// *spent* matter: the retry backoff and `JobContext::attempt`.
+    /// caught mid-flight carries `attempts = 4, max_attempts = 7` afterwards,
+    /// where an untouched job of the same configuration carries 0 and 3. What
+    /// the pair *means* is unchanged — the difference is still the three tries
+    /// the job was given, none of them spent on a shutdown — but neither numeral
+    /// is the one it was enqueued with. The row's `refunds = 4` is what tells
+    /// the two apart wherever the attempts *spent* matter: the dashboard, which
+    /// shows `0/3` for both, the retry backoff and `JobContext::attempt`.
     async fn requeue_guarded(
         &self,
         attempt: AttemptGuard,
@@ -5561,23 +5525,203 @@ impl Database {
         guards: DatabaseRequeueGuards,
         deadline: FinalizeMode,
     ) -> Result<bool, Error> {
-        let query = sqlx::query_as::<_, RequeueResult>(REQUEUE_GUARDED_SQL)
-            .bind(attempt.id)
-            .bind(duration_to_ms(delay))
-            .bind(error)
-            .bind(attempt.attempts)
-            .bind(attempt.worker_id)
-            .bind(&self.name)
-            .bind(guards.refund_attempt)
-            .bind(guards.allow_running)
-            .bind(guards.allow_swept_abort)
-            .bind(SWEPT)
-            .bind(swept_marker())
-            .bind(&self.notify_channel)
-            .bind(guards.close_intake)
-            .bind(None::<jiff_sqlx::Timestamp>)
-            .bind(deadline.own_bound());
-        Ok(self.fetch_one_write(query, deadline, None).await?.requeued)
+        let query = || {
+            sqlx::query_as::<_, RequeueResult>(REQUEUE_GUARDED_SQL)
+                .bind(attempt.id)
+                .bind(duration_to_ms(delay))
+                .bind(error)
+                .bind(attempt.attempts)
+                .bind(attempt.worker_id)
+                .bind(&self.name)
+                .bind(guards.refund_attempt)
+                .bind(guards.allow_running)
+                .bind(guards.allow_swept_abort)
+                .bind(SWEPT)
+                .bind(swept_marker())
+                .bind(&self.notify_channel)
+                .bind(guards.close_intake)
+                .bind(None::<jiff_sqlx::Timestamp>)
+                .bind(deadline.own_bound())
+        };
+        Ok(self.fetch_one_write(query, deadline, None).await?.requeued
+            || self.recorded_before(attempt, JobStatus::Queued, deadline).await?)
+    }
+
+    /// A pooled connection for one of the queue's own operations.
+    async fn acquire(&self) -> Result<PoolConnectionGuard, sqlx::Error> {
+        let error = match self.pool.acquire().await {
+            Ok(connection) => return Ok(PoolConnectionGuard::new(connection)),
+            Err(error) => error,
+        };
+        if matches!(error, sqlx::Error::PoolTimedOut) {
+            // A pool the application made hands out an idle connection once it answers a ping, and that ping can wait
+            // for the whole `acquire_timeout`. A failover can leave all of them silent, and each cost another operation
+            // as much, so the rest are tested together. They are taken first, since a sound one goes back to the pool.
+            let idle = std::iter::from_fn(|| self.pool.try_acquire()).map(PoolConnectionGuard::new).collect::<Vec<_>>();
+            for mut connection in idle {
+                let timeout = self.io_timeout();
+                tokio::spawn(async move {
+                    if answer_within(timeout, connection.connection().ping()).await.is_ok() {
+                        connection.disarm();
+                    }
+                });
+            }
+        }
+        Err(error)
+    }
+
+    /// Makes `attempt`, and makes it again for as long as another transaction holds a lock it needs.
+    ///
+    /// For the callers outside this crate, who can drop a call at any time. Its connection is closed then: returned to
+    /// the pool, it would keep its slot until the dropped statement has ended, which a connection that went silent
+    /// never reports. The server does not notice that while the statement waits for a lock (see
+    /// [`GuardedTransaction`]), so `attempt` has it end each lock wait at the limit it is given. Between two attempts,
+    /// the slot is free.
+    ///
+    /// An attempt that is refused a lock loses its place in the queue for it. Under one fixed limit, a call that waited
+    /// for a dedupe key which others kept locked in turn never got it. So the limit doubles with each refusal, and a
+    /// dropped call's statement waits on for about as long as the call itself had waited, at most.
+    ///
+    /// A `lock_timeout` of the session's own still ends the wait as a whole, with the refusal it is, and so does
+    /// `deadline`, with [`Error::WaitTimeout`].
+    async fn in_lock_slices<T, A>(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        patience: &Patience,
+        attempt: impl Fn() -> A,
+    ) -> Result<T, Error>
+    where
+        A: AsyncFnOnce(&mut PoolConnectionGuard, Duration) -> Result<T, Error>,
+    {
+        let mut session_budget = Duration::MAX;
+        let mut longest_wait = self.waiter_lock_timeout();
+        loop {
+            if deadline.is_some_and(|at| at <= tokio::time::Instant::now()) {
+                return Err(Error::WaitTimeout);
+            }
+            let mut connection = self.acquire().await?;
+            let now = tokio::time::Instant::now();
+            let remaining = deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
+            if remaining.is_zero() {
+                connection.disarm();
+                return Err(Error::WaitTimeout);
+            }
+            let slice = remaining.min(session_budget).min(longest_wait);
+            // The server is told whole milliseconds, and reads zero as "wait forever".
+            let limit = Duration::from_millis(duration_to_ms(slice).clamp(1, i64::from(i32::MAX)) as u64);
+            // An attempt can wait for several locks, one after the other.
+            let silence = (self.answer_timeout() + patience.work).max(limit * 6);
+            let answered = {
+                let mut attempt = std::pin::pin!(attempt()(&mut connection, limit));
+                loop {
+                    tokio::select! {
+                        // Goes around once more, to wait for as long again.
+                        () = patience.progress.notified() => {}
+                        answered = answer_within(silence, attempt.as_mut()) => break answered,
+                    }
+                }
+            };
+            let error = match answered {
+                Ok(result) => {
+                    connection.disarm();
+                    return Ok(result);
+                }
+                Err(error) => error,
+            };
+            if !matches!(&error, Error::Db(sqlx::Error::Database(_)) | Error::Config(_) | Error::DedupeRace(_)) {
+                return Err(error);
+            }
+            // A trigger's NOWAIT can also report 55P03, even after a long delay. PostgreSQL
+            // raises lock timeouts from ProcessInterrupts. Fail closed if a proxy omits the
+            // source routine rather than guessing from elapsed time or a translated message.
+            let timed_out = matches!(&error, Error::Db(sqlx::Error::Database(refusal)) if refusal
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .is_some_and(|pg| pg.code() == LOCK_NOT_AVAILABLE && pg.routine() == Some("ProcessInterrupts")));
+            if !timed_out {
+                connection.disarm();
+                return Err(error);
+            }
+            // The attempt's own limit ended with its transaction, so reading `lock_timeout` back on this same
+            // connection reports the session's setting.
+            connection.close_on_drop = true;
+            let setting = sqlx::query_scalar::<_, i64>(
+                "SELECT (extract(epoch FROM current_setting('lock_timeout')::interval) * 1000)::bigint",
+            );
+            let ms = answer_within(self.answer_timeout(), setting.fetch_one(connection.connection())).await?;
+            connection.disarm();
+            if ms > 0 {
+                session_budget = session_budget.min(Duration::from_millis(ms as u64));
+            }
+            if limit >= session_budget {
+                return Err(error);
+            }
+            if slice == remaining {
+                return Err(Error::WaitTimeout);
+            }
+            if session_budget != Duration::MAX {
+                session_budget = session_budget.saturating_sub(limit);
+            }
+            longest_wait = longest_wait.saturating_mul(2);
+        }
+    }
+
+    /// [`Database::in_lock_slices`] for one statement of a caller without a deadline. It runs in a transaction of its
+    /// own, which also has it planned for the tables as they are now (see [`BEGIN_BOUNDED_TRANSACTION_SQL`]).
+    async fn run_statement<T, S>(&self, patience: &Patience, statement: impl Fn() -> S) -> Result<T, Error>
+    where
+        S: AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
+    {
+        self.in_lock_slices(None, patience, || {
+            let statement = statement();
+            async move |connection: &mut PoolConnectionGuard, lock_limit| {
+                let begin = begin_sql(IDLE_TRANSACTION_TIMEOUT, Some(lock_limit));
+                Ok(connection.guarded_query(sqlx::AssertSqlSafe(begin), statement).await?)
+            }
+        })
+        .await
+    }
+
+    /// [`Database::run_statement`] for a query that can return many rows. A large page takes a slow link longer than
+    /// [`Database::answer_timeout`], so each row that arrives gives the rest as long again.
+    async fn fetch_rows<'q, T>(
+        &self,
+        query: impl Fn() -> sqlx::query::Query<'q, Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<Vec<T>, Error>
+    where
+        T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
+    {
+        let patience = Patience::default();
+        self.run_statement(&patience, || {
+            let rows = query().try_map(|row| {
+                patience.progress.notify_one();
+                T::from_row(&row)
+            });
+            async move |connection: &mut PgConnection| rows.fetch_all(connection).await
+        })
+        .await
+    }
+
+    /// Makes `attempt` once, with each of its lock waits ended by the server at `deadline`. A lock still held then is
+    /// reported as the refusal it is, and a deadline already behind the call as [`Error::WaitTimeout`], without the
+    /// attempt. Without a deadline, this is [`Database::in_lock_slices`].
+    async fn attempt_by<T, A>(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        attempt: impl Fn() -> A,
+    ) -> Result<T, Error>
+    where
+        A: AsyncFnOnce(&mut PoolConnectionGuard, Duration) -> Result<T, Error>,
+    {
+        let Some(at) = deadline else {
+            return self.in_lock_slices(None, &Patience::default(), attempt).await;
+        };
+        let mut connection = self.acquire().await?;
+        let remaining = at.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            connection.disarm();
+            return Err(Error::WaitTimeout);
+        }
+        attempt()(&mut connection, remaining).await
     }
 
     /// A row-lock skip cannot skip a table lock. Timed reads and registrations must also end
@@ -5587,12 +5731,13 @@ impl Database {
         deadline: Option<tokio::time::Instant>,
         query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
     ) -> Result<T, Error> {
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         // Long read deadlines can outlive a disconnected client by tens of seconds. Bound
         // dashboard reads like worker queries. A waiter without an imminent deadline uses
         // a shorter slice and can retry. Neither fixed bound needs an extra round trip.
         let Some(at) = deadline else {
-            return Ok(connection.guarded_query(sqlx::AssertSqlSafe(self.begin_waiter_sql()), query).await?);
+            let begin = sqlx::AssertSqlSafe(self.begin_waiter_sql());
+            return Ok(answer_within(self.io_timeout(), connection.guarded_query(begin, query)).await?);
         };
         if at.saturating_duration_since(tokio::time::Instant::now()) >= self.worker_lock_timeout() {
             return Ok(connection.guarded_query(sqlx::AssertSqlSafe(self.begin_worker_sql()), query).await?);
@@ -5610,32 +5755,36 @@ impl Database {
         &self,
         query: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
     ) -> Result<T, sqlx::Error> {
-        let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+        let mut connection = self.acquire().await?;
         connection.guarded_query(sqlx::AssertSqlSafe(self.begin_worker_sql()), query).await
     }
 
-    /// A custom consumer chooses its own lock policy. Worker retries and shutdown also
+    /// A custom consumer waits for as long as a lock is held, or its session allows. Worker retries and shutdown
     /// have a per-write deadline that may be shorter than the worker's usual lock bound,
     /// and such a write can go out on `own`, a connection from outside the pool.
-    async fn fetch_one_write<O>(
+    async fn fetch_one_write<'q, O>(
         &self,
-        query: sqlx::query::QueryAs<'_, Postgres, O, sqlx::postgres::PgArguments>,
+        query: impl Fn() -> sqlx::query::QueryAs<'q, Postgres, O, sqlx::postgres::PgArguments>,
         deadline: FinalizeMode,
         own: Option<&mut PgConnection>,
     ) -> Result<O, Error>
     where
-        O: Send + Unpin + for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
+        O: Send + Unpin + for<'r> sqlx::FromRow<'r, PgRow>,
     {
+        let write = || {
+            let query = query();
+            async move |connection: &mut PgConnection| query.fetch_one(connection).await
+        };
         match deadline {
-            FinalizeMode::Consumer => Ok(query.fetch_one(&self.pool).await?),
-            FinalizeMode::First { .. } => Ok(self.worker_query(async move |conn| query.fetch_one(conn).await).await?),
+            FinalizeMode::Consumer { .. } => self.run_statement(&Patience::default(), write).await,
+            FinalizeMode::First { .. } => Ok(self.worker_query(write()).await?),
             FinalizeMode::Bounded { deadline, lock_limit, .. } => {
-                let write = async move |conn: &mut PgConnection| query.fetch_one(conn).await;
+                let write = write();
                 if let Some(own) = own {
                     let transaction = own.begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str()).await?;
                     return bounded_write_in(transaction, deadline, Some(lock_limit), write).await.0;
                 }
-                let mut connection = PoolConnectionGuard::new(self.pool.acquire().await?);
+                let mut connection = self.acquire().await?;
                 bounded_write(&mut connection, deadline, Some(lock_limit), write).await
             }
         }
@@ -6140,20 +6289,31 @@ async fn take_claim_resolution_lock(
     }
 }
 
-/// Bounds each recovery operation on the client too: a silent connection cannot deliver the server's lock or idle
-/// timeout, and a live worker's lease prevents the sweeper from recovering these claims instead. Reset the deadline
-/// between operations so a large batch that keeps making progress can finish. Callers discard failed connections
-/// through SQLx's bounded close-on-drop path instead of its potentially unbounded rollback and ping cleanup.
-async fn recovery_io<T>(
+/// How long an attempt of [`Database::in_lock_slices`] may go unanswered, on top of [`Database::answer_timeout`].
+#[derive(Default)]
+struct Patience {
+    /// What the attempt can take before the server has anything to answer.
+    work: Duration,
+    /// Notified as parts of a long answer arrive. Each of them starts the wait for the rest anew.
+    progress: tokio::sync::Notify,
+}
+
+/// Bounds an operation on the client too: a silent connection cannot deliver the server's lock or idle timeout.
+/// Callers discard failed connections through SQLx's bounded close-on-drop path instead of its potentially unbounded
+/// rollback and ping cleanup.
+///
+/// Claim recovery resets the deadline between operations, so a large batch that keeps making progress can finish. It
+/// needs the bound because a live worker's lease prevents the sweeper from recovering these claims instead.
+async fn answer_within<T, E: From<sqlx::Error>>(
     timeout: Duration,
-    operation: impl std::future::Future<Output = Result<T, sqlx::Error>>,
-) -> Result<T, sqlx::Error> {
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     match tokio::time::timeout(timeout, operation).await {
         Ok(result) => result,
-        Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
+        Err(_) => Err(E::from(sqlx::Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "claim recovery database operation timed out",
-        ))),
+            "the database connection stopped answering",
+        )))),
     }
 }
 
@@ -6184,17 +6344,18 @@ async fn requeue_unacknowledged_claims(
         Some(connection) => connection,
         None => PoolConnectionGuard::new(context.pool.acquire().await?),
     };
-    let io_timeout = context.io_timeout();
+    let io_timeout = context.io_timeout;
     // Keep the connection guard armed through COMMIT, including cancellation after BEGIN succeeds.
     let mut transaction =
-        recovery_io(io_timeout, connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
+        answer_within(io_timeout, connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
     // Use the same bound for the advisory lock and each subsequent row lock. Holding the
     // exclusive gate while waiting for a locked job would also block this worker's claims.
     // A server can keep waiting after the client closes, so the bound has to be the transaction's.
-    recovery_io(io_timeout, limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
-    if !recovery_io(io_timeout, take_claim_resolution_lock(&mut transaction, context.claim_lock_key, worker_id)).await?
+    answer_within(io_timeout, limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
+    if !answer_within(io_timeout, take_claim_resolution_lock(&mut transaction, context.claim_lock_key, worker_id))
+        .await?
     {
-        recovery_io(io_timeout, transaction.rollback()).await?;
+        answer_within(io_timeout, transaction.rollback()).await?;
         // Claims remain pending. Even after a successful rollback, a silent release ping could retain the only pool
         // slot and prevent their next pass from starting, so keep this connection on the bounded close path too.
         return Ok(None);
@@ -6204,7 +6365,7 @@ async fn requeue_unacknowledged_claims(
     let mut skipped = HashSet::new();
     let mut available = HashSet::new();
     if skip_locked {
-        let owned = recovery_io(
+        let owned = answer_within(
             io_timeout,
             sqlx::query_as::<_, (Uuid, bool)>(
                 "WITH owned AS MATERIALIZED (
@@ -6240,7 +6401,7 @@ async fn requeue_unacknowledged_claims(
         }
     }
     for claim in claims.iter().filter(|claim| !skip_locked || available.contains(&claim.id)) {
-        let row = recovery_io(
+        let row = answer_within(
             io_timeout,
             sqlx::query_as::<_, RequeueResult>(REQUEUE_GUARDED_SQL)
                 .bind(claim.id)
@@ -6276,7 +6437,7 @@ async fn requeue_unacknowledged_claims(
             // no-ops below — but a refund refused at the attempt ceiling
             // leaves a row this claim still owns, which must finish rather
             // than sit `running` under an owner that never learned of it.
-            if recovery_io(
+            if answer_within(
                 io_timeout,
                 abort_unsettled_claim(
                     &mut transaction,
@@ -6293,7 +6454,7 @@ async fn requeue_unacknowledged_claims(
             }
         }
     }
-    recovery_io(io_timeout, transaction.commit()).await?;
+    answer_within(io_timeout, transaction.commit()).await?;
     // A partial pass needs the pool again, just like a deferred pass above. A silent release
     // ping must not hold its last slot while the remaining claims still need recovery.
     if skipped.is_empty() {
@@ -6631,12 +6792,12 @@ async fn resolve_dropped_attempt(
     retry_delay_ms: i64,
     claim: &DatabaseUnacknowledgedClaim,
 ) -> Result<DroppedAttemptResolution, sqlx::Error> {
-    let io_timeout = context.io_timeout();
+    let io_timeout = context.io_timeout;
     let mut connection = PoolConnectionGuard::new(context.pool.acquire().await?);
     let mut transaction =
-        recovery_io(io_timeout, connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
-    recovery_io(io_timeout, limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
-    let row = recovery_io(
+        answer_within(io_timeout, connection.connection().begin_with(BEGIN_BOUNDED_TRANSACTION_SQL.as_str())).await?;
+    answer_within(io_timeout, limit_transaction_lock_wait(&mut transaction, CLAIM_RESOLUTION_LOCK_WAIT)).await?;
+    let row = answer_within(
         io_timeout,
         sqlx::query_as::<_, RequeueResult>(REQUEUE_GUARDED_SQL)
             .bind(claim.id)
@@ -6661,7 +6822,7 @@ async fn resolve_dropped_attempt(
     .await?;
     let resolution = if row.requeued {
         DroppedAttemptResolution::Requeued
-    } else if recovery_io(
+    } else if answer_within(
         io_timeout,
         abort_unsettled_claim(
             &mut transaction,
@@ -6678,7 +6839,7 @@ async fn resolve_dropped_attempt(
     } else {
         DroppedAttemptResolution::Unchanged
     };
-    recovery_io(io_timeout, transaction.commit()).await?;
+    answer_within(io_timeout, transaction.commit()).await?;
     connection.disarm();
     Ok(resolution)
 }
@@ -6766,6 +6927,91 @@ mod correctness_tests {
     use super::*;
     use crate::{JobRetention, Queue};
 
+    /// A try can commit and lose its reply with its connection. The next one is refused, and used to take the outcome
+    /// recorded for its own attempt for somebody else's.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_refused_try_recognizes_what_an_earlier_one_recorded(pool: PgPool) {
+        let queue = Queue::builder("postgres://unused").pool(pool.clone()).connect().await.unwrap();
+        let database = queue.database();
+        let claim = async || database.dequeue_unleased(1, Uuid::now_v7()).await.unwrap().remove(0);
+        let start = async |retention: JobRetention| {
+            let mut request = JobRequest::new("doubted", Value::Null);
+            request.config.max_attempts = 2;
+            request.config.retention = retention;
+            request.config.failed_retention = retention;
+            queue.enqueue_raw(request).await.unwrap();
+            claim().await
+        };
+        let settle = async |job: &JobRow, outcome: &str, in_doubt: bool| {
+            let mode = FinalizeMode::Bounded {
+                deadline: WriteDeadline { at: tokio::time::Instant::now() + Duration::from_secs(10), exceeded: "late" },
+                lock_limit: Duration::from_secs(1),
+                stopping: false,
+                batched: false,
+                hurried: false,
+                in_doubt,
+            };
+            let settled = match outcome {
+                "complete" => database.finish(job, JobStatus::Complete, None, None, mode).await,
+                "failed" => database.finish(job, JobStatus::Failed, None, Some("broken"), mode).await,
+                "aborted" => database.finish(job, JobStatus::Aborted, None, None, mode).await,
+                "retried" => database.retry(job, "broken", mode).await,
+                "stopped" => database.requeue_shutdown(job, "cancelled", mode).await,
+                "unhandled" => database.requeue_unhandled(job, mode).await,
+                _ => unreachable!("no such outcome"),
+            };
+            settled.unwrap()
+        };
+
+        for retention in [JobRetention::Forever, JobRetention::DeleteImmediately] {
+            for outcome in ["complete", "failed", "aborted"] {
+                let job = start(retention).await;
+                assert!(settle(&job, outcome, false).await);
+                assert!(!settle(&job, outcome, false).await, "{outcome} was recorded twice");
+                assert!(settle(&job, outcome, true).await, "{outcome} was not recognized with {retention:?}");
+            }
+        }
+        for outcome in ["retried", "stopped", "unhandled"] {
+            let job = start(JobRetention::Forever).await;
+            assert!(settle(&job, outcome, false).await);
+            assert!(!settle(&job, outcome, false).await, "{outcome} was recorded twice");
+            assert!(settle(&job, outcome, true).await, "{outcome} was not recognized");
+            sqlx::query("UPDATE pgqueue.jobs SET scheduled_at = now() WHERE id = $1")
+                .bind(job.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let next = claim().await;
+            assert_eq!(next.id, job.id);
+            assert!(settle(&job, outcome, true).await, "{outcome} was not recognized once the job ran again");
+            assert!(settle(&next, "complete", false).await);
+            assert!(settle(&job, outcome, true).await, "{outcome} was not recognized once the job had completed");
+        }
+        // One for each outcome recorded or recognized. The bounce of a job nobody handles is not counted.
+        let stats = queue.stats();
+        assert_eq!((stats.complete, stats.failed, stats.aborted, stats.retried), (7, 4, 4, 8));
+
+        // What somebody else did with the row is not the attempt's own doing.
+        for (status, error, outcomes) in [
+            ("queued", SWEPT, ["complete", "retried", "stopped", "unhandled"]),
+            ("aborted", SWEPT, ["complete", "failed", "aborted", "retried"]),
+            ("aborted", "operator", ["complete", "failed", "retried", "stopped"]),
+        ] {
+            let job = start(JobRetention::Forever).await;
+            sqlx::query("UPDATE pgqueue.jobs SET status = $2, error = $3, worker_id = NULL WHERE id = $1")
+                .bind(job.id)
+                .bind(status)
+                .bind(error)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for outcome in outcomes {
+                assert!(!settle(&job, outcome, true).await, "{outcome} was recognized in a job {status} as {error}");
+            }
+            sqlx::query("DELETE FROM pgqueue.jobs WHERE id = $1").bind(job.id).execute(&pool).await.unwrap();
+        }
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn test_database_batch_shutdown_intake_and_recovery_correctness(pool: PgPool) {
         // 1. Phase-two abort ignores running rows with stale swept markers.
@@ -6815,9 +7061,17 @@ mod correctness_tests {
             .unwrap();
         let (one, batch) = tokio::time::timeout(Duration::from_secs(5), async {
             (
-                q2.database().requeue_shutdown(&claimed[0], "cancelled", FinalizeMode::Consumer).await.unwrap(),
                 q2.database()
-                    .requeue_shutdown_batch(&[refund(&claimed[1])], w2, FinalizeMode::Consumer, None)
+                    .requeue_shutdown(&claimed[0], "cancelled", FinalizeMode::Consumer { in_doubt: false })
+                    .await
+                    .unwrap(),
+                q2.database()
+                    .requeue_shutdown_batch(
+                        &[refund(&claimed[1])],
+                        w2,
+                        FinalizeMode::Consumer { in_doubt: false },
+                        None,
+                    )
                     .await
                     .unwrap(),
             )
@@ -6832,7 +7086,7 @@ mod correctness_tests {
             assert_eq!((row.status, row.refunds), (JobStatus::Queued, 1));
         }
 
-        // 3. Shutdown batch closes intake, wakes workers, counts retries, and leaves newer claims alone.
+        // 3. Shutdown batch closes intake, wakes workers, and leaves newer claims alone.
         let q3 = Queue::builder("postgres://unused").pool(pool.clone()).name("sd-batch").connect().await.unwrap();
         let w3 = Uuid::now_v7();
         q3.consumer(w3).heartbeat(serde_json::json!({}), None, Duration::from_secs(60)).await.unwrap();
@@ -6851,7 +7105,7 @@ mod correctness_tests {
                     (claimed[1].id, claimed[1].attempts - 1, "stale"),
                 ],
                 w3,
-                FinalizeMode::Consumer,
+                FinalizeMode::Consumer { in_doubt: false },
                 None,
             )
             .await
@@ -6859,7 +7113,6 @@ mod correctness_tests {
         assert_eq!(requeued, std::collections::HashSet::from([(claimed[0].id, claimed[0].attempts)]));
         assert_eq!(q3.fetch_job(claimed[0].id).await.unwrap().unwrap().error.as_deref(), Some("cancelled"));
         assert_eq!(q3.fetch_job(claimed[1].id).await.unwrap().unwrap().status, JobStatus::Running);
-        assert_eq!(q3.stats().retried, 1);
         tokio::time::timeout(Duration::from_secs(5), wakeups.recv()).await.expect("no worker was woken").unwrap();
         let accepting = sqlx::query_scalar::<_, bool>("SELECT accepting FROM pgqueue.workers WHERE id = $1")
             .bind(w3)

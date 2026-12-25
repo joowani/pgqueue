@@ -239,6 +239,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   const REFRESH_MS = 5000;
   // Longer than the 30 seconds the server gives a request by default, so that its own answer comes first.
   const READ_TIMEOUT_MS = 35000;
+  // Longer still: mounted in an application, the dashboard sets no limit on a request, and a Retry can then wait up to
+  // 30 seconds each for a connection and for two locks.
+  const POST_TIMEOUT_MS = 120000;
   const ACCOUNT_MESSAGE_MS = 10000;
   const SCROLL_IDLE_MS = 150;
   const PRESS_LIMIT_MS = 1000;
@@ -295,28 +298,30 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // Every read a page issues shares one controller, so leaving the page cancels a render still waiting on the server.
   // Without it a stalled poll held the single render slot: a click to another page changed the URL but left the old
   // page on screen — its Retry and Abort refused, since they act only on the page that is rendered — until the stale
-  // response landed or timed out. Posts are never cancelled: an action has to finish to be reported.
+  // response landed or timed out. Leaving a page cancels no post: an action has to finish to be reported.
   let pageReads = new AbortController();
   const abandonPageReads = () => {
     pageReads.abort();
     pageReads = new AbortController();
   };
 
-  // A server that goes silent, frozen or behind a dropped connection, never fails a read. The read held the single
-  // render slot, so every later poll was skipped and the page kept showing old data with no sign of it. Posts have no
-  // limit, for the reason above.
+  // A server that goes silent, frozen or behind a dropped connection, never fails a request, so the page gives up on it
+  // after a while. Without a limit, a read held the single render slot, so every later poll was skipped and the page
+  // kept showing old data with no sign of it, and an action or a password change left its buttons off for good.
   const readSignal = () =>
     AbortSignal.any?.([pageReads.signal, AbortSignal.timeout(READ_TIMEOUT_MS)]) ?? pageReads.signal;
 
-  // What a failed request throws: `message`, unless the page gave up on the request itself.
-  const requestError = (error, message) => {
-    if (error?.name === "AbortError") return error;
-    return new Error(error?.name === "TimeoutError" ? "The dashboard server did not answer in time." : message);
-  };
-
   const requestJson = async (path, { exact = false, ...options } = {}) => {
+    const isRead = options.method === undefined;
+    // What a failed request throws: `message`, unless the page gave up on the request itself.
+    const requestError = (error, message) => {
+      if (error?.name === "AbortError") return error;
+      if (error?.name !== "TimeoutError") return new Error(message);
+      const late = "The dashboard server did not answer in time.";
+      return new Error(isRead ? late : `${late} Your request may still take effect.`);
+    };
     const response = await fetch(`${ROOT}/api${path}`, {
-      signal: options.method === undefined ? readSignal() : undefined,
+      signal: isRead ? readSignal() : AbortSignal.timeout?.(POST_TIMEOUT_MS),
       ...options,
       // On reads too, not only on the actions that require it: the server answers a request carrying it without a Basic
       // challenge, which the browser would otherwise meet with its own credentials dialog in place of the redirect
@@ -376,11 +381,17 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // from a worker that reported nothing. `Consumer::heartbeat` is a public writer
   // of `stats`, so the cap is reachable, and `stats_truncated` is the server
   // saying which of the two it is: this is where that flag reaches the screen,
-  // as jsonBlock does for `metadata`.
-  const statCell = (worker, key, render = compact) =>
-    worker.stats_truncated
-      ? '<span class="truncated" title="These statistics are too large to show here.">… truncated</span>'
-      : esc(render(worker.stats?.[key]));
+  // as jsonBlock does for `metadata`. One nested too deeply to read arrives as a
+  // string too, whole, and `stats_unparsed` says so.
+  const statCell = (worker, key, render = compact) => {
+    if (worker.stats_truncated) {
+      return '<span class="truncated" title="These statistics are too large to show here.">… truncated</span>';
+    }
+    if (worker.stats_unparsed) {
+      return '<span class="truncated" title="These statistics are nested too deeply to show here.">Unreadable</span>';
+    }
+    return esc(render(worker.stats?.[key]));
+  };
 
   // A timestamp is printed in two zones: the browser's for its text, UTC for its title.
   const localClock = clockFormats(DASHBOARD_TIME_ZONE);
@@ -443,12 +454,18 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   };
 
   // Stored errors are capped at 1 MiB and this route cuts them further for the
-  // browser. They are already strings, so only the visible cut is new.
+  // browser. They are already strings, so only the visible cut is new. A long one
+  // scrolls in a box of its own, as jsonBlock's do: a backtrace otherwise pushed
+  // the payload and the result pages down.
   const errorBlock = (value, truncated) => {
     if (!value) return "–";
     const cut = truncated ? '<span class="truncated">… truncated</span>' : "";
-    return `<span class="error-banner">${esc(value)}${cut}</span>`;
+    return `<div class="error-banner error-box" data-scroll-key="job-error">${esc(value)}${cut}</div>`;
   };
+
+  // The attempts a job has spent, of those it was given. A claim that was given back, as a worker that shuts down does,
+  // counts in both columns and in `refunds`: a job allowed one attempt and interrupted twelve times read 13/13.
+  const attemptsText = (job) => `${job.attempts - job.refunds}/${job.max_attempts - job.refunds}`;
 
   // `value` is interpolated as HTML, because most callers pass a fragment they
   // built themselves (statusBadge, jsonBlock, errorBlock, a <span class="mono">).
@@ -467,15 +484,16 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // percent-encoded because ids may not contain whitespace and queue names may.
   // The exception is a scroll box — a long payload, a table taller than its
   // frame — which the browser makes a tab stop by itself once it overflows:
-  // render() finds it again by its data-scroll-key, so each needs a key unique
-  // on its page instead.
+  // paint() finds it again by its data-scroll-key, so each needs a key unique
+  // on its page instead. A list's box also takes the focus of a row that left
+  // it, and carries `tabindex="-1"` for that.
   const domId = (...parts) => parts.map((part) => encodeURIComponent(part)).join("-");
 
   // `href` and `id` are escaped here; `text` is not, for the same reason
   // detailRow's `value` is not — callers pass markup (a <span class="mono">
   // wrapper) as often as a bare string. Every current call site escapes it.
-  const link = (href, text, id) =>
-    `<a href="${esc(url(href))}" id="${esc(id)}" data-nav>${text}</a>`;
+  const link = (href, text, id, testId) =>
+    `<a href="${esc(url(href))}" id="${esc(id)}" data-testid="${testId}" data-nav>${text}</a>`;
 
   // The current page's crumb names the page: paint() copies its title into the document's and moves focus to it after
   // a navigation, so it carries a fixed id, and `tabindex="-1"` to take focus from script without adding a tab stop.
@@ -488,12 +506,15 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         `width="20" height="20" aria-hidden="true"><span>${safeLabel}</span>`
       : safeLabel;
     return href
-      ? `<li><a href="${esc(url(href))}" id="${esc(domId("breadcrumb", href))}" data-nav title="${safeLabel}">${content}</a></li>`
+      ? `<li><a href="${esc(url(href))}" id="${esc(domId("breadcrumb", href))}" ` +
+        `data-testid="${href === "/" ? "home" : "queue"}-open" data-nav title="${safeLabel}">${content}</a></li>`
       : `<li><span id="${CURRENT_CRUMB_ID}" aria-current="page" tabindex="-1" title="${safeLabel}">${content}</span></li>`;
   };
 
+  // A click anywhere on a row opens its page, for a mouse alone. The link in the row does that for a keyboard: made
+  // focusable as well, each row was a second tab stop to the same page, which a screen reader could not name.
   const rowNavAttrs = (href, id) =>
-    `class="clickable-row" id="${esc(id)}" data-row-nav="${esc(url(href))}" tabindex="0"`;
+    `class="clickable-row" id="${esc(id)}" data-row-nav="${esc(url(href))}"`;
 
   // The queue page has two pagers, so each button names the list it pages: two "Next" buttons told a screen reader
   // nothing about which table either one moved.
@@ -502,12 +523,12 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   const pagerMarkup = (name, first, last, hasPrevious, hasNext) => {
     const list = PAGED_LISTS[name];
     return `<div class="pager">
-      <span class="pager-summary">Showing ${first}-${last}</span>
+      <span class="pager-summary" id="${esc(domId("pager", name, "summary"))}">Showing ${first}-${last}</span>
       <div class="pager-controls">
-        <button type="button" class="outline" id="${esc(domId("pager", name, "prev"))}"
+        <button type="button" class="outline" id="${esc(domId("pager", name, "prev"))}" data-testid="${name}-previous"
                 data-pager="${esc(name)}" data-page="-1" aria-label="Previous Page of ${esc(list)}"
                 ${hasPrevious ? "" : "disabled"}>${icon("previous")}Previous</button>
-        <button type="button" class="outline" id="${esc(domId("pager", name, "next"))}"
+        <button type="button" class="outline" id="${esc(domId("pager", name, "next"))}" data-testid="${name}-next"
                 data-pager="${esc(name)}" data-page="1" aria-label="Next Page of ${esc(list)}"
                 ${hasNext ? "" : "disabled"}>${icon("next")}Next</button>
       </div>
@@ -517,10 +538,12 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   const accountControls = () => AUTH_ENABLED
     ? `<span class="account-message" role="status" aria-live="polite"></span>
       <details class="account-menu">
-        <summary id="account-summary" title="Account actions">${esc(DASHBOARD_USER)}</summary>
+        <summary id="account-summary" data-testid="account-open" title="Account actions">${esc(DASHBOARD_USER)}</summary>
         <ul>
-          <li><button type="button" id="account-action-password" data-account-action="password">${icon("password")}Change Password</button></li>
-          <li><button type="button" id="account-action-logout" data-account-action="logout">${icon("logout")}Log Out</button></li>
+          <li><button type="button" id="account-action-password" data-testid="password-change"
+                      data-account-action="password">${icon("password")}Change Password</button></li>
+          <li><button type="button" id="account-action-logout" data-testid="account-log-out"
+                      data-account-action="logout">${icon("logout")}Log Out</button></li>
         </ul>
       </details>`
     : `<span title="Signed-in user">${esc(DASHBOARD_USER)}</span>`;
@@ -532,18 +555,20 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
           <form id="password-form">
             <header><h2 id="password-dialog-title">Change Password</h2></header>
             <label for="current-password">Current password</label>
-            <input id="current-password" name="current_password" type="password"
+            <input id="current-password" data-testid="password-change-current" name="current_password" type="password"
                    autocomplete="current-password" required>
             <label for="new-password">New password</label>
-            <input id="new-password" name="new_password" type="password"
+            <input id="new-password" data-testid="password-change-new" name="new_password" type="password"
                    autocomplete="new-password" minlength="8" required>
             <label for="confirm-password">Confirm new password</label>
-            <input id="confirm-password" name="confirm_password" type="password"
+            <input id="confirm-password" data-testid="password-change-repeat" name="confirm_password" type="password"
                    autocomplete="new-password" minlength="8" required>
             <p class="form-error" role="alert"></p>
             <footer>
-              <button type="button" class="secondary" id="password-cancel" data-account-action="cancel-password">${icon("close")}Cancel</button>
-              <button type="submit" id="password-submit">${icon("password")}Change Password</button>
+              <button type="button" class="secondary" id="password-cancel" data-testid="password-change-cancel"
+                      data-account-action="cancel-password">${icon("close")}Cancel</button>
+              <button type="submit" id="password-submit"
+                      data-testid="password-change-submit">${icon("password")}Change Password</button>
             </footer>
           </form>
         </article>
@@ -561,8 +586,10 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
             <p id="abort-dialog-text">A queued job will not run, and a running one stops where it is. A retry starts it
               over from the beginning.</p>
             <footer>
-              <button type="button" class="secondary" id="abort-cancel" data-close-dialog>${icon("close")}Cancel</button>
-              <button type="button" id="abort-confirm" data-confirm-abort>${icon("abort")}Abort</button>
+              <button type="button" class="secondary" id="abort-cancel" data-testid="job-abort-cancel"
+                      data-close-dialog>${icon("close")}Cancel</button>
+              <button type="button" id="abort-confirm" data-testid="job-abort-confirm"
+                      data-confirm-abort>${icon("abort")}Abort</button>
             </footer>
           </div>
         </article>
@@ -603,15 +630,24 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       ? queues.filter((queue) => queue.name.toLowerCase().includes(queueNeedle))
       : queues;
     const visibleQueues = pageOf(filteredQueues, queuesView);
-    const rows = visibleQueues
-      .map(
-        (q) => `<tr ${rowNavAttrs(`/queues/${encodeURIComponent(q.name)}`, domId("row-queue", q.name))}>
-          <td>${link(`/queues/${encodeURIComponent(q.name)}`, esc(q.name), domId("link-queue", q.name))}</td>
-          <td>${q.oldest_ready_at ? when(q.oldest_ready_at) : signalBadge("Idle")}</td>
+    // Each queue may have a database of its own, so one that could not be read comes with an `error` instead.
+    const signalCells = (q) => q.error
+      ? `<td colspan="5">${signalBadge("Unavailable", "failed")} ${esc(q.error)}</td>`
+      : `<td>${q.oldest_ready_at ? when(q.oldest_ready_at) : "–"}</td>
           <td class="queue-state">${signalBadge(statusLabel(q.execution), executionTone(q.execution))}</td>
           <td>${q.next_scheduled_at ? when(q.next_scheduled_at) : "–"}</td>
           <td class="queue-state">${signalBadge(q.has_live_workers ? "Online" : "None", q.has_live_workers ? "complete" : "failed")}</td>
-          <td>${q.latest_failure_or_abort_at ? when(q.latest_failure_or_abort_at) : "–"}</td>
+          <td>${q.latest_failure_or_abort_at ? when(q.latest_failure_or_abort_at) : "–"}</td>`;
+    const rows = visibleQueues
+      .map(
+        (q) => `<tr ${rowNavAttrs(`/queues/${encodeURIComponent(q.name)}`, domId("row-queue", q.name))}>
+          <td class="queue-name" title="${esc(q.name)}">${link(
+            `/queues/${encodeURIComponent(q.name)}`,
+            esc(q.name),
+            domId("link-queue", q.name),
+            "queue-open",
+          )}</td>
+          ${signalCells(q)}
         </tr>`,
       )
       .join("");
@@ -621,13 +657,13 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         <h2>Queues</h2>
         <form class="table-search search-filter" aria-label="Search queues">
           <div class="search-field">
-            <input type="search" id="queue-name-filter" placeholder="Search queue names"
+            <input type="search" id="queue-name-filter" data-testid="queues-search" placeholder="Search queue names"
                    aria-label="Search queues by name" autocomplete="off" spellcheck="false"
                    value="${esc(queuesView.name)}">
           </div>
         </form>
         <div class="table-frame">
-          <div class="table-scroll" data-scroll-key="queues"><table class="data-table">
+          <div class="table-scroll" data-scroll-key="queues" tabindex="-1"><table class="data-table">
             <thead><tr><th>Name</th><th>Ready since</th><th>Execution</th>
             <th>Next scheduled</th><th>Workers</th><th>Latest failure/abort</th></tr></thead>
             <tbody>${rows || '<tr class="empty-row"><td colspan="6">No queues found.</td></tr>'}</tbody>
@@ -716,6 +752,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
             `/queues/${encodeURIComponent(name)}/workers/${w.id}`,
             esc(w.id),
             domId("link-worker", w.id),
+            "worker-open",
           )}</td>
           <td class="num">${statCell(w, "complete")}</td>
           <td class="num">${statCell(w, "retried")}</td>
@@ -730,7 +767,8 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     // kind before its listing lands, and until then they already belong to the new kind, focus with them.
     const tabs = STATUSES.map((status) => {
       const selected = entryView.statuses.has(status);
-      return `<button type="button" id="${esc(domId("status-filter", status))}" data-status="${status}" aria-pressed="${selected}">${statusBadge(status)}</button>`;
+      return `<button type="button" id="${esc(domId("status-filter", status))}" data-testid="jobs-filter-${status}"
+        data-status="${status}" aria-pressed="${selected}">${statusBadge(status)}</button>`;
     }).join("");
 
     const suggestionsOpen = entryView.suggestionsOpen && entryView.suggestions.length > 0;
@@ -743,7 +781,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     // scrolled the list instead of moving through it.
     const suggestions = suggestionsOpen
       ? `<ul class="name-suggestions" id="job-name-suggestions" role="listbox" aria-label="Matching Job Names" tabindex="-1">${entryView.suggestions.map((suggestion, index) =>
-        `<li role="presentation"><button type="button" role="option" id="${suggestionId(index)}" data-job-name="${esc(suggestion)}" tabindex="-1" aria-selected="${index === entryView.suggestionIndex}">${esc(suggestion)}</button></li>`,
+        `<li role="presentation"><button type="button" role="option" id="${suggestionId(index)}" data-testid="job-name-pick" data-job-name="${esc(suggestion)}" tabindex="-1" aria-selected="${index === entryView.suggestionIndex}">${esc(suggestion)}</button></li>`,
       ).join("")}</ul>`
       : "";
     // aria-controls and aria-activedescendant are emitted only alongside the
@@ -755,6 +793,10 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       ? ` aria-activedescendant="${suggestionId(entryView.suggestionIndex)}"`
       : "";
 
+    // What a click on a row's status does to the filter, which it takes away again once that is on.
+    const chipLabel = (status) => esc(entryView.statuses.has(status)
+      ? `Remove ${statusLabel(status)} Filter`
+      : `Filter by ${statusLabel(status)}`);
     const rows = jobs
       .map(
         (j) => `<tr ${rowNavAttrs(`/queues/${encodeURIComponent(name)}/jobs/${j.id}`, domId("row-entry", j.id))}>
@@ -762,11 +804,12 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
             `/queues/${encodeURIComponent(name)}/jobs/${j.id}`,
             esc(j.id),
             domId("link-entry", j.id),
+            "job-open",
           )}</td>
           <td class="job-name"><span title="${esc(j.name)}">${esc(j.name)}</span></td>
           ${kind === "cron" ? `<td class="mono">${esc(j.cron_expr ?? "–")}</td>` : ""}
-          <td><button type="button" class="status status-chip ${esc(j.status)}" id="${esc(domId("status-chip", j.id))}" data-status="${esc(j.status)}" title="Filter by ${esc(statusLabel(j.status))}" aria-label="Filter by ${esc(statusLabel(j.status))}"><span class="dot"></span>${esc(statusLabel(j.status))}</button></td>
-          <td class="num">${j.attempts}/${j.max_attempts}</td>
+          <td><button type="button" class="status status-chip ${esc(j.status)}" id="${esc(domId("status-chip", j.id))}" data-testid="job-status-filter" data-status="${esc(j.status)}" title="${chipLabel(j.status)}" aria-label="${chipLabel(j.status)}"><span class="dot"></span>${esc(statusLabel(j.status))}</button></td>
+          <td class="num">${attemptsText(j)}</td>
           <td>${when(j.scheduled_at)}</td>
           <td>${when(j.completed_at)}</td>
         </tr>`,
@@ -782,7 +825,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       [`<section class="table-section workers-section">
         <h2>Workers</h2>
         <div class="table-frame">
-          <div class="table-scroll" data-scroll-key="workers"><table class="data-table">
+          <div class="table-scroll" data-scroll-key="workers" tabindex="-1"><table class="data-table">
             <thead><tr><th>Worker</th><th class="num">Complete</th><th class="num">Retried</th>
             <th class="num">Failed</th><th class="num">Aborted</th><th class="num">Uptime</th></tr></thead>
             <tbody>${workerRows || '<tr class="empty-row"><td colspan="6">No workers found.</td></tr>'}</tbody>
@@ -800,15 +843,17 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         <h2>Jobs</h2>
         <div class="job-toolbar">
           <div class="segmented kind-tabs" role="group" aria-label="Queue entries">
-            <button type="button" id="kind-tab-job" data-kind="job" aria-pressed="${kind === "job"}">One-Off</button>
-            <button type="button" id="kind-tab-cron" data-kind="cron" aria-pressed="${kind === "cron"}">Cron</button>
+            <button type="button" id="kind-tab-job" data-testid="jobs-show-one-off" data-kind="job"
+                    aria-pressed="${kind === "job"}">One-Off</button>
+            <button type="button" id="kind-tab-cron" data-testid="jobs-show-cron" data-kind="cron"
+                    aria-pressed="${kind === "cron"}">Cron</button>
           </div>
           <div class="filter-group">
             <div class="segmented" role="group" aria-label="Filter jobs by status">${tabs}</div>
           </div>
           <form class="search-filter job-name-search" aria-label="Search by job name">
             <div class="search-field">
-              <input type="search" id="job-name-filter" placeholder="Search by job name"
+              <input type="search" id="job-name-filter" data-testid="jobs-search" placeholder="Search by job name"
                      aria-label="Search by job name" autocomplete="off" spellcheck="false"
                      role="combobox" aria-expanded="${suggestionsOpen}"
                      ${suggestionsOpen ? 'aria-controls="job-name-suggestions"' : ""}${activeSuggestion}
@@ -818,7 +863,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
           </form>
         </div>
         <div class="table-frame">
-          <div class="table-scroll" data-scroll-key="${entryKey}"><table class="data-table">
+          <div class="table-scroll" data-scroll-key="${entryKey}" tabindex="-1"><table class="data-table">
             <thead><tr><th>ID</th><th>Name</th>${kind === "cron" ? "<th>Schedule (UTC)</th>" : ""}<th>Status</th><th class="num">Attempts</th>
             <th>Scheduled</th><th>Completed</th></tr></thead>
             <tbody>${rows || `<tr class="empty-row"><td colspan="${kind === "cron" ? 7 : 6}">${emptyEntries}</td></tr>`}</tbody>
@@ -883,13 +928,15 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       [`<div class="detail-heading">
         <h2>${detailLabel} ${esc(job.id)}</h2>
         <div class="actions">
-          <button type="button" id="action-retry" data-action="retry" ${retryable ? "" : "disabled"}>${icon("retry")}Retry</button>
-          <button type="button" class="secondary" id="action-abort" data-action="abort" ${abortable ? "" : "disabled"}>${icon("abort")}Abort</button>
+          <button type="button" id="action-retry" data-testid="job-retry" data-action="retry"
+                  ${retryable ? "" : "disabled"}>${icon("retry")}Retry</button>
+          <button type="button" class="secondary" id="action-abort" data-testid="job-abort" data-action="abort"
+                  ${abortable ? "" : "disabled"}>${icon("abort")}Abort</button>
         </div>
       </div>`,
       `<div class="action-message" hidden>
         <span class="action-message-text"></span>
-        <button type="button" class="secondary" id="action-message-dismiss"
+        <button type="button" class="secondary" id="action-message-dismiss" data-testid="message-dismiss"
                 data-dismiss-action-message aria-label="Dismiss Message">${icon("close")}Dismiss</button>
       </div>`,
       `<div class="table-frame"><div class="table-scroll" data-scroll-key="job-details"><table class="data-table">
@@ -897,7 +944,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         ${detailRow("Name", esc(job.name))}
         ${isCron ? detailRow("Schedule (UTC)", `<span class="mono">${esc(job.cron_expr ?? "–")}</span>`) : ""}
         ${detailRow("Status", statusBadge(job.status))}
-        ${detailRow("Attempts", `${job.attempts}/${job.max_attempts}`)}
+        ${detailRow("Attempts", attemptsText(job))}
         ${detailRow("Priority", job.priority)}
         ${detailRow("Dedupe key", esc(job.dedupe_key ?? "–"))}
         ${detailRow("Enqueued", when(job.enqueued_at))}
@@ -955,10 +1002,14 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // Set from a navigation's start until its page is painted (see markNavigating), with the action buttons it disabled.
   let navigationPending = false;
   let navigationDisabled = [];
+  // The list whose search, filter, kind or page the operator changed, until its answer is on screen and read out (see
+  // announceChangedList).
+  let changedList = null;
   // The Abort button whose confirmation is open: a confirmed abort posts through it, a cancelled one hands focus back.
   let abortOpener = null;
-  // Module-level, not on the button: a repaint replaces the button mid-request.
-  let actionInFlight = false;
+  // The paths of the job pages whose Retry or Abort is waiting for its answer. Kept here, not on the button: a repaint
+  // replaces the button mid-request.
+  const actionsInFlight = new Set();
   // Whether an IME composition is open in one of the search inputs. A repaint
   // replaces the input, and the browser ends a composition whose input leaves
   // the document: a Japanese reading loses its conversion, a Korean syllable
@@ -1065,8 +1116,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       : null;
     const active = document.activeElement;
     const focusId = active?.id;
-    // A scroll box has no id (see domId), so it is found again by its key.
-    const focusScrollKey = !focusId && app.contains?.(active) ? active.dataset?.scrollKey : undefined;
+    const focusInApp = app.contains(active);
+    // The scroll box that focus is on, or in. It has no id (see domId), so it is found again by its key.
+    const focusScrollKey = focusInApp ? active.closest("[data-scroll-key]")?.dataset.scrollKey : undefined;
     const selectionStart = active?.selectionStart;
     const selectionEnd = active?.selectionEnd;
     // The text those offsets index into: committing a suggestion rewrites
@@ -1119,9 +1171,10 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     // A kept part holds the message already.
     const messageSlot = app.querySelector(".action-message");
     if (actionMessage && messageSlot !== actionMessage) messageSlot?.replaceWith(actionMessage);
-    // `disabled` is not in the markup for a retryable job, so a repaint
-    // mid-request would draw live-looking buttons actionInFlight refuses.
-    if (actionInFlight) {
+    // An action under way turned its button off, which the markup does not say,
+    // so a repaint during the POST, as every heartbeat of a running job brings,
+    // draws a live one that would send the action again.
+    if (actionsInFlight.has(issuedPath)) {
       app.querySelectorAll("button[data-action]").forEach((button) => {
         if (button.disabled) return;
         button.disabled = true;
@@ -1133,12 +1186,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       if (position?.left) element.scrollLeft = position.left;
       if (position?.top) element.scrollTop = position.top;
     });
-    let nextActive = null;
-    if (focusId) {
-      nextActive = document.getElementById(focusId);
-    } else if (focusScrollKey != null) {
-      nextActive = app.querySelector(`[data-scroll-key="${focusScrollKey}"]`);
-    }
+    const crumb = app.querySelector(`#${CURRENT_CRUMB_ID}`);
+    const scrollBox = focusScrollKey === undefined ? null : app.querySelector(`[data-scroll-key="${focusScrollKey}"]`);
+    let nextActive = focusId ? document.getElementById(focusId) : scrollBox;
     // focus() on a disabled element is a no-op, so finding it is not enough
     // — focus would fall to <body>. A pager reaches this by working normally
     // (Next on the last page), and its sibling takes the paging over, unless
@@ -1148,12 +1198,14 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     // `keptHeader`): never to the other action, where after an applied Abort
     // the next Enter would run on Retry the job just aborted.
     if (nextActive?.disabled) {
-      nextActive = nextActive.closest(".pager-controls")?.querySelector("button:not(:disabled)")
-        ?? app.querySelector(`#${CURRENT_CRUMB_ID}`);
+      nextActive = nextActive.closest(".pager-controls")?.querySelector("button:not(:disabled)") ?? crumb;
     }
-    // A navigation leaves nothing of the old focus behind, and focus fell to <body>, where a screen reader said nothing
-    // of the page that replaced the last one. The current crumb names it instead.
-    if (!nextActive && navigated) nextActive = app.querySelector(`#${CURRENT_CRUMB_ID}`);
+    // What held focus is gone, and focus fell to <body>, where a screen reader says nothing and a keyboard starts over.
+    // The current crumb takes it, which names the page, a new one after a navigation. Only a row that left its list
+    // under a poll hands it to that list, so that Tab goes on to the rows still there.
+    if (!nextActive && (navigated || focusInApp)) {
+      nextActive = navigated || focusScrollKey === "page" ? crumb : scrollBox ?? crumb;
+    }
     // Focus the kept header still holds is left alone: focusing it again is what a screen reader reads out.
     const moveFocus = nextActive != null && nextActive !== document.activeElement;
     // Focus moving onto the crumb reads its name out; otherwise the announcer does.
@@ -1209,6 +1261,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       // page painted: only a fresh paint takes away the busy page markNavigating() left.
       if (navigationPending) lastMarkup = null;
       paint(nextMarkup, issuedPath);
+      announceChangedList();
       // A repaint brings an empty notice of its own; unchanged markup keeps the one a failed refresh filled.
       clearRefreshError();
       renderedPath = issuedPath;
@@ -1229,18 +1282,11 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       if (navigationPending) lastMarkup = null;
       const errorMarkup = errorView(error);
       const repeated = errorMarkup === lastMarkup;
-      const focused = document.activeElement;
       paint(errorMarkup, issuedPath);
       // The error page stands in for no page: a later failure replaces it, rather than counting as a refresh of it.
       renderedPath = null;
-      // Read out when it appears, not on every poll that gets the same answer. It takes the page's controls with it, so
-      // focus that was on one of them goes to the crumb, or it fell to <body>.
-      if (!repeated) {
-        if (focused !== document.body && document.activeElement === document.body) {
-          app.querySelector(`#${CURRENT_CRUMB_ID}`)?.focus({ preventScroll: true });
-        }
-        announce(error.message || String(error));
-      }
+      // Read out when it appears, not on every poll that gets the same answer.
+      if (!repeated) announce(error.message || String(error));
     } finally {
       rendering = false;
       if (renderRequested) void render();
@@ -1288,6 +1334,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // (see render); settleNavigation() undoes it for a navigation that ends on the page it left without repainting it.
   const markNavigating = () => {
     navigationPending = true;
+    changedList = null;
     app.querySelector(".page-content")?.setAttribute("aria-busy", "true");
     for (const button of app.querySelectorAll("button[data-action]")) {
       if (button.disabled) continue;
@@ -1313,7 +1360,8 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // click that brings the listing back to the state on screen would match `lastMarkup`, or that part's last markup, be
   // skipped, and leave the table busy. A poll still waiting on the server was for the listing being replaced, so it is
   // cancelled rather than waited out.
-  const markListingPending = (frame) => {
+  const markListingPending = (name, frame = app.querySelector(".jobs-section .table-frame")) => {
+    changedList = name;
     frame?.setAttribute("aria-busy", "true");
     markStale(frame);
     lastMarkup = null;
@@ -1350,7 +1398,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     view.suggestionsOpen = false;
     resetCursor(view);
     resetTableScroll(key);
-    markListingPending(app.querySelector(".jobs-section .table-frame"));
+    markListingPending(key);
     // At once, like the rest of the control: the listing can take a while. Focus moves first, since the clicked option
     // may hold it and goes with the list.
     const input = suggestionCombobox();
@@ -1457,6 +1505,18 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     }, 100);
   };
 
+  // Reads out what the list the operator changed shows now. A screen reader otherwise heard nothing after a page turn,
+  // a filter or a search; a poll stays silent.
+  const announceChangedList = () => {
+    const list = changedList;
+    changedList = null;
+    if (list === null) return;
+    const empty = app.querySelector(`[data-scroll-key="${list}"] .empty-row`)?.textContent;
+    const summary = app.querySelector(`#${domId("pager", list, "summary")}`)?.textContent;
+    // Neither is there once another page took the list's place, as when a search was typed into while it was left.
+    if (empty || summary) announce(empty ?? `${PAGED_LISTS[list]}: ${summary}`);
+  };
+
   const setActionMessage = (text, isError) => {
     const message = app.querySelector(".action-message");
     if (!message) return;
@@ -1539,14 +1599,15 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     // Now, not before the repaint below: the post is awaited, and a selection made meanwhile is a newer one.
     dropSelection();
     clearActionMessage();
-    actionInFlight = true;
+    // Every message below describes *this* job, and jobView is the only view
+    // with a slot to paint one into, so a report must not land after leaving,
+    // nor while Back to this job has yet to paint it over the page left for.
+    const issuedPath = location.pathname;
+    const stillHere = () => location.pathname === issuedPath && paintedPath === issuedPath;
+    actionsInFlight.add(issuedPath);
     action.disabled = true;
     let navigated = false;
     let applied = false;
-    // Every message below describes *this* job, and jobView is the only view
-    // with a slot to paint one into, so a report must not land after leaving.
-    const issuedPath = location.pathname;
-    const stillHere = () => location.pathname === issuedPath;
     try {
       const result = await post(
         `/queues/${encodeURIComponent(queue)}/jobs/${id}/${action.dataset.action}`,
@@ -1601,19 +1662,19 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       // navigate() merely *starts* the repaint, so this node is still on screen
       // while route() already answers with the new job; an enabled Retry here
       // posts against the job just created. Applied aborts are drawn disabled.
-      actionInFlight = false;
+      actionsInFlight.delete(issuedPath);
       // A navigation started meanwhile owns the buttons of the page it is leaving: the button stays disabled with the
       // rest, and settleNavigation() re-enables it if that page comes back.
       if (!navigated && !applied) {
         if (navigationPending) navigationDisabled.push(action);
         else action.disabled = false;
       }
-      // A repaint during the POST replaced this node, so the line above went to
-      // a detached button while its successor stays force-disabled — or kept
-      // it, and disabled the other button beside it. That state is not in
-      // lastMarkup, so force a paint or those buttons stay dead. An applied
-      // action forced its own above.
-      if (!navigated && !applied && (!action.isConnected || staleParts.has(partOf(action)))) {
+      // A repaint of this job's page during the POST replaced this node, so the
+      // line above went to a detached button while its successor stays
+      // force-disabled — or kept it, and disabled the other button beside it.
+      // That state is not in lastMarkup, so force a paint or those buttons stay
+      // dead. An applied action forced its own above.
+      if (!navigated && !applied && stillHere() && (!action.isConnected || staleParts.has(partOf(action)))) {
         lastMarkup = null;
         void render();
       }
@@ -1669,12 +1730,17 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       return;
     }
     const nameOption = event.target.closest("button[data-job-name]");
+    const tab = event.target.closest("button[data-status]");
+    const kindTab = event.target.closest("button[data-kind]");
+    const pagerButton = event.target.closest("button[data-page]");
+    // Not on a page being left: the list has no answer to wait for there, its read would cancel the one of the page on
+    // its way (see markListingPending), and Back would return to a list the operator never saw.
+    if (navigationPending && (nameOption || tab || kindTab || pagerButton)) return;
     if (nameOption) {
       event.preventDefault();
       chooseJobName(nameOption.dataset.jobName);
       return;
     }
-    const tab = event.target.closest("button[data-status]");
     if (tab) {
       event.preventDefault();
       const { view: entryView, key: entryKey } = activeEntry();
@@ -1691,7 +1757,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       const filter = app.querySelector(`#${domId("status-filter", status)}`);
       filter?.setAttribute("aria-pressed", String(entryView.statuses.has(status)));
       if (tab !== filter && document.activeElement === tab) filter?.focus({ preventScroll: true });
-      markListingPending(app.querySelector(".jobs-section .table-frame"));
+      markListingPending(entryKey);
       // Emptied rather than re-asked: the names answered the old filter, and the
       // arrows fall back to this array whenever no list is on screen. Re-asking
       // would pop the list open unbidden. The next keystroke asks again.
@@ -1701,7 +1767,6 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       void render();
       return;
     }
-    const kindTab = event.target.closest("button[data-kind]");
     if (kindTab) {
       event.preventDefault();
       if (kindTab.dataset.kind !== entryKind) {
@@ -1709,13 +1774,13 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         for (const kind of Object.keys(entries)) {
           app.querySelector(`#kind-tab-${kind}`)?.setAttribute("aria-pressed", String(kind === entryKind));
         }
-        const { statuses, query } = activeEntry().view;
+        const { view: { statuses, query }, key } = activeEntry();
         app.querySelectorAll(".segmented button[data-status]").forEach((button) => {
           button.setAttribute("aria-pressed", String(statuses.has(button.dataset.status)));
         });
         const input = suggestionCombobox();
         if (input) input.value = query;
-        markListingPending(app.querySelector(".jobs-section .table-frame"));
+        markListingPending(key);
       }
       dropSelection();
       void render();
@@ -1733,7 +1798,6 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       navigate(rowNav.dataset.rowNav);
       return;
     }
-    const pagerButton = event.target.closest("button[data-page]");
     if (pagerButton && !pagerButton.disabled) {
       event.preventDefault();
       // Off until the page it asked for paints, which replaces it: a second Enter would page twice. aria-disabled, not
@@ -1764,9 +1828,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
           view.pageCount = 0;
         }
       }
-      resetTableScroll(pagerButton.dataset.pager);
+      resetTableScroll(name);
       pagerButton.setAttribute("aria-disabled", "true");
-      markListingPending(pagerButton.closest(".table-frame"));
+      markListingPending(name, pagerButton.closest(".table-frame"));
       dropSelection();
       void render();
       return;
@@ -1789,11 +1853,8 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       closeDialog.closest("dialog")?.close();
       return;
     }
-    // actionInFlight, not action.disabled alone: `disabled` lives on the node and is not in the markup, so a repaint
-    // during the POST installs a fresh enabled button. Running jobs repaint on every heartbeat, so this window is
-    // normal.
     const action = event.target.closest("button[data-action]");
-    if (action && !action.disabled && !actionInFlight) {
+    if (action && !action.disabled) {
       event.preventDefault();
       // Navigation changes the URL before its response replaces the previous job's buttons. One under an open
       // confirmation closes it (see markNavigating).
@@ -1905,12 +1966,6 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       event.preventDefault();
       suggestionCombobox()?.focus();
       closeNameSuggestions();
-      return;
-    }
-    const rowNav = event.target.closest("tr[data-row-nav]");
-    if (rowNav && event.target === rowNav && ["Enter", " "].includes(event.key)) {
-      event.preventDefault();
-      navigate(rowNav.dataset.rowNav);
     }
   });
 
@@ -1918,6 +1973,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     if (event.target.id === "queue-name-filter") {
       queuesView.name = event.target.value;
       queuesView.offset = 0;
+      changedList = "queues";
       resetTableScroll("queues");
       clearTimeout(queueSearchTimer);
       queueSearchTimer = setTimeout(render, 250);
@@ -1941,7 +1997,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
         resetCursor(view);
         resetTableScroll(key);
         // Not left to the suggestion timer below, which focus moving on cancels.
-        markListingPending(app.querySelector(".jobs-section .table-frame"));
+        markListingPending(key);
         void render();
       }
       if (view.query) suggestionTimer = setTimeout(loadJobNameSuggestions, 250);

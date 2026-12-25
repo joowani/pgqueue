@@ -32,7 +32,6 @@ dashboard = [
     "dep:axum",
     "dep:hyper",
     "dep:hyper-util",
-    "dep:include_dir",
     "dep:tower",
     "serde_json/raw_value",
     "tokio/net",
@@ -50,7 +49,6 @@ pgqueue-macros.workspace = true
 anyhow.workspace = true
 axum = { workspace = true, optional = true }
 cronexpr.workspace = true
-include_dir = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 jiff.workspace = true

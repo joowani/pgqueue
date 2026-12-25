@@ -4,11 +4,14 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use rand::seq::SliceRandom;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -21,8 +24,8 @@ use crate::dashboard::{
     DashboardRuntime, DashboardServer, DashboardServerConfig, bind_dashboard, wait_for_dashboard_exit,
 };
 use crate::database::{
-    CRON_PASS_DEADLINE_EXCEEDED, CronPass, Database, DatabaseAbortClaim, DatabaseCronAuthority,
-    DatabaseCronScheduleResult, DatabaseFinishBatchItem, FinalizeMode, LeaseConnection, LeaseIntake, WriteDeadline,
+    Database, DatabaseAbortClaim, DatabaseCronAuthority, DatabaseCronScheduleResult, DatabaseFinishBatchItem,
+    FinalizeMode, LeaseConnection, LeaseIntake, WriteDeadline, leaves_in_doubt,
 };
 use crate::job::{
     CronDefinition, CronOptions, JobBuilder, JobContext, JobCronEntry, JobDefinition, JobError, JobErrorKind, JobRow,
@@ -36,16 +39,18 @@ use crate::{Error, trace};
 const WORKER_INFO_TTL_MULTIPLIER: u32 = 3;
 const HARD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(1);
-// A sweep loop stopped mid-shutdown releases its leadership inside the timer step's `SHUTDOWN_STEP_TIMEOUT`, so the
-// release's bounds have to fit in it; see `sweeper::RELEASE_UNLOCK_TIMEOUT`.
+// A sweep loop stopped mid-shutdown finishes its pass and releases its leadership inside the timer step's
+// `SHUTDOWN_STEP_TIMEOUT`, a fifth of which goes to the pass, so the release's bounds have to fit in the rest; see
+// `sweeper::RELEASE_UNLOCK_TIMEOUT`.
 const _: () = assert!(
     crate::sweeper::RELEASE_UNLOCK_TIMEOUT.as_millis() + crate::sweeper::RELEASE_CLOSE_TIMEOUT.as_millis()
-        < SHUTDOWN_STEP_TIMEOUT.as_millis()
+        < SHUTDOWN_STEP_TIMEOUT.as_millis() * 4 / 5
 );
 /// The pause before a failed dequeue, a failed finalization or a burst's failed cron pass is tried again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a burst with nothing else to do waits for its claims on a lost connection to be returned to the queue,
-/// before it fails with [`LOST_CLAIMS_ERROR`]. Twice what the server allows such a transaction to sit idle.
+/// before it fails with [`LOST_CLAIMS_ERROR`]. Twice what the server allows such a transaction to sit idle. A worker
+/// that stops waits for them too, but only for [`HARD_SHUTDOWN_TIMEOUT`].
 const LOST_CLAIMS_TIMEOUT: Duration = Duration::from_secs(60);
 const LOST_CLAIMS_ERROR: &str = "jobs claimed on a lost connection could not be returned to the queue";
 
@@ -114,15 +119,11 @@ const MAX_SWEEP_DRAIN_PASSES: usize = 256;
 /// them means retention is not keeping up with the queue, which is otherwise
 /// visible only as a table that keeps growing.
 const MAX_SWEEP_BEHIND_TICKS: u32 = 3;
-/// Consecutive scheduling passes that may skip the same locked cron row before
-/// scheduler health degrades. One or two are ordinary peer contention; a run
-/// means the cron is making no progress and a warning alone is insufficient.
+/// Consecutive scheduling passes that must find a lock held that the same cron needs before scheduler health degrades
+/// and a deferred occurrence is logged as a warning. One or two are ordinary. A peer holds the lock while it publishes
+/// the occurrence, and where commits are slow, that can be rolled back and tried again by another peer.
 const MAX_CRON_CONTENDED_TICKS: u32 = 3;
-/// Consecutive scheduling passes that must find the same due cron row locked before the scheduler warns. A peer holds
-/// the row only while its transaction publishes the occurrence, and the passes of workers sharing crons overlap on most
-/// occurrences, because each publishes every due cron in turn. So a pass that finds the row held once is ordinary, and
-/// the next one finds the occurrence published; a row still held then is held by something else.
-const CRON_CONTENDED_WARN_TICKS: u32 = 2;
+const CRON_PASS_DEADLINE_EXCEEDED: &str = "cron scheduling pass exceeded its deadline";
 const DEQUEUE_RETRY_INITIAL_MAX_MS: u64 = 3;
 const DEQUEUE_RETRY_MAX_MS: u64 = 100;
 /// The most processors one worker may be configured to run. See the check in
@@ -191,12 +192,12 @@ const HEARTBEAT_DEADLINE_FLOOR: Duration = Duration::from_secs(5);
 /// `Database::renew_worker_lease`); the pool had two ways to hold one past it. Its queue: an acquire waits its turn
 /// under the pool's 30s `acquire_timeout`, so a deadline counted from before the pool handed a connection over
 /// abandoned heartbeats that were merely queued, and the pool is fair, so each retry went to the back of the queue
-/// again and no heartbeat landed. And its ping: sqlx tests an idle connection before handing it out, with nothing but
-/// that same 30s to bound the test, so a connection that went dead while idle — how a failover, a partition or a NAT
-/// entry dropped for idleness usually leaves one — held a heartbeat for the whole default lease, and a failover that
-/// killed several held it once for each. A connection of its own has neither: a dead one costs a heartbeat its
-/// deadline, and the retry opens another. Only a heartbeat that cannot open one goes through the pool, where it waits
-/// its turn as before but takes an idle connection without the test.
+/// again and no heartbeat landed. And its ping: an idle connection is tested before it is handed out, and in a pool the
+/// application made, nothing but that same 30s bounds the test. So a connection that went dead while idle — how a
+/// failover, a partition or a NAT entry dropped for idleness usually leaves one — held a heartbeat for the whole
+/// default lease. A connection of its own has neither: a dead one costs a heartbeat its deadline, and the retry opens
+/// another. Only a heartbeat that cannot open one goes through the pool, where it waits its turn as before but takes an
+/// idle connection without the test.
 ///
 /// The floor keeps a short interval — tests run them in milliseconds — from abandoning writes that are merely slow:
 /// below it a lease is shorter than an ordinary latency spike, and abandoning would turn a late heartbeat into a
@@ -701,6 +702,8 @@ pub struct WorkerBuilder {
     finalize_deadline: Duration,
     /// [`LOST_CLAIMS_TIMEOUT`] unless a test shortened it.
     lost_claims_timeout: Duration,
+    /// [`WORKER_DB_OPERATION_TIMEOUT`] unless a test shortened it; see [`WorkerInner::cron_pass_timeout`].
+    cron_pass_timeout: Duration,
     #[cfg(feature = "_test")]
     shutdown_timeouts: WorkerShutdownTimeouts,
     error: Option<Error>,
@@ -721,6 +724,13 @@ impl WorkerBuilder {
     #[cfg(feature = "_test")]
     pub(crate) fn with_lost_claims_timeout(mut self, timeout: Duration) -> Self {
         self.lost_claims_timeout = timeout;
+        self
+    }
+
+    /// Shortens how long a cron scheduling pass may take, so a test need not wait a minute for one to end.
+    #[cfg(feature = "_test")]
+    pub(crate) fn with_cron_pass_timeout(mut self, timeout: Duration) -> Self {
+        self.cron_pass_timeout = timeout;
         self
     }
 
@@ -816,10 +826,11 @@ impl WorkerBuilder {
     /// # Schedule rows are durable
     ///
     /// Registering a cron writes a row to `pgqueue.cron_schedules` keyed by its
-    /// dedupe key. The sweeper never removes schedules, so deleting a cron from
-    /// code leaves its harmless row behind until [`crate::Queue::remove_cron_schedule`]
-    /// removes it. Stop every worker that still registers the key first, or its
-    /// next reconciliation pass recreates the row.
+    /// dedupe key. The sweeper never removes schedules, so a cron deleted from
+    /// code stays in [`crate::Queue::cron_schedules`], where it becomes overdue,
+    /// until [`crate::Queue::remove_cron_schedule`] removes it. Stop every worker
+    /// that still registers the key first, or its next reconciliation pass
+    /// recreates the row.
     pub fn schedule_cron<J: JobDefinition>(self, expr: &str, job: JobBuilder<J>) -> Self {
         self.schedule_cron_with_options(expr, job, CronOptions::default())
     }
@@ -892,12 +903,13 @@ impl WorkerBuilder {
     /// `running` for recovery. Each fails the run rather than reporting a
     /// drain.
     ///
-    /// Two waits can outlast the budget before they fail the run. For a due cron
-    /// whose schedule or dedupe key another transaction holds locked, the burst
-    /// waits a minute at a time, and gives up after the first of these that ends
-    /// past the budget. Jobs this worker claimed on a connection that was lost
-    /// before the claim was acknowledged have to return to the queue first, and
-    /// once there is nothing else to do, the burst waits up to a minute for them.
+    /// Two waits can outlast the budget before they fail the run. If another
+    /// transaction holds the schedule or the dedupe key of a cron locked, the
+    /// burst publishes its other crons, and then waits for a minute, or for the
+    /// budget if that is longer. Jobs this worker claimed on a connection that
+    /// was lost before the claim was acknowledged have to return to the queue
+    /// first, and once there is nothing else to do, the burst waits up to a
+    /// minute for them.
     ///
     /// Two lease states are deliberately *not* failures: a cron
     /// superseded by a higher revision is skipped exactly as the continuous
@@ -985,7 +997,7 @@ impl WorkerBuilder {
     /// Shutdown outlasts the grace: the forced stops and their refunded
     /// requeues happen after it, and the steps that follow each have a bound
     /// of their own, so [`Worker::run_until`] can take up to about this grace
-    /// plus 17 seconds to return. Give the process at least that long before it
+    /// plus 22 seconds to return. Give the process at least that long before it
     /// is killed. Kubernetes' default `terminationGracePeriodSeconds` of 30
     /// equals this default grace, so raise one or lower the other; an attempt
     /// killed before its requeue lands is recovered by the sweeper instead,
@@ -1186,6 +1198,7 @@ impl WorkerBuilder {
                 dashboard,
                 finalize_deadline: self.finalize_deadline,
                 lost_claims_timeout: self.lost_claims_timeout,
+                cron_pass_timeout: self.cron_pass_timeout,
                 #[cfg(feature = "_test")]
                 shutdown_timeouts: self.shutdown_timeouts,
                 id: Uuid::now_v7(),
@@ -1241,6 +1254,9 @@ struct WorkerInner {
     finalize_deadline: Duration,
     /// How long a burst waits for its claims on a lost connection; see [`LOST_CLAIMS_TIMEOUT`].
     lost_claims_timeout: Duration,
+    /// How long one cron scheduling pass may take, and for how long a burst waits for a lock that a cron needs:
+    /// [`WORKER_DB_OPERATION_TIMEOUT`], which only a test shortens.
+    cron_pass_timeout: Duration,
     #[cfg(feature = "_test")]
     shutdown_timeouts: WorkerShutdownTimeouts,
     id: Uuid,
@@ -1319,6 +1335,13 @@ impl WorkerInner {
         {
             SHUTDOWN_STEP_TIMEOUT
         }
+    }
+
+    /// How long a burst waits for a lock that a cron needs before it turns to the next cron: two seconds. This outlasts
+    /// the publication of a peer. A lock that is held for longer must not hold back the other crons, and is tried again
+    /// after them; see [`schedule_burst_crons`].
+    fn burst_cron_lock_wait(&self) -> Duration {
+        self.cron_pass_timeout / 30
     }
 
     fn retry_interval(&self) -> Duration {
@@ -1632,7 +1655,12 @@ async fn finish_worker_validated(
         }
     };
     match outcome {
-        Ok(BatchFinishOutcome::Finished) => Ok(true),
+        Ok(BatchFinishOutcome::Finished) => {
+            // Not by the batch, which can outlive the wait for it. The next try then finds the job finished and counts
+            // it (see `Database::recorded_before`).
+            inner.database.count_outcome(status);
+            Ok(true)
+        }
         Ok(BatchFinishOutcome::Fallback) | Err(_) => {
             inner.database.finish_validated(job, status, result, error, bound).await
         }
@@ -1655,10 +1683,13 @@ async fn requeue_shutdown(inner: &WorkerInner, job: &JobRow, error: &str, bound:
     let (reply, requeued) = oneshot::channel();
     let _ = inner.refunds.send(PendingRefund { id: job.id, attempts: job.attempts, error: error.to_owned(), reply });
     if let Ok(true) = requeued.await {
+        // Not by the batch, as in `finish_worker_validated`.
+        inner.database.count_outcome(JobStatus::Queued);
         return Ok(true);
     }
-    // Left out of the batch: locked, refused by its guards, or in one that failed. Its own write tells which.
-    inner.database.requeue_shutdown(job, error, bound).await
+    // Left out of the batch: locked, refused by its guards, in one that failed, or requeued by one that lost its reply.
+    // Its own write tells which.
+    inner.database.requeue_shutdown(job, error, bound.doubted()).await
 }
 
 /// Sends the refunds [`requeue_shutdown`] asks for, those waiting at one time in one statement. Each in a transaction
@@ -1688,8 +1719,8 @@ async fn send_refunds(
     }
 }
 
-/// Sends one batch of refunds, each an attempt's job id, number and error, and returns the attempts it requeued: none
-/// if it failed.
+/// Sends one batch of refunds, each an attempt's job id, number and error, and returns the attempts requeued, for the
+/// caller to count: none if it failed.
 ///
 /// One that failed, most likely with its connection, is sent again on a connection opened for it: the time left would
 /// not fit hundreds of refunds sent one at a time, and after a failover, say, every idle connection of the pool may be
@@ -1757,6 +1788,7 @@ impl Worker {
             dashboard: None,
             finalize_deadline: WORKER_DB_OPERATION_TIMEOUT,
             lost_claims_timeout: LOST_CLAIMS_TIMEOUT,
+            cron_pass_timeout: WORKER_DB_OPERATION_TIMEOUT,
             #[cfg(feature = "_test")]
             shutdown_timeouts: WorkerShutdownTimeouts::default(),
             error: None,
@@ -1855,20 +1887,20 @@ impl Worker {
         }
         let mut cron_holder_warned = HashSet::new();
         if inner.burst && !inner.crons.is_empty() {
-            match before_shutdown(
-                &shutdown,
-                &dropped,
-                schedule_burst_crons(&inner, &mut cron_holder_warned, &mut cron_state),
-            )
-            .await
-            {
-                Some(Ok(())) => {}
+            let stopping = cron_state.stopping.clone();
+            let stop = async {
+                wait_for_shutdown_or_drop(&shutdown, &dropped).await;
+                stopping.cancel();
+            };
+            let scheduling = schedule_burst_crons(&inner, &mut cron_holder_warned, &mut cron_state);
+            match finish_under_way(stop, inner.shutdown_step_timeout(), scheduling).await {
+                _ if stopping.is_cancelled() => return Ok(()),
                 // A burst is a cron or CI invocation that exits on this result,
                 // and nothing here has written a lease yet, so the failure is
                 // the whole answer: a due occurrence that could not be
                 // published must not become an exit code of zero.
                 Some(Err(error)) => return Err(error),
-                None => return Ok(()),
+                _ => {}
             }
         }
         // Held to a heartbeat's deadline, like every renewal after it: one that fails is retried at once, by the
@@ -2080,9 +2112,9 @@ impl std::fmt::Debug for Worker {
 /// The tasks and cancellation tokens the shutdown sequence owns.
 ///
 /// Kept apart from `run_until_inner` so the shutdown phases — close intake,
-/// drain processors, stop the finalizer, finish the refunds, stop timers, and
-/// retire the fetcher — can be read and changed without reasoning about
-/// startup's early returns.
+/// drain processors, stop the finalizer, finish the refunds, stop timers,
+/// retire the fetcher, and recover lost claims — can be read and changed
+/// without reasoning about startup's early returns.
 struct WorkerShutdown {
     intake: Arc<WorkerIntake>,
     stop_intake: CancellationToken,
@@ -2130,6 +2162,16 @@ impl WorkerShutdown {
         // caretaker expires the lease once its fetch/drain side is also done.
         release_fetcher_lease.cancel();
         retire_fetcher(inner, fetcher_caretaker, fetcher_abort, run_error).await;
+
+        // The process often ends with the worker, and with it the recovery of jobs claimed on a connection that was
+        // lost. Left `running`, they cost an attempt that never ran, for most jobs the only one.
+        let recovered = inner.database.wait_for_recovered_claims(inner.id);
+        if tokio::time::timeout(inner.hard_shutdown_timeout(), recovered).await.is_err() {
+            tracing::warn!(worker.id = %inner.id, "{LOST_CLAIMS_ERROR}");
+            if run_error.is_none() {
+                *run_error = Some(Error::WorkerTask(LOST_CLAIMS_ERROR));
+            }
+        }
     }
 
     /// Refuses new work locally and durably.
@@ -2253,6 +2295,10 @@ async fn retire_fetcher(
             // mutating jobs or refreshing the lease after return.
             if let Some(fetcher_abort) = fetcher_abort {
                 fetcher_abort.abort();
+                // The recovery of a claim cut off here begins as the fetcher is dropped.
+                while !fetcher_abort.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
             caretaker.abort();
             let _ = caretaker.await;
@@ -2341,6 +2387,23 @@ async fn before_shutdown<T>(
         biased;
         _ = wait_for_shutdown_or_drop(shutdown, dropped) => None,
         value = step => Some(value),
+    }
+}
+
+/// Runs `work` to its end, or for at most `limit` more once `stop` resolves. `None` means that it was cut off.
+///
+/// Cut off at once, a commit under way left nobody to log what it published or recovered, and alerts wait for those
+/// lines.
+async fn finish_under_way<T>(
+    stop: impl Future<Output = ()>,
+    limit: Duration,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        biased;
+        () = stop => tokio::time::timeout(limit, work).await.ok(),
+        value = &mut work => Some(value),
     }
 }
 
@@ -3067,6 +3130,62 @@ mod worker_intake_tests {
     }
     impl JobDefinition for NoopJob {}
 
+    /// Told to end, stopped, or late, a pass starts no other cron, and still settles those under way.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_crons_run_several_at_once_in_a_random_order_until_the_pass_ends(pool: sqlx::PgPool) {
+        const CRONS: usize = 12;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .connect_lazy_with(pool.connect_options().as_ref().clone());
+        let queue = Queue::builder("postgres://unused").pool(pool).connect().await.unwrap();
+        let mut worker = Worker::builder(queue);
+        for index in 0..CRONS {
+            let job = JobBuilder::<NoopJob>::new(()).dedupe_key(format!("cron-{index}"));
+            worker = worker.schedule_cron("0 0 1 1 *", job);
+        }
+        let worker = worker.build().unwrap();
+        let last_start = std::cell::Cell::new(None);
+        let run = async |stopping: &CancellationToken, settle: &dyn Fn() -> ControlFlow<()>| {
+            let started = std::cell::RefCell::new(Vec::new());
+            let mut settled = 0;
+            let start = |entry: &JobCronEntry| {
+                started.borrow_mut().push(entry.dedupe_key.clone());
+                tokio::task::yield_now()
+            };
+            let crons = worker.inner.crons.iter().collect();
+            let left = run_crons(&worker.inner, stopping, last_start.get(), crons, start, |_, ()| {
+                settled += 1;
+                settle()
+            })
+            .await;
+            (started.into_inner(), settled, left)
+        };
+
+        let stopping = CancellationToken::new();
+        let (first, settled, left) = run(&stopping, &|| ControlFlow::Continue(())).await;
+        assert_eq!((first.iter().collect::<HashSet<_>>().len(), settled, left), (CRONS, CRONS, 0));
+        let (second, ..) = run(&stopping, &|| ControlFlow::Continue(())).await;
+        assert_ne!(first, second, "the same crons are always the last");
+
+        let (started, settled, _) = run(&stopping, &|| ControlFlow::Break(())).await;
+        assert_eq!((started.len(), settled), (4, 4));
+
+        last_start.set(Some(tokio::time::Instant::now() + Duration::from_millis(200)));
+        let wait_out = || {
+            std::thread::sleep(Duration::from_millis(300));
+            ControlFlow::Continue(())
+        };
+        let (started, settled, left) = run(&stopping, &wait_out).await;
+        assert_eq!((started.len(), settled, left), (4, 4, CRONS - 4));
+        last_start.set(None);
+        let stop = || {
+            stopping.cancel();
+            ControlFlow::Continue(())
+        };
+        let (started, settled, left) = run(&stopping, &stop).await;
+        assert_eq!((started.len(), settled, left), (4, 4, CRONS - 4));
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn test_worker_intake_and_shutdown_database_paths(pool: sqlx::PgPool) {
         // 1. A burst processor can drain between queued notifications.
@@ -3679,6 +3798,8 @@ fn shutdown_write(inner: &WorkerInner, at: tokio::time::Instant, pending: usize)
         stopping: true,
         batched: false,
         hurried: true,
+        // A batch or an earlier pass may have made the write already.
+        in_doubt: true,
     }
 }
 
@@ -3704,6 +3825,9 @@ async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
             unvisited -= batch.len();
             let refunds = batch.iter().map(|job| (job.id, job.attempts, "cancelled")).collect::<Vec<_>>();
             let requeued = requeue_together(inner, &refunds, &mut own).await;
+            for _ in &requeued {
+                inner.database.count_outcome(JobStatus::Queued);
+            }
             intake.lock_buffer().extend(batch.into_iter().filter(|job| !requeued.contains(&(job.id, job.attempts))));
         }
         let pending = intake.lock_buffer().len();
@@ -3899,8 +4023,9 @@ async fn process(
     // the raw counter: what every guard fences this attempt on, half of its
     // in-flight `key`, and what the abort loop's warnings name it by.
     //
-    // The span's name and its `job.name` are a public contract; see the `job failed` line below.
-    let span = tracing::info_span!(
+    // The span's name and its `job.name` are a public contract; see the `job failed` line below. At that line's own
+    // level, because a filter that keeps only warnings or errors drops a span below it, and the job's name with it.
+    let span = tracing::error_span!(
         "job.run",
         job.name = %job.name,
         job.id = %job.id,
@@ -3972,7 +4097,11 @@ async fn run_attempt(
     tokio::select! {
         biased;
         _ = force.cancelled() => {
-            let _ = join_after_abort(&mut task).await;
+            if let Some(Err(join_error)) = join_after_abort(&mut task).await
+                && let Ok(payload) = join_error.try_into_panic()
+            {
+                drop_panic_payload(payload);
+            }
             // An explicit shutdown/abort request wins even if the handler
             // happened to become ready in the same scheduler turn.
             WorkerAttemptResult::Cancelled
@@ -4121,6 +4250,8 @@ async fn finalize(
     // this is always `Some`.
     let burst_budget = inner.burst.then_some(inner.dequeue_timeout).flatten();
     let mut failing_since: Option<tokio::time::Instant> = None;
+    // Whether a try so far may have been recorded, its reply lost with its connection or not waited for.
+    let mut in_doubt = false;
     let mut failure = FinalizeFailure { inner, counted: false };
     let mut force_deadline = None;
     let force_finalize = inner.force_finalize_timeout();
@@ -4162,6 +4293,7 @@ async fn finalize(
                 // hundreds behind a small pool outlasted the shutdown, and finished jobs were left `running`.
                 batched: first,
                 hurried: stopping || inner.burst,
+                in_doubt,
             }
         };
         let attempt = try_finalize(inner, job, &end, abort_reason, cooperative_shutdown, bound);
@@ -4203,6 +4335,7 @@ async fn finalize(
                 // refused transition is `Ok(false)`, not an error, so the
                 // ordinary "the row moved on" path never lands here.
                 failure.failed(&error);
+                in_doubt |= leaves_in_doubt(&error);
                 if force_shutdown.is_cancelled() {
                     // A short lock timeout gives other jobs a turn at the pool. Retry within
                     // the original force window, even if force arrived during a prior try.
@@ -4428,11 +4561,10 @@ async fn finish_with_swept_fallback(
 ) -> Result<WorkerProcessResult, Error> {
     // `Database::finish` already lets a handler complete through a sweeper's
     // grace window while never overwriting a user-requested abort.
-    match finish_worker_validated(inner, job, status, result, error, bound).await {
-        Ok(true) => Ok(process_result),
-        Ok(false) => finish_aborted_fallback(&inner.database, job, bound).await,
-        Err(db_error) => Err(db_error),
+    if finish_worker_validated(inner, job, status, result, error, bound).await? {
+        return Ok(process_result);
     }
+    finish_aborted_fallback(&inner.database, job, bound).await
 }
 
 async fn finish_aborted_fallback(
@@ -4459,13 +4591,8 @@ async fn swept_retry_refusal_result(
 ) -> Result<WorkerProcessResult, Error> {
     // The retry was refused. Only its attempt number, status and any abort reason matter here.
     // A SQL writer can have changed the documents since the claim, even to values this worker cannot decode.
-    let deadline = match bound {
-        FinalizeMode::Bounded { deadline, lock_limit, .. } => {
-            Some(deadline.at.min(tokio::time::Instant::now() + lock_limit))
-        }
-        _ => None,
-    };
-    match inner.database.job_outcome(job.id, false, deadline).await {
+    let mut patience = inner.database.io_timeout();
+    match inner.database.job_outcome(job.id, false, bound.read_deadline(), &mut patience).await {
         Ok(Some(current)) if current.attempts > job.attempts || current.status == JobStatus::Queued => {
             Ok(WorkerProcessResult::RetriedElsewhere(retry_error))
         }
@@ -4490,12 +4617,23 @@ async fn swept_retry_refusal_result(
 
 fn panic_message(join_error: tokio::task::JoinError) -> String {
     let payload = join_error.into_panic();
-    if let Some(message) = payload.downcast_ref::<&str>() {
+    let message = if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()
     } else {
         "handler panicked".to_string()
+    };
+    drop_panic_payload(payload);
+    message
+}
+
+/// Drops what a handler panicked with. That is a value of the handler's own, and one that panics again as it is dropped
+/// would end the worker with it.
+fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(another) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        // Leaked, because dropping it can panic just as well.
+        std::mem::forget(another);
     }
 }
 
@@ -4582,18 +4720,11 @@ async fn notification_health_loop(
             Some(error) => inner.health.failed(WorkerComponent::Notification, &error),
             None => inner.health.recovered(WorkerComponent::Notification),
         }
-        tokio::select! {
-            _ = token.cancelled() => return,
-            changed = health.changed() => {
-                if changed.is_err() {
-                    inner.health.failed(
-                        WorkerComponent::Notification,
-                        &"notification listener stopped",
-                    );
-                    token.cancelled().await;
-                    return;
-                }
-            }
+        // Starts the listener again if it ended with a runtime that is not this worker's.
+        inner.database.notify_listener();
+        // The queue `inner` holds keeps the sender, so every change is a report.
+        if token.run_until_cancelled(health.changed()).await.is_none() {
+            return;
         }
     }
 }
@@ -4640,32 +4771,50 @@ async fn schedule_loop(
             "the cron schedule timer is slower than a cron's misfire grace allows; polling faster instead"
         );
     }
+    state.stopping = token.clone();
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            biased;
             _ = token.cancelled() => return,
             _ = interval.tick() => {}
         }
-        // Deadline-bounded like every other worker database loop. A pass cut
-        // short is retried whole on the next tick: `due_crons` re-selects
-        // whatever is still due, the occurrence claims keep a republish from
-        // double-firing, and each published cron advanced its own cursor, so
-        // interrupted passes still make monotonic progress.
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => return,
-            outcome = tokio::time::timeout(
-                WORKER_DB_OPERATION_TIMEOUT,
-                schedule_crons_once(&inner, &mut holder_warned, &mut state, None, period),
-            ) => {
-                if !matches!(outcome, Ok(Some(_))) {
-                    inner.health.failed(WorkerComponent::Scheduler, &CRON_PASS_DEADLINE_EXCEEDED);
-                    tracing::warn!(worker.id = %inner.id, "{CRON_PASS_DEADLINE_EXCEEDED}");
-                }
-            }
+        let pass = run_cron_pass(&inner, &mut holder_warned, &mut state, None, period);
+        // Most of the timer step, whose expiry fails the run.
+        let limit = inner.shutdown_step_timeout() * 3 / 4;
+        if finish_under_way(token.cancelled(), limit, pass).await.is_none() {
+            return;
         }
     }
+}
+
+/// Runs one scheduling pass under a deadline, like every other worker database loop.
+///
+/// In its last sixth, ten seconds, a pass starts no other cron. One that was cut off with a commit under way left
+/// nobody to log the occurrence that this published.
+///
+/// The next pass makes up for one that ends early. `due_crons` selects whatever is still due, the occurrence claims
+/// keep a republish from firing twice, and each published cron has advanced its own cursor.
+async fn run_cron_pass(
+    inner: &Arc<WorkerInner>,
+    holder_warned: &mut HashSet<String>,
+    state: &mut CronSchedulingState,
+    through: Option<Timestamp>,
+    period: Duration,
+) -> CronPassOutcome {
+    state.last_start = Some(tokio::time::Instant::now() + inner.cron_pass_timeout * 5 / 6);
+    let pass = schedule_crons_once(inner, holder_warned, state, through, period);
+    let outcome = match tokio::time::timeout(inner.cron_pass_timeout, pass).await {
+        Ok(outcome) if !outcome.unfinished => return outcome,
+        Ok(outcome) => outcome,
+        Err(_) => {
+            inner.health.failed(WorkerComponent::Scheduler, &CRON_PASS_DEADLINE_EXCEEDED);
+            CronPassOutcome { unfinished: true, advance_again: false, had_scheduling_failure: true }
+        }
+    };
+    tracing::warn!(worker.id = %inner.id, "{CRON_PASS_DEADLINE_EXCEEDED}");
+    outcome
 }
 
 /// Schedules every cron occurrence due when a burst starts, without admitting
@@ -4679,9 +4828,9 @@ async fn schedule_loop(
 /// contract exists to rule out. A cron *disabled* by revision arbitration or a
 /// rejected definition is not trouble: that is the documented rolling-deploy
 /// state, it degrades health, and ordinary jobs keep flowing. Only the
-/// transient set counts against the budget, and `state.unreconciled` is
-/// exactly that set — every failed reconciliation and every failed
-/// `schedule_cron` lands there for the next pass to retry.
+/// transient set counts against the budget: `state.unreconciled`, where every
+/// failed reconciliation and every failed `schedule_cron` lands for the next
+/// pass to retry, without the crons that wait for another transaction's lock.
 async fn schedule_burst_crons(
     inner: &Arc<WorkerInner>,
     holder_warned: &mut HashSet<String>,
@@ -4712,43 +4861,30 @@ async fn schedule_burst_crons(
             }
         }
     };
+    let mut waiting_since = None;
     loop {
-        // The same per-pass deadline the continuous loop applies, so a wedged
-        // pass is observed rather than holding `run_until` open indefinitely.
-        // The *pass* keeps the fixed operation deadline rather than the
-        // remaining budget, deliberately: a burst waits for a due schedule row
-        // another transaction holds locked — `FOR UPDATE`, not `SKIP LOCKED`,
-        // is the burst's documented choice, pinned by
-        // `test_burst_worker_waits_for_a_locked_due_cron_schedule` — and a
-        // lock wait is indistinguishable from a wedge at this level. The
-        // budget governs *failures*: a pass that returns trouble consults it
-        // below, and one wedged past the operation deadline is cut and then
-        // fails the run through the same check.
-        let pass_deadline = tokio::time::Instant::now() + WORKER_DB_OPERATION_TIMEOUT;
-        let outcome = match tokio::time::timeout_at(
-            pass_deadline,
-            schedule_crons_once(inner, holder_warned, state, Some((through, pass_deadline)), inner.timers.schedule),
-        )
-        .await
-        {
-            Ok(Some(outcome)) => outcome,
-            Ok(None) | Err(_) => {
-                inner.health.failed(WorkerComponent::Scheduler, &CRON_PASS_DEADLINE_EXCEEDED);
-                tracing::warn!(worker.id = %inner.id, "burst {CRON_PASS_DEADLINE_EXCEEDED}");
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(FAILED);
-                }
-                // The pass spent its own deadline already; retry immediately.
-                continue;
-            }
-        };
-        if state.unreconciled.is_empty() && !outcome.had_scheduling_failure {
-            if outcome.advance_again {
-                continue;
-            }
+        let started = tokio::time::Instant::now();
+        let outcome = run_cron_pass(inner, holder_warned, state, Some(through), inner.timers.schedule).await;
+        if state.stopping.is_cancelled() {
             return Ok(());
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let failing =
+            outcome.had_scheduling_failure || state.unreconciled.iter().any(|key| !state.contended.contains_key(key));
+        // Crons that an unfinished pass left out have not been tried yet, whatever became of the others.
+        if outcome.advance_again && (outcome.unfinished || !failing) {
+            continue;
+        }
+        if !failing && !outcome.unfinished && state.contended.is_empty() {
+            return Ok(());
+        }
+        // A burst has no later tick to leave a cron to. If only locks that other transactions hold are in the way, it
+        // waits for them for a minute, however small its budget.
+        let give_up_at = if failing {
+            deadline
+        } else {
+            deadline.max(*waiting_since.get_or_insert(started) + inner.cron_pass_timeout)
+        };
+        let remaining = give_up_at.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(FAILED);
         }
@@ -4759,6 +4895,11 @@ async fn schedule_burst_crons(
 /// What startup reconciliation decided about this worker's crons.
 #[derive(Default)]
 struct CronSchedulingState {
+    /// Cancelled when the worker stops. No other cron is started then, so that those under way are done in time; see
+    /// [`finish_under_way`].
+    stopping: CancellationToken,
+    /// When the pass under way stops starting crons; see [`run_cron_pass`].
+    last_start: Option<tokio::time::Instant>,
     /// Dedupe keys this worker must not schedule.
     disabled: HashSet<String>,
     /// Dedupe keys that need reconciling again for a reason that may pass on a
@@ -4783,9 +4924,11 @@ struct CronSchedulingState {
 }
 
 impl CronSchedulingState {
-    /// Every reconciliation failure still in force, permanent ones first.
+    /// Every reconciliation failure still in force, permanent ones first. The others are sorted, because each pass
+    /// finds them in an order of its own and health would report the same failures as a change.
     fn failures(&self) -> Vec<String> {
-        let mut failures: Vec<String> = self.disabled_reasons.iter().chain(&self.rejected).cloned().collect();
+        let mut rejected = self.rejected.clone();
+        rejected.sort();
         let mut contended: Vec<String> = self
             .contended
             .iter()
@@ -4798,8 +4941,7 @@ impl CronSchedulingState {
             })
             .collect();
         contended.sort();
-        failures.extend(contended);
-        failures
+        [self.disabled_reasons.clone(), rejected, contended].concat()
     }
 }
 
@@ -4828,7 +4970,11 @@ async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulin
             }
         }
     }
-    let lock_wait = (!inner.burst).then(|| cron_lock_share(period, state.unreconciled.len(), inner.crons.len()));
+    let lock_wait = if inner.burst {
+        inner.burst_cron_lock_wait()
+    } else {
+        cron_lock_share(period, state.unreconciled.len(), inner.crons.len())
+    };
     reconcile_crons_into(inner, state, lock_wait).await;
     let failures = state.failures();
     if failures.is_empty() {
@@ -4838,36 +4984,91 @@ async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulin
     }
 }
 
-/// Reconciles pending crons, leaving health reporting to the caller.
-async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronSchedulingState, lock_wait: Option<Duration>) {
-    for entry in &inner.crons {
-        if !state.unreconciled.contains(&entry.dedupe_key) {
-            continue;
+/// Runs `operation` on several of `crons` at once, passing each outcome to `settle` as it arrives. Once `settle`
+/// breaks, `stopping` is cancelled or `last_start` has passed, no other cron is started, but those under way are still
+/// waited for. Returns how many crons the last two kept from their turn.
+///
+/// Publishing one cron takes a dozen round trips, and an occurrence of a minutely cron is skipped once it is twelve
+/// seconds late. One at a time, at 25 milliseconds a round trip, a worker reached only the first 40 of 100 crons due
+/// together, and the rest never ran. In a random order, none of them is always last, and several workers do not all
+/// start with the same ones.
+///
+/// They take up to half of the pool, because the worker's other loops need connections too, and at most four of them.
+/// PostgreSQL commits transactions that notify one at a time, and a publication that waits too long for its turn is
+/// rolled back.
+///
+/// Everything runs on the caller's task, so `settle` has seen every operation that finished before a pass is cut short.
+async fn run_crons<'a, F: Future>(
+    inner: &WorkerInner,
+    stopping: &CancellationToken,
+    last_start: Option<tokio::time::Instant>,
+    mut crons: Vec<&'a JobCronEntry>,
+    operation: impl Fn(&'a JobCronEntry) -> F,
+    mut settle: impl FnMut(&JobCronEntry, F::Output) -> ControlFlow<()>,
+) -> usize {
+    let at_once = (inner.database.pool().options().get_max_connections() / 2).clamp(1, 4) as usize;
+    crons.shuffle(&mut rand::rng());
+    let mut running = Vec::with_capacity(at_once);
+    loop {
+        while running.len() < at_once
+            && !stopping.is_cancelled()
+            && last_start.is_none_or(|at| tokio::time::Instant::now() < at)
+            && let Some(entry) = crons.pop()
+        {
+            running.push((entry, Box::pin(operation(entry))));
         }
+        if running.is_empty() {
+            return crons.len();
+        }
+        let (entry, outcome) = std::future::poll_fn(|context| {
+            for index in 0..running.len() {
+                if let Poll::Ready(outcome) = running[index].1.as_mut().poll(context) {
+                    return Poll::Ready((running.swap_remove(index).0, outcome));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        if settle(entry, outcome).is_break() {
+            crons.clear();
+        }
+    }
+}
+
+/// Reconciles pending crons, waiting for up to `lock_wait` for each one's schedule row, and leaves health reporting to
+/// the caller. Returns how many crons did not have their turn; see [`run_crons`].
+async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronSchedulingState, lock_wait: Duration) -> usize {
+    let pending = inner.crons.iter().filter(|entry| state.unreconciled.contains(&entry.dedupe_key)).collect();
+    let reconcile = async |entry| {
         // One clock reading per entry. `reconcile_cron` is a round trip of its
         // own, so a reading shared across the loop is already stale by the time
         // a large registry reaches its last entries — and a cursor computed
         // from a stale clock lands in the past, making the cron instantly "due"
         // with an occurrence its own misfire policy then has to skip.
-        let now = match with_db_deadline(inner.database.now()).await {
-            Ok(now) => now,
+        let now = with_db_deadline(inner.database.now()).await?;
+        Ok(with_db_deadline(inner.database.reconcile_cron(entry, now, lock_wait)).await)
+    };
+    let mut unreachable = false;
+    let mut failures = CronFailures::logged_as(|CronFailure { cron, dedupe_key, crons, error }| {
+        tracing::error!(%cron, %dedupe_key, crons, %error, permanent = false, "cron reconciliation failed");
+    });
+    let settle = |entry: &JobCronEntry, outcome: Result<Result<DatabaseCronAuthority, Error>, Error>| {
+        let reconciled = match outcome {
+            Ok(reconciled) => reconciled,
             Err(error) => {
                 // Infrastructure, not a definition problem: a pool timeout or a
                 // failover during a rolling restart must not silently stop every
-                // cron for the rest of this process's life, so these stay pending
-                // and the scheduling loop retries them.
-                tracing::error!(
-                    cron = %entry.template.name,
-                    dedupe_key = %entry.dedupe_key,
-                    %error,
-                    "cron reconciliation could not read the database clock"
-                );
-                state.rejected.push(format!("{}: {error}", entry.dedupe_key));
-                state.unreconciled.insert(entry.dedupe_key.clone());
-                continue;
+                // cron for the rest of this process's life, so all of them stay
+                // pending and the scheduling loop retries them. The rest are left
+                // to its next pass: each would only try to connect once more.
+                if !std::mem::replace(&mut unreachable, true) {
+                    let crons = state.unreconciled.len();
+                    tracing::error!(crons, %error, "cron reconciliation could not read the database clock");
+                    state.rejected.push(format!("could not read the database clock: {error}"));
+                }
+                return ControlFlow::Break(());
             }
         };
-        let reconciled = with_db_deadline(inner.database.reconcile_cron(entry, now, lock_wait)).await;
         if !matches!(reconciled, Ok(DatabaseCronAuthority::Contended)) {
             state.contended.remove(&entry.dedupe_key);
         }
@@ -4909,40 +5110,83 @@ async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronScheduli
             // A rejected *definition* is a deploy mistake that no retry can
             // fix, so it disables the cron. Anything else is treated as
             // transient and retried on the next scheduling pass.
-            Err(error) => {
-                let permanent = matches!(error, Error::Config(_));
+            Err(error @ Error::Config(_)) => {
                 tracing::error!(
                     cron = %entry.template.name,
                     dedupe_key = %entry.dedupe_key,
                     %error,
-                    permanent,
+                    permanent = true,
                     "cron reconciliation failed"
                 );
-                let reason = format!("{}: {error}", entry.dedupe_key);
-                if permanent {
-                    state.unreconciled.remove(&entry.dedupe_key);
-                    state.disabled.insert(entry.dedupe_key.clone());
-                    state.disabled_reasons.push(reason);
-                } else {
-                    state.unreconciled.insert(entry.dedupe_key.clone());
-                    state.rejected.push(reason);
-                }
+                state.unreconciled.remove(&entry.dedupe_key);
+                state.disabled.insert(entry.dedupe_key.clone());
+                state.disabled_reasons.push(format!("{}: {error}", entry.dedupe_key));
+            }
+            Err(error) => {
+                state.unreconciled.insert(entry.dedupe_key.clone());
+                state.rejected.push(format!("{}: {error}", entry.dedupe_key));
+                failures.add(entry, error.to_string());
             }
         }
+        ControlFlow::Continue(())
+    };
+    run_crons(inner, &state.stopping, state.last_start, pending, reconcile, settle).await
+}
+
+/// Why crons failed in one pass, with one entry for each different error. An outage fails all of them alike on every
+/// pass, and a line for each cron every second buried the rest of the log.
+struct CronFailures {
+    /// Called for each entry when the pass is over, or dropped at its deadline.
+    log: fn(&CronFailure),
+    failures: Vec<CronFailure>,
+}
+
+struct CronFailure {
+    /// The name and the dedupe key of the first cron that failed with `error`.
+    cron: String,
+    dedupe_key: String,
+    /// How many crons failed with `error`.
+    crons: usize,
+    error: String,
+}
+
+impl CronFailures {
+    fn logged_as(log: fn(&CronFailure)) -> Self {
+        Self { log, failures: Vec::new() }
+    }
+
+    fn add(&mut self, entry: &JobCronEntry, error: String) {
+        if let Some(known) = self.failures.iter_mut().find(|known| known.error == error) {
+            known.crons += 1;
+            return;
+        }
+        self.failures.push(CronFailure {
+            cron: entry.template.name.clone(),
+            dedupe_key: entry.dedupe_key.clone(),
+            crons: 1,
+            error,
+        });
+    }
+}
+
+impl Drop for CronFailures {
+    fn drop(&mut self) {
+        self.failures.iter().for_each(self.log);
     }
 }
 
 struct CronPassOutcome {
+    /// The pass ran out of time before every cron had its turn.
+    unfinished: bool,
     advance_again: bool,
     had_scheduling_failure: bool,
 }
 
 /// One scheduling pass: publishes whatever is due among the crons this worker
 /// has reconciled, then retries reconciling the rest, and reports the outcome
-/// on [`WorkerComponent::Scheduler`]. Returns `None` if a burst pass hit its
-/// server-side lock deadline, or `Some(outcome)` telling a burst whether
-/// another immediate pass is warranted and whether any scheduling failure
-/// remains unresolved.
+/// on [`WorkerComponent::Scheduler`]. The outcome tells a burst, whose
+/// crons are those due by `through`, whether another immediate pass is
+/// warranted and whether any scheduling failure remains unresolved.
 ///
 /// Reconciliation goes second so that it cannot hold back the rest. A cron is
 /// retried here because something kept it from settling — a database blip, a
@@ -4954,10 +5198,9 @@ async fn schedule_crons_once(
     inner: &Arc<WorkerInner>,
     holder_warned: &mut HashSet<String>,
     state: &mut CronSchedulingState,
-    burst: Option<(Timestamp, tokio::time::Instant)>,
+    through: Option<Timestamp>,
     period: Duration,
-) -> Option<CronPassOutcome> {
-    let through = burst.map(|(through, _)| through);
+) -> CronPassOutcome {
     let mut pass_failures = Vec::new();
     let mut failed_keys = HashSet::new();
     let (candidates, revisions): (Vec<_>, Vec<_>) = inner
@@ -4985,19 +5228,14 @@ async fn schedule_crons_once(
     };
     state.contended.retain(|key, _| due.contains(key) || state.unreconciled.contains(key));
     let mut advance_again = false;
-    let lock_wait = cron_lock_share(period, due.len() + state.unreconciled.len(), inner.crons.len());
-    let pass = match burst {
-        Some((through, deadline)) => CronPass::Burst { through, deadline },
-        None => CronPass::Continuous { lock_wait },
+    let lock_wait = match through {
+        Some(_) => inner.burst_cron_lock_wait(),
+        None => cron_lock_share(period, due.len() + state.unreconciled.len(), inner.crons.len()),
     };
-    for entry in &inner.crons {
-        if !due.contains(&entry.dedupe_key) {
-            continue;
-        }
-        let scheduled = inner.database.schedule_cron(entry, pass).await;
-        if matches!(&scheduled, Err(Error::WorkerTask(message)) if *message == CRON_PASS_DEADLINE_EXCEEDED) {
-            return None;
-        }
+    let mut failures = CronFailures::logged_as(|CronFailure { cron, dedupe_key, crons, error }| {
+        tracing::warn!(%cron, %dedupe_key, crons, %error, "cron scheduling failed");
+    });
+    let settle = |entry: &JobCronEntry, scheduled: Result<DatabaseCronScheduleResult, Error>| {
         if !matches!(&scheduled, Ok(DatabaseCronScheduleResult::Contended)) {
             state.contended.remove(&entry.dedupe_key);
         }
@@ -5012,14 +5250,12 @@ async fn schedule_crons_once(
             // (an operator's `SELECT ... FOR UPDATE`, a session left open in a
             // transaction) holds it indefinitely, and this arm was silent: no
             // log, no health change, the cursor frozen and the cron simply not
-            // firing for as long as it lasted. Warn once a run outlasts a peer's
-            // publication, which warning on its first pass reported on most
-            // occurrences of every cron with more than one worker, then let
-            // health carry a persistent one.
+            // firing for as long as it lasted. So a run that outlasts what peers
+            // do is logged once, and degrades health below.
             Ok(DatabaseCronScheduleResult::Contended) => {
                 let ticks = state.contended.entry(entry.dedupe_key.clone()).or_default();
                 *ticks = ticks.saturating_add(1);
-                if *ticks == CRON_CONTENDED_WARN_TICKS {
+                if *ticks == MAX_CRON_CONTENDED_TICKS {
                     tracing::warn!(
                         cron = %entry.template.name,
                         dedupe_key = %entry.dedupe_key,
@@ -5119,22 +5355,27 @@ async fn schedule_crons_once(
             // refuses comes back from reconciliation as `Error::Config` and
             // lands in `state.disabled`.
             Err(error) => {
-                tracing::warn!(%error, cron = %entry.template.name, "cron scheduling failed");
                 state.unreconciled.insert(entry.dedupe_key.clone());
                 failed_keys.insert(entry.dedupe_key.clone());
                 pass_failures.push(format!("{}: {error}", entry.template.name));
+                failures.add(entry, error.to_string());
             }
         }
-    }
+        ControlFlow::Continue(())
+    };
+    let crons = inner.crons.iter().filter(|entry| due.contains(&entry.dedupe_key)).collect();
+    let schedule = |entry| inner.database.schedule_cron(entry, through, lock_wait);
+    let mut left = run_crons(inner, &state.stopping, state.last_start, crons, schedule, settle).await;
+    drop(failures);
     // Retry any cron whose reconciliation failed, so a blip at startup costs a
     // pass rather than every occurrence for the lifetime of the process.
-    if !state.unreconciled.is_empty() {
+    if !state.unreconciled.is_empty() && !state.stopping.is_cancelled() {
         // Only the retryable failures are discarded here; `disabled_reasons`
         // survives, so a permanently rejected cron keeps degrading health even
         // while an unrelated transient one recovers.
         state.rejected.clear();
         let retry_keys = state.unreconciled.clone();
-        reconcile_crons_into(inner, state, through.is_none().then_some(lock_wait)).await;
+        left += reconcile_crons_into(inner, state, lock_wait).await;
         // Only a cron that was *already* unreconciled before this pass counts
         // as progress toward another immediate pass; a cron whose
         // `schedule_cron` failed this pass and whose schedule row still
@@ -5143,14 +5384,19 @@ async fn schedule_crons_once(
         advance_again |= retry_keys.iter().any(|key| !failed_keys.contains(key) && !state.unreconciled.contains(key));
     }
     let had_scheduling_failure = failed_keys.iter().any(|key| !state.disabled.contains(key));
+    let unfinished = left > 0 && !state.stopping.is_cancelled();
     let mut failed = state.failures();
+    pass_failures.sort();
     failed.extend(pass_failures);
+    if unfinished {
+        failed.push(CRON_PASS_DEADLINE_EXCEEDED.into());
+    }
     if failed.is_empty() {
         inner.health.recovered(WorkerComponent::Scheduler);
     } else {
         inner.health.failed(WorkerComponent::Scheduler, &failed.join("; "));
     }
-    Some(CronPassOutcome { advance_again, had_scheduling_failure })
+    CronPassOutcome { unfinished, advance_again, had_scheduling_failure }
 }
 
 /// Runs the sweeper on its timer; leadership is advisory-lock coordinated.
@@ -5165,6 +5411,7 @@ async fn run_sweep_loop_with_drain_time(inner: Arc<WorkerInner>, token: Cancella
     let mut behind_ticks: u32 = 0;
     loop {
         tokio::select! {
+            biased;
             _ = token.cancelled() => {
                 sweeper.release().await;
                 return;
@@ -5188,13 +5435,11 @@ async fn run_sweep_loop_with_drain_time(inner: Arc<WorkerInner>, token: Cancella
             // cancellation point *inside* the pass, an ordinary shutdown that
             // lands mid-sweep would exhaust that budget and report a timer
             // shutdown failure for an otherwise clean stop.
-            let swept = tokio::select! {
-                biased;
-                _ = token.cancelled() => {
-                    sweeper.release().await;
-                    return;
-                }
-                swept = sweeper.sweep_past_refusals(operations) => swept,
+            let limit = inner.shutdown_step_timeout() / 5;
+            let sweep = sweeper.sweep_past_refusals(operations);
+            let Some(swept) = finish_under_way(token.cancelled(), limit, sweep).await else {
+                sweeper.release().await;
+                return;
             };
             match swept {
                 Ok((report, refused)) => {
@@ -5557,6 +5802,11 @@ mod loop_tests {
         assert_eq!(daily.publication_deadline(next, at("2026-01-02T00:00:00Z")), at("2026-01-01T04:48:00Z"));
         // Still never the whole period: that is `FireOnce`, a different policy.
         assert!(daily.publication_deadline(next, at("2026-01-02T00:00:00Z")) < at("2026-01-02T00:00:00Z"));
+
+        // An explicit grace ends with the next occurrence too.
+        let hour = Some(Duration::from_secs(60 * 60));
+        let generous = entry_with("* * * * *", crate::CronMisfirePolicy::Skip { grace: hour });
+        assert_eq!(generous.publication_deadline(next, at("2026-01-01T00:01:00Z")), at("2026-01-01T00:01:00Z"));
     }
 
     fn entry(expr: &str) -> JobCronEntry {
@@ -5584,6 +5834,9 @@ mod loop_tests {
         assert_eq!(schedule_interval(minute, &[entry("0 0 * * *")], now), minute);
         assert_eq!(schedule_interval(Duration::from_secs(1), &[entry("* * * * *")], now), Duration::from_secs(1));
         assert_eq!(schedule_interval(minute, &[], now), minute);
+        // The tightest grace of an irregular schedule can be some occurrences away.
+        let irregular = entry("0,20,40,41 * * * *");
+        assert_eq!(schedule_interval(minute, &[irregular], at("2026-01-05T10:42:00Z")), Duration::from_secs(3));
 
         let fire_once = entry_with("* * * * *", crate::CronMisfirePolicy::FireOnce);
         assert_eq!(schedule_interval(minute, &[fire_once], now), Duration::from_secs(15));

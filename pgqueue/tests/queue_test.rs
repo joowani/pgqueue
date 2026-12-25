@@ -300,6 +300,24 @@ fn test_retry_job_occurrence_docs_promise_no_wait_on_the_returned_id() {
 // Schema, grants, column constraints, and migration tests
 // ---------------------------------------------------------------------------
 
+/// `pgqueue-migrate` reads nothing but `DATABASE_URL`. It ignored its arguments, so one that asked for help, or named
+/// another database, migrated the database in the environment.
+#[test]
+fn test_the_migration_command_refuses_arguments_and_shows_its_usage() {
+    let run = |argument: &str| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pgqueue-migrate"));
+        command.arg(argument).env("DATABASE_URL", "postgres://nowhere.invalid/in_the_environment").output().unwrap()
+    };
+    let help = run("--help");
+    assert!(help.status.success(), "{}", String::from_utf8_lossy(&help.stderr));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: DATABASE_URL="));
+
+    let refused = run("postgres://nowhere.invalid/named");
+    assert!(!refused.status.success());
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert!(reason.contains("unexpected argument") && reason.contains("Usage: DATABASE_URL="), "{reason}");
+}
+
 //noinspection SqlNoDataSourceInspection
 #[sqlx::test(migrations = "./migrations")]
 async fn test_migrations_and_connect_install_expected_schema_grants_and_metadata(pool: PgPool) {
@@ -2476,6 +2494,17 @@ async fn test_enqueue_and_transactional_dedupe_preserve_field_and_snapshot_seman
             other => panic!("expected PostgreSQL serialization failure, got {other}"),
         }
         transaction.rollback().await.unwrap();
+
+        // One that finishes after the snapshot still counts as live, so nothing is published.
+        let holder = queue.dequeue(1, Uuid::now_v7()).await.unwrap().remove(0);
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *transaction).await.unwrap();
+        sqlx::query_scalar::<_, i32>(r#"SELECT 1"#).fetch_one(&mut *transaction).await.unwrap();
+        assert!(queue.finish(&holder, JobStatus::Complete, None, None).await.unwrap());
+        let result = queue.enqueue_raw_in(&mut transaction, dedupe_job()).await.unwrap();
+        assert!(matches!(result, EnqueueResult::Deduplicated(existing) if existing == holder.id));
+        transaction.commit().await.unwrap();
+        assert_eq!(queue.counts().await.unwrap().queued, 0);
     }
 
     // 5. Enqueue rounds nonzero fractional milliseconds up.
@@ -2686,6 +2715,40 @@ async fn test_dedupe_keys_reuse_after_completion_and_backoff_decodes_safely(pool
             "the warning must name the value that could not be read: {reported:?}"
         );
     }
+}
+
+#[pgqueue::job]
+async fn contends_for_a_key(_: ()) {}
+
+/// A call that waits for a dedupe key leaves PostgreSQL's queue for the key now and then, so that it can be dropped at
+/// any time. When it always came back for the same short while, transactions that held the key in turn kept it from
+/// the call for good.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_call_gets_its_turn_on_a_dedupe_key_that_others_keep_locked(pool: PgPool) {
+    let db = TestDb::new(crate::pool_with_max(&pool, 5).await).await;
+    pgqueue::__test_support::set_lock_timeouts(&db.queue, Duration::from_secs(2), Duration::from_millis(50));
+    let job = || contends_for_a_key::job(()).dedupe_key("busy");
+    let mut holders = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let queue = db.queue.clone();
+        holders.spawn(async move {
+            loop {
+                let mut transaction = queue.pool().begin().await.unwrap();
+                queue.enqueue_in(&mut transaction, job()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                transaction.rollback().await.unwrap();
+            }
+        });
+    }
+    wait_until(Duration::from_secs(10), Duration::from_millis(5), "nobody waits for the key", || async {
+        crate::lock_waiters(&pool, None).await == 2
+    })
+    .await;
+
+    let single = tokio::time::timeout(Duration::from_secs(10), db.queue.enqueue(job())).await;
+    assert!(single.expect("the key never came round to the call").unwrap().is_enqueued());
+    let batch = tokio::time::timeout(Duration::from_secs(10), db.queue.enqueue_batch([job()])).await;
+    assert!(batch.expect("the key never came round to the batch").unwrap()[0].is_deduplicated());
 }
 
 /// Out-of-band SQL writers that bypass the enqueue advisory lock can claim a dedupe key between the guarded visibility
@@ -3849,7 +3912,7 @@ async fn test_row_index_and_dedupe_lock_waits_start_clocks_after_release(pool: P
             .unwrap();
         let renewal = consumer.clone();
         let heartbeat = tokio::spawn(async move { renewal.heartbeat(json!({}), None, Duration::from_secs(30)).await });
-        wait_for_lock_waiter(&db, "%UPDATE pgqueue.workers%", "heartbeat did not wait for the worker lock").await;
+        wait_for_lock_waiter(&db, "%INSERT INTO pgqueue.workers%", "heartbeat did not wait for the worker lock").await;
         tokio::time::sleep(Duration::from_millis(15)).await;
         let released_at = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
             .fetch_one(&pool)
@@ -3892,8 +3955,12 @@ async fn test_row_index_and_dedupe_lock_waits_start_clocks_after_release(pool: P
             }
             let renewal =
                 tokio::spawn(async move { consumer.heartbeat(json!({}), None, Duration::from_secs(1)).await });
-            let statement = if deleting { "%UPDATE pgqueue.workers%" } else { "%INSERT INTO pgqueue.workers%" };
-            wait_for_lock_waiter(&db, statement, "heartbeat did not wait for the competing writer").await;
+            wait_for_lock_waiter(
+                &db,
+                "%INSERT INTO pgqueue.workers%",
+                "heartbeat did not wait for the competing writer",
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(15)).await;
             let released = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
                 .fetch_one(&mut *holder)
@@ -4049,9 +4116,11 @@ async fn test_consumer_capabilities_fence_attempts_and_retry_pool_timeouts(pool:
 
     // 2. `Attempt::finish` can retry cleanly after a pool acquire timeout.
     {
+        // The same timeout bounds opening the pool's connection, which can take hundreds of milliseconds on a busy
+        // machine.
         let constrained = PgPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(Duration::from_millis(150))
+            .acquire_timeout(Duration::from_secs(1))
             .connect_with(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
@@ -4158,7 +4227,20 @@ async fn test_consumer_capabilities_fence_attempts_and_retry_pool_timeouts(pool:
         assert!(second.finish(JobStatus::Complete, Some(json!("fresh")), None).await.unwrap());
     }
 
-    // 6. Consumer dequeue claims nothing without a live lease.
+    // 6. Nor can it finish a newer attempt that the same consumer claimed.
+    {
+        let queue = db.another_queue(|b| b.name("q10a-reclaimed")).await;
+        let id = queue.enqueue_raw(with_config("reclaimed", |config| config.max_attempts = 2)).await.unwrap().unwrap();
+        let consumer = leased_consumer(&queue, Uuid::now_v7()).await;
+        let first = consumer.dequeue(1).await.unwrap().remove(0);
+        assert!(first.retry("again").await.unwrap());
+        let second = consumer.dequeue(1).await.unwrap().remove(0);
+        assert!(!first.finish(JobStatus::Complete, Some(json!("stale")), None).await.unwrap());
+        assert_eq!(queue.fetch_job(id).await.unwrap().unwrap().status, JobStatus::Running);
+        assert!(second.finish(JobStatus::Complete, Some(json!("fresh")), None).await.unwrap());
+    }
+
+    // 7. Consumer dequeue claims nothing without a live lease.
     {
         let queue = db.another_queue(|b| b.name("q10a-leaseless")).await;
         queue.enqueue_raw(new_job("leaseless-consumer", |_| {})).await.unwrap().unwrap();
@@ -4170,7 +4252,7 @@ async fn test_consumer_capabilities_fence_attempts_and_retry_pool_timeouts(pool:
         assert_eq!(attempts.len(), 1);
     }
 
-    // 7. Raw-protocol stale attempts cannot finish or retry newer ones.
+    // 8. Raw-protocol stale attempts cannot finish or retry newer ones.
     {
         let queue = db.another_queue(|b| b.name("q10a-stale")).await;
         queue
@@ -4205,7 +4287,7 @@ async fn test_consumer_capabilities_fence_attempts_and_retry_pool_timeouts(pool:
         assert!(queue.finish(&attempt_b, JobStatus::Complete, Some(json!("fresh")), None).await.unwrap());
     }
 
-    // 8. A user-aborted claim is settled as `aborted` by the unacknowledged-claim resolver (while sweeper-marked
+    // 9. A user-aborted claim is settled as `aborted` by the unacknowledged-claim resolver (while sweeper-marked
     //    claims are requeued).
     {
         let queue = db.another_queue(|b| b.name("q10a-user-abort")).await;
@@ -6163,6 +6245,75 @@ async fn test_sweep_skips_locked_rows_and_recovers_in_one_statement_per_batch(po
             statements <= 2,
             "40 abandoned jobs should cost one requeue statement and one abort statement, not {statements}"
         );
+    }
+}
+
+/// A heartbeat can land after a sweep has found its worker's jobs stuck and before the sweep acts on that. The worker
+/// is alive then, and still runs them.
+//noinspection SqlNoDataSourceInspection
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_heartbeat_during_a_sweep_keeps_the_jobs_of_its_worker(pool: PgPool) {
+    // The sweep's statements share one connection, which the test can take in between.
+    let queue = TestDb::new(crate::pool_with_max(&pool, 1).await).await.queue;
+    pgqueue::__test_support::set_lock_timeouts(&queue, Duration::from_secs(20), Duration::from_secs(20));
+    let mut ids = Vec::new();
+    for name in ["running", "marked"] {
+        let job = with_config(name, |config| {
+            config.max_attempts = 2;
+            config.timeout = None;
+        });
+        ids.push(queue.enqueue_raw(job).await.unwrap().unwrap());
+    }
+    // Kept, because an attempt that is dropped gives its job back.
+    let attempts = leased_consumer(&queue, Uuid::now_v7()).await.dequeue(2).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    sqlx::query(
+        r#"UPDATE pgqueue.jobs SET started_at = now() - interval '1 hour', touched_at = now() - interval '1 hour';"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE pgqueue.jobs SET status = 'aborting', error = 'swept', result = '"pgqueue:swept"' WHERE id = $1"#,
+    )
+    .bind(ids[1])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for alive in [true, false] {
+        sqlx::query("UPDATE pgqueue.workers SET expires_at = now() - interval '1 hour'").execute(&pool).await.unwrap();
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *holder).await.unwrap();
+        let mut sweeper = queue.sweeper();
+        let sweep = tokio::spawn(async move {
+            let stuck_jobs = pgqueue::SweepOperations { stuck_jobs: true, ..pgqueue::SweepOperations::NONE };
+            let report = sweeper.sweep_operations(stuck_jobs).await;
+            sweeper.release().await;
+            report
+        });
+        wait_until(Duration::from_secs(10), Duration::from_millis(5), "the sweep looked for no stuck jobs", || async {
+            crate::lock_waiters(&pool, None).await > 0
+        })
+        .await;
+        let mut after_the_search = std::pin::pin!(queue.pool().acquire());
+        tokio::select! {
+            biased;
+            _ = &mut after_the_search => panic!("the sweep was not using the only connection"),
+            () = std::future::ready(()) => {}
+        }
+        holder.rollback().await.unwrap();
+        let connection = after_the_search.await.unwrap();
+        if alive {
+            sqlx::query("UPDATE pgqueue.workers SET expires_at = now() + interval '1 minute'")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        drop(connection);
+        let report = sweep.await.unwrap().unwrap();
+        let taken = |id| if alive { Vec::new() } else { vec![id] };
+        assert_eq!((report.cancelling, report.swept), (taken(ids[0]), taken(ids[1])), "alive: {alive}");
     }
 }
 

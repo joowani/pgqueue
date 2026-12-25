@@ -125,8 +125,8 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
 .account-message.error { color: var(--pgj-status-critical); }
 /* Cut short to one line, with an ellipsis and the whole message in its `title`, down to the few words that still say
    what it is. Clamped rather than kept from wrapping: unwrapped, the whole message was the narrowest `.nav-context`
-   could get, so it never gave way to the breadcrumbs. On its own row (see the 760px block) it is capped at the
-   header's width, rather than push the account menu off the screen. */
+   could get, so it never gave way to the breadcrumbs. On its own row, on a narrow screen, it is capped at the header's
+   width, rather than push the account menu off the screen. */
 .refresh-error { display: -webkit-box; min-width: 6rem; max-width: 24rem; overflow: hidden; color: var(--pgj-status-critical); overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 1; }
 /* What an action brings up eases in rather than appearing between two frames. Not the name suggestions, which are drawn
    again with every keystroke. */
@@ -143,7 +143,7 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
 .app-dialog label { font-size: 0.8rem; }
 .app-dialog input { height: 2.25rem; margin-bottom: 0.8rem; padding-block: 0; }
 .app-dialog .form-error { min-height: 1.25rem; margin: 0 0 0.5rem; color: var(--pgj-status-critical); font-size: 0.78rem; }
-.app-dialog footer { display: flex; justify-content: flex-end; gap: 0.5rem; }
+.app-dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; }
 .page-content { width: 100%; min-width: 0; min-height: 0; padding: 1.25rem 2rem 2rem; overflow: hidden; }
 /* The page a navigation is leaving, still up while the next one's read is out (see markNavigating), and a table whose
    filter, kind or page has changed ahead of its listing (see markListingPending). Dimmed only after a beat, so a read
@@ -190,7 +190,9 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
 h2 { margin: 0 0 0.55rem; font-size: 0.95rem; }
 /* The leading icon of an action button. Sized in `em`, so it follows its button's label. */
 .icon { width: 1.15em; height: 1.15em; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.table-scroll { width: 100%; min-width: 0; min-height: 0; margin: 0; overflow: auto; overscroll-behavior: contain; background: var(--pico-background-color); scrollbar-gutter: auto; }
+/* `scroll-padding-top`: the header row, which sticks to the top of the box, and room for a focus ring. Without it, a
+   row the keyboard moved to could stay behind that header, because the browser took it to be in view. */
+.table-scroll { width: 100%; min-width: 0; min-height: 0; margin: 0; overflow: auto; overscroll-behavior: contain; scroll-padding-top: 3.25rem; background: var(--pico-background-color); scrollbar-gutter: auto; }
 /* `.table-frame` owns the box's border, and draws it in `::after` on top of the rows rather than as its own
    `border`. A plain border sits *under* the content, so the rounded clip that `overflow: hidden` puts on the sticky
    `thead` background is antialiased right along the border's inner edge, and it washes out the two top corners:
@@ -198,15 +200,18 @@ h2 { margin: 0 0 0.55rem; font-size: 0.95rem; }
    ring last puts all four corners at the same weight. */
 .table-frame { position: relative; display: grid; min-width: 0; min-height: 0; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; border-radius: var(--pgj-radius); background: var(--pico-background-color); }
 .table-frame::after { z-index: 5; position: absolute; inset: 0; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); content: ""; pointer-events: none; }
+/* The box in the frame takes focus in a browser that makes what scrolls a tab stop, or from a row that left it. The
+   frame shows it: a ring of the box's own was cut off by the frame, and would lie under the sticky `thead`. */
+.table-scroll:focus-visible { outline: none; }
+.table-frame:has(> .table-scroll:focus-visible)::after { border: 2px solid var(--pico-primary); }
 .data-table { width: 100%; margin: 0; border: 0; border-collapse: separate; border-spacing: 0; font-size: 0.875rem; }
 .data-table th, .data-table td { height: 2.75rem; padding: 0.6rem 0.75rem; border: 0; border-bottom: 1px solid var(--pgj-table-row-border); text-align: left; vertical-align: middle; }
 .data-table thead th { position: sticky; top: 0; z-index: 1; height: 2.75rem; background: var(--pgj-table-header); color: var(--pgj-table-header-text); font-size: 0.72rem; font-weight: 650; text-transform: uppercase; }
 .data-table tbody tr.clickable-row { cursor: pointer; }
 .data-table tbody tr.clickable-row:hover > td { background: var(--pgj-table-hover); }
-/* -3px, not the -2px an edge-to-edge row would want: `.table-frame` has no `border` of its own, so a row now reaches
-   the frame edge and the `::after` ring paints over the outer 1px of anything drawn there. At -2px the outline's left
-   and right segments came out 1px wide against 2px top and bottom. */
-.data-table tbody tr.clickable-row:focus-visible { outline: 2px solid var(--pico-primary); outline-offset: -3px; }
+/* The link is the one tab stop that opens a row's page, so it gets the ring every other control has: Pico's own for a
+   link is a faint shadow. */
+.data-table a:focus-visible { border-radius: var(--pgj-radius); outline: 2px solid var(--pico-primary); outline-offset: 2px; box-shadow: none; }
 .data-table .empty-row td { height: 2.75rem; color: var(--pico-muted-color); text-align: center; }
 .data-table tbody th { width: 10rem; background: var(--pgj-table-header); }
 .detail-page .data-table tbody th { color: var(--pgj-table-header-text); font-size: 0.72rem; font-weight: 650; text-transform: uppercase; }
@@ -220,8 +225,12 @@ h2 { margin: 0 0 0.55rem; font-size: 0.95rem; }
 .job-id { min-width: 36ch; white-space: nowrap; }
 .job-name { max-width: 24rem; }
 .job-name > span { display: block; max-width: 24rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Cut short on the link itself: cut by its cell, or by a box around it, the link would lose its focus ring. */
+.queue-name > a { display: block; width: fit-content; max-width: 24rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timestamp { display: inline-block; min-width: 10.5rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.job-toolbar { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
+/* `wrap`: just above the width where it stacks, the switch, the filters and the narrowest search box are wider together
+   than the table below, and the search box ran past its edge. There it takes a line of its own. */
+.job-toolbar { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
 .filter-group, .search-filter { margin: 0; }
 .table-search { width: 100%; margin-bottom: 0.75rem; }
 /* `box-shadow: none` takes away Pico's one ring around a whole `role=group`, which came with no ring on the focused
@@ -237,7 +246,7 @@ h2 { margin: 0 0 0.55rem; font-size: 0.95rem; }
 /* `width: auto` against Pico's `[role=group] { width: 100% }`, which made the One-Off/Cron pair as wide as the
    toolbar. */
 .kind-tabs { flex: 0 0 auto; width: auto; }
-.search-filter { min-width: 12rem; flex: 1 1 18rem; }
+.search-filter { min-width: 12rem; flex: 1 1 12rem; }
 .search-field { position: relative; display: flex; width: 100%; border-radius: var(--pgj-radius); }
 .search-field input { width: 100%; height: 2.25rem; min-height: 2.25rem; flex: 1 1 auto; margin: 0; padding-block: 0; padding-inline: 0.3rem !important; border: 1px solid var(--pgj-table-border) !important; border-radius: var(--pgj-radius) !important; appearance: none; background-image: none !important; font-size: 0.8rem; text-indent: 0; }
 .search-field input:focus { border-color: var(--pico-primary-border) !important; box-shadow: 0 0 0 var(--pico-outline-width) var(--pico-primary-focus); }
@@ -258,16 +267,20 @@ pre.blob { min-height: 3rem; max-height: 24rem; margin: 0; overflow: auto; paddi
 /* Not `--pico-muted-color`, which is 3.97:1 on the blob's `--pgj-table-header` in dark: under WCAG AA for this text. */
 pre.blob .truncated { display: block; margin-top: 0.4rem; color: var(--pgj-table-header-text); font-style: italic; }
 td .truncated { color: var(--pico-muted-color); font-style: italic; }
-.detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 0.55rem; }
-.detail-heading h2 { min-width: 0; margin: 0; overflow-wrap: anywhere; }
-.actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+/* `wrap`, here and in every row below that ends in buttons: on a phone with a larger text size, the buttons took the
+   whole row, and what they kept beside them, or the last of them, was cut off. The basis is the least room a heading or
+   a message keeps beside its buttons before those move to a line of their own. */
+.detail-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; margin-bottom: 0.55rem; }
+.detail-heading h2 { min-width: 0; flex: 1 1 10rem; margin: 0; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .actions button, .app-dialog footer button { display: inline-flex; width: auto; height: 2.25rem; align-items: center; gap: 0.4rem; margin: 0; padding: 0 0.8rem; font-size: 0.78rem; line-height: 1.25; }
-.action-message { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.55rem; padding: 0.45rem 0.6rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pgj-table-header); font-size: 0.78rem; }
+.action-message { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; margin-bottom: 0.55rem; padding: 0.45rem 0.6rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pgj-table-header); font-size: 0.78rem; }
+.action-message-text { min-width: 0; flex: 1 1 10rem; }
 .action-message.error .action-message-text { color: var(--pgj-status-critical); }
 .action-message button { display: inline-flex; width: auto; align-items: center; gap: 0.35rem; min-height: 0; margin: 0; padding: 0.25rem 0.6rem; font-size: 0.74rem; }
-.pager { position: relative; display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 0.75rem; margin: 0; padding: 0.25rem 0.55rem; border-top: 0; background: var(--pgj-table-footer); }
+.pager { position: relative; display: flex; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.25rem 0.75rem; margin: 0; padding: 0.25rem 0.55rem; border-top: 0; background: var(--pgj-table-footer); }
 .pager::before { position: absolute; top: -1px; right: 0; left: 0; height: 1px; background: var(--pgj-table-border); content: ""; pointer-events: none; }
-.pager-controls { display: flex; gap: 0.3rem; }
+.pager-controls { display: flex; flex-wrap: wrap; gap: 0.3rem; }
 .pager button { display: inline-flex; width: auto; min-height: 1.8rem; align-items: center; justify-content: center; gap: 0.3rem; margin: 0; padding: 0.2rem 0.55rem; font-size: 0.76rem; }
 /* A page turn on its way (see the pager in app.mjs), drawn as Pico draws a disabled button. It is not `disabled`, which
    would take the focus of the keyboard paging with it. */
@@ -281,12 +294,16 @@ td .truncated { color: var(--pico-muted-color); font-style: italic; }
 /* `pre-wrap`: a stored error keeps its line breaks, and the common multi-line ones -- an `assert_eq!` panic's
    `left:`/`right:` pair, an error chain printed one cause per line -- ran together into one line without it. */
 .error-banner { color: var(--pgj-status-critical); white-space: pre-wrap; }
+/* A job's error, no taller than its payload (see `pre.blob`). */
+.error-box { max-height: 24rem; overflow: auto; }
 /* The error page's message, in the bordered frame every other surface here uses rather than a Pico card's shadow. */
 article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(--pgj-table-border); border-radius: var(--pgj-radius); background: var(--pico-background-color); box-shadow: none; }
 .mono { font-family: var(--pico-font-family-monospace, monospace); font-size: 0.82em; }
 /* Read out, never drawn: the announcer index.html keeps outside #app (see `announce` in app.mjs). */
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); border: 0; white-space: nowrap; }
-@media (max-width: 760px) {
+/* In `em`, 760px at the usual text size, because everything here is sized in `rem`: with a larger text size set in the
+   browser, the page runs out of room on a larger screen. */
+@media (max-width: 47.5em) {
   .app-header { height: auto; min-height: 3.5rem; align-items: stretch; flex-direction: column; padding: 0.25rem 1rem; }
   .page-content { padding: 1rem; }
   .home-page, .queue-page { gap: 0.85rem; }
@@ -297,7 +314,10 @@ article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(-
      ellipsis, rather than running off the screen's edge. */
   .breadcrumbs li:last-child, .breadcrumbs li:nth-child(n + 3):last-child,
   .breadcrumbs li:not(:first-child):not(:last-child) { max-width: none; flex: 0 1 auto; min-width: 0; overflow: hidden; }
-  .job-toolbar { align-items: stretch; flex-direction: column; }
+  .job-toolbar { flex-flow: column nowrap; align-items: stretch; }
+  /* Three statuses in very large text are wider than a phone. They scroll here, or the whole section grew as wide and
+     its other controls ran off the screen. The padding shows the top border, which the buttons draw a pixel higher. */
+  .filter-group { margin-top: -1px; padding-top: 1px; overflow-x: auto; }
   /* The six statuses make two rows of three, rounded at the group's outer corners as the one row is. */
   .segmented { display: grid; height: auto; grid-template-columns: repeat(3, 1fr); }
   .kind-tabs { grid-template-columns: repeat(2, 1fr); }
@@ -310,6 +330,12 @@ article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(-
   .search-filter { width: 100%; height: 2.25rem; min-width: 0; flex: none; }
   .search-field { height: 2.25rem; }
 }
+/* On a detail page, where a time no longer fits beside its label, each label goes above its value. The label column
+   keeps its width, and on a phone with a larger text size it left the values no room at all. */
+@media (max-width: 23em) {
+  .detail-page .data-table tbody th, .detail-page .data-table tbody td { display: block; width: auto; height: auto; }
+  .detail-page .timestamp { min-width: 0; white-space: normal; }
+}
 /* The queue page stacks the workers table (up to 16.5rem, plus its pager) over the jobs heading, toolbar and table.
    On a short screen -- or a narrow one, where the jobs toolbar stacks into four rows -- the jobs table got what was
    left: its header alone, or nothing, in a shell where nothing else scrolls, so no row, and no way to a job's page,
@@ -317,7 +343,7 @@ article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(-
    rows below the stacked toolbar. `max-content`, not `auto`: the sections carry `min-height: 0`, so an `auto` row gave
    way and the grid squeezed the workers table rather than overflow. The one table of the overview and of a detail page
    has a floor too: zoomed to 400%, a small screen left it no room for a row. */
-@media (max-width: 760px), (max-height: 700px) {
+@media (max-width: 47.5em), (max-height: 43.75em) {
   .page-content { overflow-y: auto; }
   /* `contain` stopped a swipe or wheel over any table, even one with nothing to scroll, from moving the page. */
   .table-scroll { overscroll-behavior-y: auto; }
