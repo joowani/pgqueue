@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::cron_test::{set_cron_due, wait_for_schedule};
+use crate::worker_test::SilenceableRelay;
 use crate::{
     EnqueueResultTestExt, HandlerGate, QueueProtocolTestExt, TestDb, hold_row_lock, lock_waiters, new_job, stop_run,
     test_timers, wait_for_some, wait_for_worker_intake_closed, wait_until,
@@ -1721,10 +1722,12 @@ async fn test_dashboard_static_files_spa_shell_headers_and_nested_routing(pool: 
         }
 
         let (_, shell) = get_json(&router, "/").await;
-        assert!(
-            shell.as_str().is_some_and(|html| html.contains("<script type=\"module\" src=\"/admin/static/app.mjs?v=")),
-            "the shell must load the dashboard as an ES module: {shell}"
-        );
+        let version = shell
+            .as_str()
+            .and_then(|html| html.split_once("<script type=\"module\" src=\"/admin/static/app.mjs?v="))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(version, _)| version)
+            .unwrap_or_else(|| panic!("the shell must load the dashboard as an ES module: {shell}"));
 
         for file in [
             "app.mjs",
@@ -1733,13 +1736,18 @@ async fn test_dashboard_static_files_spa_shell_headers_and_nested_routing(pool: 
             "login.css",
             "pico.min.css",
         ] {
-            let response = router
-                .clone()
-                .oneshot(Request::builder().uri(format!("/static/{file}")).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{file}");
-            assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "max-age=3600", "{file}");
+            // A rolling deploy can bring the page of another version these files, which its browser must not keep.
+            for (query, policy) in [
+                (String::new(), "max-age=3600"),
+                (format!("?v={version}"), "max-age=3600"),
+                ("?v=0123456789abcdef".to_owned(), "no-store"),
+            ] {
+                let uri = format!("/static/{file}{query}");
+                let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), policy, "{uri}");
+            }
         }
         assert_eq!(get_json(&router, "/static/nope.css").await.0, StatusCode::NOT_FOUND);
 
@@ -1822,6 +1830,7 @@ async fn test_dashboard_static_files_spa_shell_headers_and_nested_routing(pool: 
         let (status, body) = get_json(&router, "/admin/queues/default").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.as_str().unwrap_or_default().contains("name=\"pgqueue-root\" content=\"/admin\""));
+        assert!(body.as_str().unwrap_or_default().contains("name=\"pgqueue-request-timeout-ms\" content=\"0\""));
         assert_eq!(get_json(&router, "/admin").await.0, StatusCode::OK);
         assert_eq!(get_json(&router, "/admin/").await.0, StatusCode::NOT_FOUND);
     }
@@ -3045,7 +3054,8 @@ async fn test_health_probe_round_outlives_the_request_that_started_it(pool: PgPo
 /// the only links to the other queues.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_queue_that_cannot_report_does_not_hide_the_others(pool: PgPool) {
-    const ROUND_WAIT: Duration = Duration::from_millis(500);
+    // The queue that does answer has this long too, on a machine that may be busy.
+    const ROUND_WAIT: Duration = Duration::from_millis(2_500);
     let db = TestDb::new(pool.clone()).await;
     let connect = async |name: &str| {
         let own_pool = crate::pool_with_max(&pool, 1).await;
@@ -3072,12 +3082,17 @@ async fn test_a_queue_that_cannot_report_does_not_hide_the_others(pool: PgPool) 
     // One wait for all of them, not one after another.
     assert!(took < ROUND_WAIT * 3, "three queues that did not answer held the overview up for {took:?}");
     let failed = "Something went wrong on the dashboard server. Its log has the details.";
-    assert_eq!(body["queues"][0], json!({ "name": "down", "error": failed }));
+    assert_eq!(body["queues"][0], json!({ "name": "down", "execution": "unavailable", "error": failed }));
     assert_eq!(recorded.matching("dashboard api error").len(), 1, "the log has no details");
     drop(recording);
     assert_eq!((&body["queues"][1]["name"], &body["queues"][1]["execution"]), (&json!("default"), &json!("idle")));
     for (index, name) in [(2, "busy-1"), (3, "busy-2"), (4, "busy-3")] {
-        assert_eq!(body["queues"][index], json!({ "name": name, "error": "The database took too long to answer." }));
+        let late = json!({
+            "name": name,
+            "execution": "unavailable",
+            "error": "The database took too long to answer.",
+        });
+        assert_eq!(body["queues"][index], late);
     }
 
     drop(held);
@@ -3089,6 +3104,127 @@ async fn test_a_queue_that_cannot_report_does_not_hide_the_others(pool: PgPool) 
 
     let (status, body) = get_json(&dashboard([down]).router().unwrap(), "/api/queues").await;
     assert_eq!((status, body), (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": failed })));
+}
+
+/// The request limiter cut the overview off while it still waited for the queue that does not answer, so a request
+/// timeout under that wait hid every other queue as well.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_short_request_timeout_leaves_the_overview_time_to_answer(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let stuck_pool = crate::pool_with_max(&pool, 1).await;
+    let stuck = Queue::builder("postgres://unused").pool(stuck_pool.clone()).name("stuck").connect().await.unwrap();
+    let _held = stuck_pool.acquire().await.unwrap();
+    // Longer than the shipped wait for a queue, so that the request, which has to be shorter, has time on a busy
+    // machine.
+    let dashboard = pgqueue::__test_support::dashboard_round_wait_timeout_override(
+        dashboard([db.queue.clone(), stuck]),
+        Duration::from_secs(10),
+    );
+    let server = dashboard.serve_on("127.0.0.1", 0).request_timeout(Duration::from_secs(5));
+    let (address, shutdown, run) = run_dashboard(server).await;
+    let response = http_get(address, "/api/queues", None).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["queues"][0]["execution"], "idle", "{body}");
+    let stuck = json!({
+        "name": "stuck",
+        "execution": "unavailable",
+        "error": "The database took too long to answer.",
+    });
+    assert_eq!(body["queues"][1], stuck);
+
+    // The page goes by it too.
+    let page = http_get(address, "/", None).await;
+    assert!(page.contains(r#"name="pgqueue-request-timeout-ms" content="5000""#), "{page}");
+    stop_run(&shutdown, run).await;
+}
+
+/// Nothing ends the requests to an application's own router. One whose connection went silent was never answered, and
+/// kept its place in the pool for as long.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_embedded_router_gives_up_on_a_silent_connection(pool: PgPool) {
+    const LOCK_WAIT: Duration = Duration::from_millis(500);
+    let (relay, options) = SilenceableRelay::start(&pool).await;
+    // Nothing prepared, so every statement carries its text for the relay to recognize.
+    let options = options.statement_cache_capacity(0);
+    let relayed = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+    let queue = Queue::builder("postgres://unused").pool(relayed.clone()).connect().await.unwrap();
+    pgqueue::__test_support::set_io_timeout(&queue, LOCK_WAIT);
+    let id = queue.enqueue_raw(new_job("silent", |_| {})).await.unwrap().unwrap();
+    let router = dashboard([queue.clone()]);
+    let router = pgqueue::__test_support::dashboard_action_lock_wait(router, LOCK_WAIT).router().unwrap();
+
+    let jobs = || "/api/queues/default/jobs".to_owned();
+    // The outcome of an action that was cut off is unknown, so it must not read as a timeout that changed nothing.
+    for (lock_timeout, statement, method, path, status) in [
+        // Less time is left than a statement may otherwise wait for a lock.
+        (LOCK_WAIT * 2, "WITH keys AS (", "GET", jobs(), StatusCode::GATEWAY_TIMEOUT),
+        (LOCK_WAIT / 10, "WITH keys AS (", "GET", jobs(), StatusCode::GATEWAY_TIMEOUT),
+        (
+            LOCK_WAIT / 10,
+            "AS notify_skipped",
+            "POST",
+            format!("/api/queues/default/jobs/{id}/abort"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            LOCK_WAIT / 10,
+            "retried_at = now()",
+            "POST",
+            format!("/api/queues/default/jobs/{id}/retry"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        pgqueue::__test_support::set_lock_timeouts(&queue, lock_timeout, lock_timeout);
+        relayed.acquire().await.unwrap().close().await.unwrap();
+        relay.stall_statement(statement);
+        // Only a connection opened by now is stalled, and the request has no time to wait for a slow one.
+        drop(relayed.acquire().await.unwrap());
+        let answer = tokio::time::timeout(Duration::from_secs(10), request(&router, method, &path, None)).await;
+        let (answered, body) = answer.unwrap_or_else(|_| panic!("{method} {path} was never answered"));
+        assert_eq!(answered, status, "{method} {path}: {body}");
+        assert!(relay.has_stalled_the_statement(), "{method} {path} sent no {statement:?}");
+    }
+}
+
+/// A request that finds every connection in use until its time is up is told to try again, as one that finds its job
+/// locked is. By default, the pool's own limit runs out at the same time, and read as a fault of the server.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_request_without_a_free_connection_is_told_to_try_again(pool: PgPool) {
+    const LIMIT: Duration = Duration::from_secs(2);
+    for pool_limit in [LIMIT, LIMIT * 10] {
+        let options = sqlx::postgres::PgPoolOptions::new().max_connections(1).acquire_timeout(pool_limit);
+        let full = options.connect_with(pool.connect_options().as_ref().clone()).await.unwrap();
+        let queue = Queue::builder("postgres://unused").pool(full.clone()).connect().await.unwrap();
+        let router = pgqueue::__test_support::dashboard_action_lock_wait(dashboard([queue]), LIMIT).router().unwrap();
+        let _in_use = full.acquire().await.unwrap();
+        let ask = async |method: &str, path: &str, status: StatusCode| {
+            let path = format!("/api/queues/default/jobs{path}");
+            let answer = tokio::time::timeout(LIMIT * 5, request(&router, method, &path, None)).await;
+            let (answered, body) = answer.unwrap_or_else(|_| panic!("{method} waited for the pool's {pool_limit:?}"));
+            assert_eq!(answered, status, "{method}, with a limit of {pool_limit:?}: {body}");
+            assert!(body.to_string().contains("Try again in a moment."), "{method}: {body}");
+        };
+        let abort = format!("/{}/abort", uuid::Uuid::nil());
+        tokio::join!(ask("GET", "", StatusCode::GATEWAY_TIMEOUT), ask("POST", &abort, StatusCode::SERVICE_UNAVAILABLE));
+    }
+}
+
+/// A failover can silence every idle connection of a pool at once. Each of them cost one read all the time it had.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_reads_get_past_a_pool_of_silent_connections(pool: PgPool) {
+    // Long enough to connect on a busy machine too.
+    const LIMIT: Duration = Duration::from_secs(3);
+    let (relay, options) = SilenceableRelay::start(&pool).await;
+    let relayed = sqlx::postgres::PgPoolOptions::new().min_connections(4).max_connections(4);
+    let relayed = relayed.connect_with(options).await.unwrap();
+    let queue = Queue::builder("postgres://unused").pool(relayed).connect().await.unwrap();
+    let router = pgqueue::__test_support::dashboard_action_lock_wait(dashboard([queue]), LIMIT).router().unwrap();
+    relay.silence_open_connections();
+    for _ in 0..5 {
+        let (answered, body) = request(&router, "GET", "/api/queues/default/jobs", None).await;
+        assert_eq!(answered, StatusCode::OK, "{body}");
+    }
 }
 
 /// Wedged probes, overview polls, listing reads, and `/health` outside the

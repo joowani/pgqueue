@@ -6,6 +6,7 @@ cd "${BASH_SOURCE[0]%/*}/../.."
 
 # Tags the commit, publishes both crates, and creates the GitHub release. Needs `gh` signed in, or `GH_TOKEN` in CI.
 # `--check` validates the version and stops, so the release workflow can reject a bad input before running the tests.
+# Only that works locally for as long as crates.io takes releases from the workflow alone.
 usage="usage: shell/scripts/publish [--check] <version>"
 
 # Every argument is read, so `--check` counts in any position and anything unexpected is refused: a flag after the
@@ -48,16 +49,18 @@ fi
 user_agent="pgqueue release workflow (https://github.com/joowani/pgqueue)"
 
 # A released migration can never change or go away. The migrator refuses a database whose history does not match its own
-# migrations, so either leaves every database that release migrated unable to connect. The latest release carries those
-# of every release before it. Any higher one was yanked, but the databases it migrated are still there, so only a
-# release below it can lack its migrations, such as 0.5.2 once 0.6.0 is yanked. An answer this cannot read stops the
-# release rather than skipping the comparison.
+# migrations, so either leaves every database that release migrated unable to connect. A release carries those of every
+# release below it, so this compares with the last one below this version, and with each one above it, as 0.6.0 is for a
+# later 0.5.2: this version can lack their migrations, but not have others in their place. Yanked releases count, since
+# the databases they migrated are still there. An answer this cannot read stops the release rather than skipping the
+# comparison.
 crate="$(curl --silent --show-error --fail --user-agent "$user_agent" "https://crates.io/api/v1/crates/pgqueue")"
-released="$(sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p' <<<"$crate")"
-bases="$({ grep -oE '"num":"[0-9]+\.[0-9]+\.[0-9]+"' <<<"$crate" || true; } | cut -d '"' -f 4 | sort -V |
-    awk -v latest="$released" '$0 == latest { found = 1 } found')"
-if [[ -z $bases ]]; then
-    echo "crates.io did not name the latest pgqueue release, so its migrations cannot be compared" >&2
+releases="$({ grep -oE '"num":"[0-9]+\.[0-9]+\.[0-9]+"' <<<"$crate" || true; } | cut -d '"' -f 4)"
+bases="$(printf '%s\n' "$releases" "$version" | sort -Vu |
+    awk -v version="$version" '$0 == version { print below; above = 1; next } above { print } { below = $0 }')"
+previous="$(head -n 1 <<<"$bases")"
+if [[ -z $previous ]]; then
+    echo "crates.io did not name the pgqueue release before $version, so its migrations cannot be compared" >&2
     exit 1
 fi
 scratch="$(mktemp -d)"
@@ -67,26 +70,35 @@ for base in $bases; do
         "https://static.crates.io/crates/pgqueue/pgqueue-$base.crate" | tar -xzf - -C "$scratch"
     for path in "$scratch/pgqueue-$base"/migrations/*.sql; do
         migration="pgqueue/migrations/${path##*/}"
-        [[ ! -e $migration ]] && ! printf '%s\n' "$base" "$version" | sort -V -C && continue
+        [[ $base != "$previous" && ! -e $migration ]] && continue
         if ! cmp -s "$path" "$migration"; then
             echo "$migration is missing or differs from pgqueue $base; restore it, and add a new migration instead" >&2
             exit 1
         fi
     done
+    # A release below a higher published one may lack migrations the higher one added, but cannot add migrations the
+    # higher one lacks — otherwise databases migrated by this release could never upgrade to that higher one.
+    if [[ $base != "$previous" ]]; then
+        for path in pgqueue/migrations/*.sql; do
+            if [[ ! -f "$scratch/pgqueue-$base/migrations/${path##*/}" ]]; then
+                echo "$path is missing from higher release pgqueue $base; release a version above $base instead" >&2
+                exit 1
+            fi
+        done
+    fi
 done
 
-# A migration the latest release lacks makes this release breaking: processes of any older release refuse a database
-# it migrated, so a fleet mid-deploy stops connecting. It must not reach `pgqueue = "x.y"` users through `cargo update`,
-# so the version has to be one Cargo treats as incompatible with the latest release's: a new minor while the major is 0.
+# A migration the release before lacks makes this one breaking: processes of any older release refuse a database it
+# migrated, so a fleet mid-deploy stops connecting. It must not reach `pgqueue = "x.y"` users through `cargo update`, so
+# the version has to be one Cargo treats as incompatible with the one before: a new minor while the major is 0.
 new_migrations=0
 for path in pgqueue/migrations/*.sql; do
-    [[ -f "$scratch/pgqueue-$released/migrations/${path##*/}" ]] || new_migrations=$((new_migrations + 1))
+    [[ -f "$scratch/pgqueue-$previous/migrations/${path##*/}" ]] || new_migrations=$((new_migrations + 1))
 done
-IFS=. read -r released_major released_minor _ <<<"$released"
+IFS=. read -r previous_major previous_minor _ <<<"$previous"
 IFS=. read -r major minor _ <<<"$version"
-if (( new_migrations > 0 )) &&
-    (( released_major == 0 ? (major == 0 && minor <= released_minor) : (major <= released_major) )); then
-    echo "version $version adds migrations to pgqueue $released, which older processes refuse; release a" \
+if (( new_migrations > 0 && major == previous_major && (major > 0 || minor == previous_minor) )); then
+    echo "version $version adds migrations to pgqueue $previous, which older processes refuse; release a" \
         "breaking version instead" >&2
     exit 1
 fi
@@ -126,11 +138,19 @@ if [[ $check_only == true ]]; then
     exit 0
 fi
 
+# Refused by crates.io only after the tag below, a local run would leave a tag that has to be deleted by hand.
+if [[ ${CI:-} != true && $crate == *'"trustpub_only":true'* ]]; then
+    echo "crates.io takes pgqueue releases from the publish workflow only; start that instead" >&2
+    exit 1
+fi
+
 # Package and verify both crates first, so a crate that does not build or package fails before the tag below claims
 # the version, which would then have to be deleted by hand to release a fix from another commit. A refusal by
 # crates.io itself still comes after the tag. The build runs code from every dependency, so CI has the check job do it
 # (`shell/scripts/check package`), and nothing is built where that code could take the release credentials.
-cargo package --workspace --locked --features pgqueue/dashboard,pgqueue/opentelemetry ${CI:+--no-verify}
+package=(cargo package --workspace --locked --features "pgqueue/dashboard,pgqueue/opentelemetry")
+[[ ${CI:-} == true ]] && package+=(--no-verify)
+"${package[@]}"
 
 # Claim the version for this commit before anything irreversible: once the tag exists, a run from any other commit
 # stops at the tag check above. Tagging only after publishing let a run repeated after a failed release tag, and

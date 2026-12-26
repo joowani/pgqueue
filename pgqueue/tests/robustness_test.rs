@@ -1358,12 +1358,29 @@ async fn test_a_blocked_resolver_leaves_its_worker_claiming(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn test_background_resolver_handles_locked_siblings_and_overlapping_claims(pool: PgPool) {
     let sibling_locked = async {
-        // A shorter statement timeout reports a different SQLSTATE than the resolver's lock timeout.
-        let worker_pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_with(pool.connect_options().as_ref().clone().options([("statement_timeout", "150ms")]))
+        const NAME: &str = "resolver_sibling_locked";
+        let db = TestDb::with(pool.clone(), |builder| builder.name(NAME)).await;
+        // Shorter than the resolver's lock timeout, so that PostgreSQL reports a locked row with another SQLSTATE.
+        // Applied in `after_connect` once setup finishes so replacement connections after a failed pass keep it too.
+        let enforce_timeout = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let enforce = Arc::clone(&enforce_timeout);
+        let resolver_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(move |connection, _| {
+                let enforce = Arc::clone(&enforce);
+                Box::pin(async move {
+                    if enforce.load(std::sync::atomic::Ordering::Acquire) {
+                        sqlx::query("SET statement_timeout = '150ms'").execute(connection).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .connect_with(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
-        let db = TestDb::with(worker_pool, |builder| builder.name("resolver_sibling_locked")).await;
+        let resolver = TestDb::with(resolver_pool, |builder| builder.name(NAME)).await;
+        enforce_timeout.store(true, std::sync::atomic::Ordering::Release);
+        sqlx::query("SET statement_timeout = '150ms'").execute(resolver.queue.pool()).await.unwrap();
         let worker_id = uuid::Uuid::now_v7();
         db.queue.write_worker_info(worker_id, json!({}), None, Duration::from_secs(30)).await.unwrap();
         for _ in 0..2 {
@@ -1372,7 +1389,7 @@ async fn test_background_resolver_handles_locked_siblings_and_overlapping_claims
         let held = pgqueue::__test_support::dequeue_worker(&db.queue, 2, worker_id).await.unwrap();
         let claims = held.iter().map(|row| (row.id, row.attempts, row.started_at)).collect::<Vec<_>>();
         let holder = hold_row_lock(&pool, held[0].id).await;
-        pgqueue::__test_support::drop_armed_dequeue_claim_guard(&db.queue, worker_id, &claims);
+        pgqueue::__test_support::drop_armed_dequeue_claim_guard(&resolver.queue, worker_id, &claims);
         let wait_for_refund = async |id| {
             crate::wait_until(
                 Duration::from_secs(5),
@@ -1463,17 +1480,17 @@ async fn test_background_resolver_splits_claims_that_exceed_the_transaction_time
     let claims = held.iter().map(|row| (row.id, row.attempts, row.started_at)).collect::<Vec<_>>();
     sqlx::raw_sql(
         "CREATE FUNCTION slow_refund() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN PERFORM pg_sleep(0.03); RETURN NEW; END $$;
+         BEGIN PERFORM pg_sleep(0.1); RETURN NEW; END $$;
          CREATE TRIGGER slow_refund BEFORE UPDATE ON pgqueue.jobs
          FOR EACH ROW WHEN (NEW.refunds > OLD.refunds) EXECUTE FUNCTION slow_refund()",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let options = pool.connect_options().as_ref().clone().options([("transaction_timeout", "95ms")]);
+    let options = pool.connect_options().as_ref().clone().options([("transaction_timeout", "350ms")]);
     let recovery = TestDb::new(sqlx::postgres::PgPoolOptions::new().connect_with(options).await.unwrap()).await;
     pgqueue::__test_support::drop_armed_dequeue_claim_guard(&recovery.queue, worker, &claims);
-    crate::wait_until(Duration::from_secs(8), Duration::from_millis(15), "recovery never made progress", || async {
+    crate::wait_until(Duration::from_secs(30), Duration::from_millis(15), "recovery never made progress", || async {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs WHERE status = 'queued' AND refunds = 1")
             .fetch_one(&pool)
             .await

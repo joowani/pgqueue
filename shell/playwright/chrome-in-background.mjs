@@ -12,7 +12,9 @@ import { Socket } from 'node:net';
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 // Playwright talks to its browser over file descriptors 3 and 4, in JSON messages that each end with a zero byte. They
-// are opened as sockets, because a pending file read would keep this process from exiting.
+// are opened as sockets, because a pending file read would keep this process from exiting. Playwright already launches
+// this wrapper in its own process group (`detached: true`) and kills `-wrapper.pid` on teardown, so Chrome stays in
+// this process group instead of detaching into a separate one that would survive Playwright's `SIGKILL`.
 const chrome = spawn(CHROME, process.argv.slice(2), { stdio: ['inherit', 'inherit', 'inherit', 'pipe', 'pipe'] });
 const [, , , toChrome, fromChrome] = chrome.stdio;
 const requests = new Socket({ fd: 3, readable: true, writable: false });
@@ -36,16 +38,22 @@ requests.on('data', (chunk) => {
     toChrome.write(`${message}\0`);
   }
 });
-// Playwright closes these when the session ends, however it does. Chrome is asked to quit then, since it does not
-// always do that by itself.
-for (const stream of [requests, replies]) {
-  stream.on('error', () => {}); // `close` follows.
-  stream.on('close', () => chrome.kill('SIGTERM'));
+// Playwright closes its ends when the session ends, however it does. Chrome is asked to quit then, since it does not
+// always do that by itself. It is asked once: a second signal would end it at once, before it has cleaned up.
+let stopping = false;
+const stop = (signal) => {
+  if (stopping) return;
+  stopping = true;
+  chrome.kill(signal);
+};
+requests.on('close', () => stop('SIGTERM'));
+for (const stream of [requests, replies, toChrome, fromChrome]) {
+  stream.on('error', () => {}); // Chrome or Playwright is gone.
 }
 
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => chrome.kill(signal));
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => stop(signal));
 chrome.on('error', (error) => {
   process.stderr.write(`could not start ${CHROME}: ${error.message}\n`);
   process.exit(1);
 });
-chrome.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+chrome.on('exit', (code) => process.exit(code ?? 1)); // It has no code when a signal ended it.

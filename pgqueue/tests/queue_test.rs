@@ -316,6 +316,7 @@ fn test_the_migration_command_refuses_arguments_and_shows_its_usage() {
     assert!(!refused.status.success());
     let reason = String::from_utf8_lossy(&refused.stderr);
     assert!(reason.contains("unexpected argument") && reason.contains("Usage: DATABASE_URL="), "{reason}");
+    assert!(!reason.contains("nowhere.invalid"), "a password in the URL would be logged: {reason}");
 }
 
 //noinspection SqlNoDataSourceInspection
@@ -1523,7 +1524,8 @@ async fn test_queries_use_primary_key_and_keyed_batch_plans_under_stale_statisti
         sqlx::query("DELETE FROM pgqueue.jobs WHERE status = 'queued'").execute(&pool).await.unwrap();
     }
 
-    // 3. Attempt outcomes (finish, finish_batch, requeue, unsettled-claim abort, abort poll) probe by primary key.
+    // 3. Attempt outcomes (finish, finish_batch, requeue, shutdown refund, unsettled-claim abort, abort poll) probe by
+    // primary key.
     {
         sqlx::query(
             "INSERT INTO pgqueue.jobs (queue, name, status, attempts, max_attempts, scheduled_at, enqueued_at,
@@ -1572,7 +1574,7 @@ async fn test_queries_use_primary_key_and_keyed_batch_plans_under_stale_statisti
         enum KeyProbe {
             Single,
             Array,
-            Unnest,
+            Unnest(&'static str),
         }
         for queue in ["default", "other"] {
             let (id, worker_id) = sqlx::query_as::<_, (Uuid, Uuid)>(
@@ -1602,7 +1604,7 @@ async fn test_queries_use_primary_key_and_keyed_batch_plans_under_stale_statisti
                         "ARRAY['{id}'::uuid], ARRAY['complete'], ARRAY['{{}}'], ARRAY[NULL::text], ARRAY[1], \
                          '{worker_id}', '{queue}', 'swept', '\"pgqueue:swept\"', 'done'"
                     ),
-                    KeyProbe::Unnest,
+                    KeyProbe::Unnest("t"),
                 ),
                 (
                     "requeue",
@@ -1614,6 +1616,16 @@ async fn test_queries_use_primary_key_and_keyed_batch_plans_under_stale_statisti
                          '\"pgqueue:swept\"', 'enqueue', false, NULL, true"
                     ),
                     KeyProbe::Single,
+                ),
+                (
+                    "shutdown refund",
+                    "uuid[], integer[], uuid, text, text[], text, jsonb, text, boolean[]",
+                    pgqueue::__test_support::REQUEUE_SHUTDOWN_BATCH_SQL,
+                    format!(
+                        "ARRAY['{id}'::uuid], ARRAY[1], '{worker_id}', '{queue}', ARRAY[NULL::text], 'swept', \
+                         '\"pgqueue:swept\"', 'enqueue', ARRAY[true]"
+                    ),
+                    KeyProbe::Unnest("r"),
                 ),
                 (
                     "unsettled-claim abort",
@@ -1639,7 +1651,7 @@ async fn test_queries_use_primary_key_and_keyed_batch_plans_under_stale_statisti
                         (KeyProbe::Single, false) => format!("Index Cond: (id = '{id}'::uuid)"),
                         (KeyProbe::Array, true) => "Index Cond: (id = ANY ($1))".to_owned(),
                         (KeyProbe::Array, false) => format!("Index Cond: (id = ANY ('{{{id}}}'::uuid[]))"),
-                        (KeyProbe::Unnest, _) => "Index Cond: (id = t.id)".to_owned(),
+                        (KeyProbe::Unnest(rows), _) => format!("Index Cond: (id = {rows}.id)"),
                     };
                     let lines = plan.lines().collect::<Vec<_>>();
                     assert!(
@@ -4395,6 +4407,24 @@ async fn test_claims_lost_around_a_short_lived_runtime_are_recovered(pool: PgPoo
     dropped.await.unwrap();
     recovered(id, JobStatus::Aborted, "not recovered: connected in a runtime that has ended").await;
 
+    // With no runtime left at all, the log says whose claim waits for its lease to expire.
+    db.queue.enqueue_raw(with_config("dropped", |_| {})).await.unwrap().unwrap();
+    let (connecting, worker_id) = (pool.clone(), consumer.worker_id());
+    let (done, warned) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = short_lived();
+        let attempts = runtime.block_on(async {
+            let queue = Queue::builder("postgres://unused").pool(crate::pool_with_max(&connecting, 1).await);
+            queue.connect().await.unwrap().consumer(worker_id).dequeue(1).await.unwrap()
+        });
+        assert_eq!(attempts.len(), 1);
+        drop(runtime);
+        let (workers, _recording) = crate::RecordedEvents::start("worker.id");
+        drop(attempts);
+        done.send(workers.matching("")).unwrap();
+    });
+    assert_eq!(warned.await.unwrap(), [worker_id.to_string()]);
+
     let id = db.queue.enqueue_raw(with_config("cut-off", |config| config.max_attempts = 1)).await.unwrap().unwrap();
     let job = pgqueue::__test_support::dequeue(&db.queue, 1, consumer.worker_id()).await.unwrap().remove(0);
     // The recovery is under way, waiting for this lock, when its runtime ends.
@@ -5355,6 +5385,99 @@ async fn test_sweep_purges_expired_rows_in_batches_and_continues_after_fk_refusa
         let error = sweeper.sweep().await.unwrap_err();
         assert!(error.to_string().contains("violates foreign key constraint"), "{error}");
         assert_eq!(queue.fetch_job(stuck).await.unwrap().unwrap().status, JobStatus::Queued);
+        sweeper.release().await;
+    }
+}
+
+/// Where an application's foreign key to `pgqueue.jobs` has no index, the purge of expired jobs can use up every pass.
+/// Stuck jobs have been recovered by then, and a recovery that the server refuses still leaves the purge its turn.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_pass_recovers_stuck_jobs_before_it_purges_expired_ones(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    sqlx::raw_sql(
+        "CREATE TABLE stuck_at_purge (status text);
+         CREATE FUNCTION record_stuck() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO stuck_at_purge SELECT status FROM pgqueue.jobs WHERE name = 'stuck';
+             RETURN OLD;
+         END $$;
+         CREATE TRIGGER record_stuck BEFORE DELETE ON pgqueue.jobs FOR EACH ROW EXECUTE FUNCTION record_stuck()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let leave_stuck_and_expired = async || {
+        let stuck = db.queue.enqueue_raw(new_job("stuck", |_| {})).await.unwrap().unwrap();
+        db.queue.dequeue(1, Uuid::now_v7()).await.unwrap();
+        backdate_job_liveness(&db, stuck).await;
+        sqlx::query(
+            "INSERT INTO pgqueue.jobs (queue, name, status, completed_at, expires_at)
+             VALUES ('default', 'expired', 'complete', now(), now() - interval '1 second')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let mut sweeper = db.queue.sweeper();
+
+    leave_stuck_and_expired().await;
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!((report.swept.len(), report.purged_jobs), (1, 1));
+    let status = sqlx::query_scalar::<_, String>("SELECT status FROM stuck_at_purge").fetch_one(&pool).await;
+    assert_eq!(status.unwrap(), "aborted", "the purge came first");
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE ON pgqueue.jobs FOR EACH ROW WHEN (NEW.status = 'aborted')
+         EXECUTE FUNCTION refuse()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    leave_stuck_and_expired().await;
+    let error = sweeper.sweep().await.unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+    let expired = "SELECT count(*) FROM pgqueue.jobs WHERE name = 'expired'";
+    let expired = sqlx::query_scalar::<_, i64>(expired).fetch_one(&pool).await.unwrap();
+    assert_eq!(expired, 0, "the refused recovery ended the pass");
+    sweeper.release().await;
+}
+
+/// The server can refuse a step of the recovery itself on every pass, for a trigger of the application's. The jobs that
+/// had no attempts left stayed stuck with those the trigger was for, and kept their dedupe keys.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_refused_step_of_a_recovery_does_not_hold_up_the_others(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    // Each queue has the name of the status that its jobs cannot take.
+    let mut queues = Vec::new();
+    for refused in ["aborting", "queued"] {
+        let queue = db.another_queue(|builder| builder.name(refused)).await;
+        let mut stuck = Vec::new();
+        for name in ["ended", "to-be-retried"] {
+            let job = with_config(name, |config| config.max_attempts = 2);
+            let id = queue.enqueue_raw(job).await.unwrap().unwrap();
+            queue.dequeue(1, Uuid::now_v7()).await.unwrap();
+            stuck.push(id);
+        }
+        assert!(queue.abort_job(stuck[0], "operator").await.unwrap());
+        for id in &stuck {
+            backdate_job_liveness(&db, *id).await;
+        }
+        queues.push((queue, stuck[0]));
+    }
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE ON pgqueue.jobs FOR EACH ROW WHEN (NEW.status = NEW.queue)
+         EXECUTE FUNCTION refuse()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (queue, ended) in queues {
+        let mut sweeper = queue.sweeper();
+        let error = sweeper.sweep().await.unwrap_err();
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert_eq!(queue.fetch_job(ended).await.unwrap().unwrap().status, JobStatus::Aborted, "{}", queue.name());
         sweeper.release().await;
     }
 }
@@ -6450,7 +6573,28 @@ async fn test_sweep_leadership_is_exclusive_and_recovers_from_failures(pool: PgP
         single.close().await;
     }
 
-    // 7. A wedged sweep pass surrenders leadership at its deadline so a peer can take over (runs last because it takes
+    // 7. A sweeper whose purge is refused pass after pass hands leadership over, though the rest of each pass was done.
+    {
+        let queue = db.another_queue(|b| b.name("q12e-refused")).await;
+        sqlx::raw_sql(
+            "INSERT INTO pgqueue.workers (id, queue, expires_at)
+             VALUES (gen_random_uuid(), 'q12e-refused', now() - interval '1 hour');
+             CREATE FUNCTION refuse_purge() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'refused'; END $$;
+             CREATE TRIGGER refuse_purge BEFORE DELETE ON pgqueue.workers
+             FOR EACH ROW WHEN (OLD.queue = 'q12e-refused') EXECUTE FUNCTION refuse_purge()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut leader = queue.sweeper();
+        for pass in 1..=3 {
+            leader.sweep().await.expect_err("the purge is refused");
+            assert_eq!(leader.is_leader(), pass < 3, "after pass {pass}");
+        }
+    }
+
+    // 8. A wedged sweep pass surrenders leadership at its deadline so a peer can take over (runs last because it takes
     //    an `ACCESS EXCLUSIVE` lock on `pgqueue.jobs`).
     {
         let queue = db.another_queue(|b| b.name("q12e-wedged")).await;
@@ -6471,6 +6615,64 @@ async fn test_sweep_leadership_is_exclusive_and_recovers_from_failures(pool: PgP
         assert!(peer.sweep().await.unwrap().leader, "the released lock must be free for a peer");
         peer.release().await;
     }
+}
+
+/// A custom consumer waits for a place in the pool for as long as the pool allows, which can be longer than the
+/// database may take to answer.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_consumer_outlasts_a_long_wait_for_the_pool(pool: PgPool) {
+    let single = crate::pool_with_max(&pool, 1).await;
+    let queue = Queue::builder("postgres://unused").pool(single.clone()).connect().await.unwrap();
+    let id = queue.enqueue_raw(new_job("waits", |_| {})).await.unwrap().job_id();
+    let consumer = leased_consumer(&queue, Uuid::now_v7()).await;
+    // An answer may then take 1.8 seconds.
+    pgqueue::__test_support::set_io_timeout(&queue, Duration::from_millis(300));
+    let occupy = async || {
+        let held = single.acquire().await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            drop(held);
+        });
+    };
+
+    occupy().await;
+    let attempt = consumer.dequeue(1).await.unwrap().remove(0);
+    occupy().await;
+    assert!(attempt.finish(JobStatus::Complete, None, None).await.unwrap());
+    assert_eq!(queue.fetch_job(id).await.unwrap().unwrap().status, JobStatus::Complete);
+}
+
+/// A recovery PostgreSQL is slow to make may take as long as its pass. Given up like one on a silent connection, it
+/// would start over in every pass and never get done.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_slow_recovery_is_not_taken_for_a_silent_connection(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    let mut stuck = Vec::new();
+    for max_attempts in [1, 2] {
+        let id = db.queue.enqueue_raw(with_config("stuck", |c| c.max_attempts = max_attempts)).await.unwrap().job_id();
+        stuck.push(id);
+    }
+    assert_eq!(db.queue.dequeue(2, Uuid::now_v7()).await.unwrap().len(), 2);
+    for id in &stuck {
+        backdate_job_liveness(&db, *id).await;
+    }
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow_recovery() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$;
+         CREATE TRIGGER slow_recovery BEFORE UPDATE ON pgqueue.jobs FOR EACH ROW WHEN (OLD.status = 'aborting')
+         EXECUTE FUNCTION slow_recovery()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pgqueue::__test_support::set_io_timeout(&db.queue, Duration::from_millis(400));
+
+    let mut sweeper = db.queue.sweeper();
+    let mut swept = sweeper.sweep().await.unwrap().swept;
+    sweeper.release().await;
+    stuck.sort();
+    swept.sort();
+    assert_eq!(swept, stuck);
 }
 
 // ---------------------------------------------------------------------------
@@ -6682,6 +6884,11 @@ async fn test_notifications_wake_only_for_due_jobs_and_awaited_completions(pool:
 
 #[sqlx::test(migrations = "./migrations")]
 async fn test_notify_throttle_limits_wakeups_and_releases_unused_slots(pool: PgPool) {
+    #[pgqueue::job]
+    async fn retry_keyed(_: ()) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     let db = TestDb::new(pool.clone()).await;
 
     // 1. Throttle emits one wakeup per window per handle, opens a fresh slot after expiry, covers keyed enqueues, and
@@ -6744,10 +6951,6 @@ async fn test_notify_throttle_limits_wakeups_and_releases_unused_slots(pool: PgP
         throttled.enqueue_raw(new_job("fresh", |_| {})).await.unwrap();
         expect_notification(&mut wakeups, "a fresh enqueue after a deduplicated one").await;
 
-        #[pgqueue::job]
-        async fn retry_keyed(_: ()) -> anyhow::Result<()> {
-            Ok(())
-        }
         let retry_throttled =
             db.another_queue(|b| b.name("q13b-dedupe").notify_throttle(Duration::from_secs(60))).await;
         pgqueue::__test_support::set_lock_timeouts(
@@ -6768,43 +6971,59 @@ async fn test_notify_throttle_limits_wakeups_and_releases_unused_slots(pool: PgP
                     .await;
             })
         };
-        // Observe two distinct `pg_locks.waitstart` values, proving the first lock-wait slice timed out and released
-        // its throttle slot before a second slice queued on the same lock.
-        let mut first_wait = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let waiting = sqlx::query_scalar::<_, String>(
-                "SELECT lock.waitstart::text
-                 FROM pg_locks AS lock
-                 JOIN pg_stat_activity AS activity ON activity.pid = lock.pid
-                 WHERE activity.datname = current_database()
-                   AND NOT lock.granted
-                   AND lock.waitstart IS NOT NULL
-                   AND activity.query LIKE '%pgqueue.enqueue_keyed(%'
-                 LIMIT 1",
-            )
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
-            match (waiting, &first_wait) {
-                (Some(started), None) => first_wait = Some(started),
-                (Some(started), Some(previous)) if started != *previous => break,
-                _ => {}
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{}",
-                if first_wait.is_none() {
-                    "awaited enqueue did not block on the dedupe lock"
-                } else {
-                    "awaited enqueue did not retry after its lock-timeout slice"
-                }
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_second_lock_wait(&pool, "%pgqueue.enqueue_keyed(%").await;
         holder.rollback().await.unwrap();
         expect_notification(&mut wakeups, "an awaited enqueue after a lock-timeout retry").await;
         waiter.abort();
         let _ = waiter.await;
     }
+
+    // 3. So does a batch whose commit is refused a lock, for the try that lands.
+    {
+        sqlx::raw_sql(
+            "CREATE FUNCTION wait_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(4711); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER wait_at_commit AFTER INSERT ON pgqueue.jobs DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION wait_at_commit()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let queue = db.another_queue(|b| b.name("q13b-commit").notify_throttle(Duration::from_secs(60))).await;
+        pgqueue::__test_support::set_lock_timeouts(&queue, Duration::from_secs(1), Duration::from_millis(100));
+        let mut wakeups = listen(&pool, &pgqueue::__test_support::notify_channel(queue.name())).await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(4711)").execute(&mut *holder).await.unwrap();
+        let batch = tokio::spawn(async move { queue.enqueue_batch([retry_keyed::job(())]).await.map(drop) });
+        wait_for_second_lock_wait(&pool, "COMMIT").await;
+        holder.rollback().await.unwrap();
+        batch.await.unwrap().unwrap();
+        expect_notification(&mut wakeups, "a batch after a refused commit").await;
+    }
+}
+
+/// Returns once a statement like `statement` waits for a lock again, after its first wait timed out.
+async fn wait_for_second_lock_wait(pool: &PgPool, statement: &str) {
+    let waiting_since = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT lock.waitstart::text
+             FROM pg_locks AS lock
+             JOIN pg_stat_activity AS activity ON activity.pid = lock.pid
+             WHERE activity.datname = current_database()
+               AND NOT lock.granted
+               AND lock.waitstart IS NOT NULL
+               AND activity.query LIKE $1
+             LIMIT 1",
+        )
+        .bind(statement)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    };
+    let (timeout, interval) = (Duration::from_secs(5), Duration::from_millis(10));
+    let first = wait_for_some(timeout, interval, "the statement met no lock", waiting_since).await;
+    wait_until(timeout, interval, "the statement did not wait again", || async {
+        waiting_since().await.is_some_and(|since| since != first)
+    })
+    .await;
 }

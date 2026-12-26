@@ -67,7 +67,9 @@ pub enum Error {
     /// within its hard shutdown bound, or abandoned a database operation that
     /// exceeded its deadline (a connection that will never answer — a
     /// black-holed socket after a failover — rather than one that is merely
-    /// slow).
+    /// slow). Or a worker ended before jobs that it had claimed on a lost
+    /// connection were returned to the queue, or a burst before it could
+    /// schedule its crons.
     #[error("worker task failed: {0}")]
     WorkerTask(&'static str),
 
@@ -409,6 +411,10 @@ pub mod __test_support {
         crate::database::channel_name(queue, "")
     }
 
+    /// What a client whose write is refused asks after an earlier one went unanswered, so a test can tell that none
+    /// did.
+    pub const RECORDED_BEFORE_SQL: &str = crate::database::RECORDED_BEFORE_SQL;
+
     /// Returns the advisory-lock namespace used by dedupe enqueues.
     pub fn dedupe_enqueue_lock_key(database: &str) -> i32 {
         crate::database::dedupe_enqueue_lock_key(database)
@@ -460,6 +466,9 @@ pub mod __test_support {
     pub fn requeue_guarded_sql() -> &'static str {
         crate::database::REQUEUE_GUARDED_SQL
     }
+
+    /// A stopping worker's requeue of all its jobs, for the same reason.
+    pub const REQUEUE_SHUTDOWN_BATCH_SQL: &str = crate::database::REQUEUE_SHUTDOWN_BATCH_SQL;
 
     /// The unsettled-claim resolvers' abort fallback, for the same reason.
     pub fn abort_unsettled_claim_sql() -> &'static str {
@@ -529,13 +538,13 @@ pub mod __test_support {
         dashboard.with_queue_signals_ttl(ttl)
     }
 
-    /// Overrides how long Retry and Abort wait for a lock on their job in a router without request limits, so a test
-    /// can see one refused without waiting out the shipped 30 seconds.
+    /// Overrides how long a read or an action may take in a router without request limits, so a test can see one give
+    /// up without waiting out the shipped 30 seconds.
     pub fn dashboard_action_lock_wait(dashboard: Dashboard, wait: Duration) -> Dashboard {
         dashboard.with_action_lock_wait(wait)
     }
 
-    /// Overrides how long a request waits for the cached round it is riding on before answering 503.
+    /// Overrides how long a request waits for the cached round it is riding on before answering without it.
     pub fn dashboard_round_wait_timeout_override(dashboard: Dashboard, timeout: Duration) -> Dashboard {
         dashboard.with_round_wait_timeout(timeout)
     }
@@ -713,7 +722,7 @@ pub mod __test_support {
     ) -> Result<u64, Error> {
         let database = queue.database();
         let mut claims = unacknowledged_claims(claims);
-        Ok(database.requeue_unacknowledged_claims(worker_id, &mut claims).await?)
+        database.requeue_unacknowledged_claims(worker_id, &mut claims).await
     }
 
     /// Arms the dequeue commit guard for the given claims and drops it without

@@ -10,7 +10,7 @@ use sqlx::postgres::PgConnection;
 use uuid::Uuid;
 
 use crate::Error;
-use crate::database::{Database, DatabaseStuckJob};
+use crate::database::{Database, DatabaseStuckJob, PoolConnectionGuard, acquire_connection};
 use crate::job::{JobStatus, duration_to_ms};
 
 pub(crate) const SWEPT: &str = "swept";
@@ -51,8 +51,8 @@ const SWEEP_PASS_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long [`Sweeper::release`] waits on its explicit unlock before closing
 /// the connection anyway.
 ///
-/// A release on worker shutdown runs inside the one second the worker gives its
-/// timer loops to stop *together* (`SHUTDOWN_STEP_TIMEOUT` in `worker.rs`, which
+/// A release on worker shutdown may have only the one second the worker gives
+/// its timer loops to stop *together* (`SHUTDOWN_STEP_TIMEOUT` in `worker.rs`, which
 /// asserts the fit), so this bound and [`RELEASE_CLOSE_TIMEOUT`] must fit in it
 /// with room to spare. At a full second of its own, an unlock that merely ran
 /// long turned a clean shutdown into `Error::WorkerTask("timer shutdown timed
@@ -290,7 +290,7 @@ impl Sweeper {
         refused.map_or(Ok(report), Err)
     }
 
-    /// [`Sweeper::sweep_operations`] for a drain, which has to know what is left to do after a pass one of whose purges
+    /// [`Sweeper::sweep_operations`] for a drain, which has to know what is left to do after a pass one of whose steps
     /// the server refused: the first refusal comes beside the report rather than in place of it.
     pub(crate) async fn sweep_past_refusals(
         &mut self,
@@ -300,7 +300,8 @@ impl Sweeper {
         // though the failure counter below only sees passes that return; see
         // `SWEEP_PASS_TIMEOUT` for why expiry releases leadership immediately
         // instead of counting toward `MAX_LEADER_SWEEP_FAILURES`.
-        let result = match tokio::time::timeout(self.pass_deadline, self.sweep_pass(operations)).await {
+        let pass_ends = tokio::time::Instant::now() + self.pass_deadline;
+        let result = match tokio::time::timeout_at(pass_ends, self.sweep_pass(operations, pass_ends)).await {
             Ok(result) => result,
             Err(_) => {
                 tracing::warn!(
@@ -339,7 +340,11 @@ impl Sweeper {
         result
     }
 
-    async fn sweep_pass(&mut self, operations: SweepOperations) -> Result<(SweeperReport, Option<Error>), Error> {
+    async fn sweep_pass(
+        &mut self,
+        operations: SweepOperations,
+        pass_ends: tokio::time::Instant,
+    ) -> Result<(SweeperReport, Option<Error>), Error> {
         if !operations.any() {
             return Ok((SweeperReport { leader: self.is_leader(), ..SweeperReport::default() }, None));
         }
@@ -350,36 +355,28 @@ impl Sweeper {
         let batch_size = self.database.sweep_batch_size();
         let grace_ms = duration_to_ms(self.database.sweep_grace());
         let mut report = SweeperReport { leader: true, ..SweeperReport::default() };
-        // A purge the server refuses is reported once the rest of the pass is done. An application's foreign key to
-        // `pgqueue.jobs` can refuse one on every pass, and returning there left the queue's stuck jobs unrecovered. An
-        // error that is not the server's answer still ends the pass: each step would wait it out again.
         let mut refused = None;
-        let mut unless_refused = |purged: Result<u64, Error>| match purged {
-            Err(error @ Error::Db(sqlx::Error::Database(_))) => {
-                refused.get_or_insert(error);
-                Ok(0)
-            }
-            purged => purged,
-        };
 
-        if operations.expired_jobs {
-            report.purged_jobs = unless_refused(self.purge_expired_jobs(batch_size).await)?;
-            report.unfinished.expired_jobs = report.purged_jobs == batch_size as u64;
-        }
-        if operations.cron_occurrences {
-            let purged = unless_refused(self.purge_cron_occurrences(batch_size).await)?;
-            report.unfinished.cron_occurrences = purged == batch_size as u64;
-        }
         if operations.workers {
-            let purged = unless_refused(self.purge_worker_leases(batch_size, grace_ms).await)?;
+            let purged = unless_refused(self.purge_worker_leases(batch_size, grace_ms).await, &mut refused)?;
             report.unfinished.workers = purged == batch_size as u64;
         }
         if operations.stuck_jobs {
-            let stuck = self.recover_stuck_jobs(batch_size, grace_ms, &mut report).await?;
+            let stuck = self.recover_stuck_jobs(batch_size, grace_ms, pass_ends, &mut report, &mut refused).await;
+            let stuck = unless_refused(stuck, &mut refused)?;
             // The scan excludes rows still inside grace. A concurrent lock or renewed lease
             // can still prevent both writes, so only repeat a full batch that made progress.
             let progressed = !(report.cancelling.is_empty() && report.swept.is_empty());
-            report.unfinished.stuck_jobs = stuck == batch_size as usize && progressed;
+            report.unfinished.stuck_jobs = stuck == batch_size as u64 && progressed;
+        }
+        if operations.cron_occurrences {
+            let purged = unless_refused(self.purge_cron_occurrences(batch_size).await, &mut refused)?;
+            report.unfinished.cron_occurrences = purged == batch_size as u64;
+        }
+        // Last, because an application's unindexed foreign key to pgqueue.jobs can use up the pass every time.
+        if operations.expired_jobs {
+            report.purged_jobs = unless_refused(self.purge_expired_jobs(batch_size).await, &mut refused)?;
+            report.unfinished.expired_jobs = report.purged_jobs == batch_size as u64;
         }
 
         Ok((report, refused))
@@ -518,8 +515,10 @@ impl Sweeper {
         &self,
         batch_size: i64,
         grace_ms: i64,
+        pass_ends: tokio::time::Instant,
         report: &mut SweeperReport,
-    ) -> Result<usize, Error> {
+        refused: &mut Option<Error>,
+    ) -> Result<u64, Error> {
         let database = &self.database;
         let query = sqlx::query_as::<_, DatabaseStuckJob>(
             r#"
@@ -649,7 +648,7 @@ impl Sweeper {
         .bind(SWEPT)
         .bind(swept_marker());
         let stuck = database.worker_query(async move |conn| query.fetch_all(conn).await).await?;
-        let examined = stuck.len();
+        let examined = stuck.len() as u64;
 
         let (running, aborting): (Vec<DatabaseStuckJob>, Vec<DatabaseStuckJob>) =
             stuck.into_iter().partition(|job| job.status == JobStatus::Running);
@@ -706,11 +705,8 @@ impl Sweeper {
             .bind(SWEPT)
             .bind(swept_marker())
             .bind(grace_ms);
-            marked = database
-                .worker_query(async move |conn| query.fetch_all(conn).await)
-                .await?
-                .into_iter()
-                .collect::<HashSet<_>>();
+            let marking = database.worker_query(async move |conn| query.fetch_all(conn).await).await;
+            marked = HashSet::from_iter(unless_refused(marking.map_err(Error::Db), refused)?);
 
             for job in &running {
                 if marked.contains(&job.id) {
@@ -766,8 +762,10 @@ impl Sweeper {
                 report.swept.push(id);
             }
         };
-        record(database.retry_swept_abandoned_batch(&retryable).await?, true);
-        record(database.abort_stuck_abandoned_batch(&terminal).await?, false);
+        let retried = database.retry_swept_abandoned_batch(&retryable, pass_ends).await;
+        record(unless_refused(retried, refused)?, true);
+        let aborted = database.abort_stuck_abandoned_batch(&terminal, pass_ends).await;
+        record(unless_refused(aborted, refused)?, false);
 
         Ok(examined)
     }
@@ -826,12 +824,12 @@ impl Sweeper {
         // session-scoped, unlike every other advisory lock here: the lock
         // outlives the statement that took it, so between the server granting it
         // and `detach()` below there is a window where this future may be
-        // dropped — `sweep_loop` drops it on every worker shutdown. A plain
+        // dropped — `sweep_loop` drops a pass that outlasts its worker's stop. A plain
         // `PoolConnection` would then be *released to the pool still holding
         // leadership*: sqlx runs no reset on release, `self.conn` is `None`, and
         // so neither `release` nor `Drop` can ever free it. Sweeping would stop
         // cluster-wide, silently, until that connection happened to be reaped.
-        let mut acquisition = LeadershipAcquisition::new(self.database.pool().acquire().await?);
+        let mut acquisition = LeadershipAcquisition::new(acquire_connection(self.database.pool(), None).await?);
         let locked = sqlx::query_scalar::<_, bool>(ACQUIRE_LEADERSHIP_SQL)
             .bind(self.database.sweep_lock_key())
             .fetch_one(acquisition.connection())
@@ -844,6 +842,20 @@ impl Sweeper {
             acquisition.into_pool();
             Ok(false)
         }
+    }
+}
+
+/// What a step of a pass did, which is nothing if the server refused it. The first refusal is kept in `refused`, to be
+/// reported once the rest of the pass is done. An application's foreign key to `pgqueue.jobs` can refuse a purge on
+/// every pass, or a trigger of its own a recovery, and returning there left the other steps undone. An error that is
+/// not the server's answer still ends the pass: each step would wait it out again.
+fn unless_refused<T: Default>(done: Result<T, Error>, refused: &mut Option<Error>) -> Result<T, Error> {
+    match done {
+        Err(error @ Error::Db(sqlx::Error::Database(_))) => {
+            refused.get_or_insert(error);
+            Ok(T::default())
+        }
+        done => done,
     }
 }
 
@@ -886,7 +898,9 @@ impl LeadershipAcquisition {
 
     /// Returns the connection to the pool, having taken no lock.
     fn into_pool(mut self) {
-        drop(self.0.take());
+        if let Some(conn) = self.0.take() {
+            PoolConnectionGuard::new(conn).disarm();
+        }
     }
 }
 

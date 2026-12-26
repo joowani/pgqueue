@@ -49,8 +49,9 @@ hooks = [
     { id = "check-executables-have-shebangs", priority = 4 },
 ]
 
-# Each local hook runs only when a file it reads changes, or the script that defines it. Deleting a file counts as a
-# change wherever the deletion alone can break the hook. CI passes `--all-files`, so every hook runs there.
+# Each local hook runs only when a file it reads changes, the script that defines it, or `.tool-versions` if that pins
+# the tool it runs. Deleting a file counts as a change wherever the deletion alone can break the hook. CI passes
+# `--all-files`, so every hook runs there.
 [[repos]]
 repo = "local"
 
@@ -59,7 +60,7 @@ id = "check-prek-config"
 name = "validate prek config"
 entry = "prek validate-config prek.toml"
 language = "system"
-files = '^prek\.toml$'
+files = '^(prek\.toml|\.tool-versions)$'
 pass_filenames = false
 priority = 4
 
@@ -78,7 +79,7 @@ id = "check-shell"
 name = "run shellcheck"
 entry = "bash -c 'git ls-files -z \"*.sh\" \"shell/scripts/*\" | xargs -0 shellcheck'"
 language = "system"
-files = '(^\.shellcheckrc$|\.sh$|^shell/scripts/)'
+files = '(^\.(shellcheckrc|tool-versions)$|\.sh$|^shell/scripts/)'
 include_deleted = true
 pass_filenames = false
 priority = 4
@@ -88,7 +89,7 @@ id = "lint-workflows"
 name = "lint github actions workflows"
 entry = "actionlint"
 language = "system"
-files = '^\.github/(workflows/[^/]+\.ya?ml|actionlint\.ya?ml)$'
+files = '^(\.tool-versions|\.github/(workflows/[^/]+|actionlint)\.ya?ml)$'
 include_deleted = true
 pass_filenames = false
 priority = 4
@@ -97,9 +98,11 @@ priority = 4
 [[repos.hooks]]
 id = "audit-workflows"
 name = "audit github actions with zizmor"
-entry = "zizmor --offline --no-config --strict-collection --no-progress"
+entry = "zizmor --offline --no-config --strict-collection --no-progress ."
 language = "system"
-files = '^(\.github/(workflows/[^/]+|dependabot)\.ya?ml|(.*/)?action\.ya?ml)$'
+files = '^(\.tool-versions|\.github/(workflows/[^/]+|dependabot)\.ya?ml|(.*/)?action\.ya?ml)$'
+include_deleted = true
+pass_filenames = false
 priority = 4
 
 [[repos.hooks]]
@@ -136,7 +139,7 @@ id = "test-dashboard"
 name = "run dashboard tests"
 entry = "node --test pgqueue/tests/dashboard/app.test.mjs"
 language = "system"
-files = { glob = ["pgqueue/dashboard/**", "pgqueue/tests/dashboard/**"] }
+files = { glob = [".tool-versions", "pgqueue/dashboard/**", "pgqueue/tests/dashboard/**"] }
 include_deleted = true
 pass_filenames = false
 priority = 4
@@ -243,7 +246,7 @@ require_serial = true
 priority = 7
 
 # The test and stress hooks run on push rather than commit, to keep commits fast. Besides what clippy reads, the Rust
-# suite reads the database settings, the embedded dashboard, and its own fixtures.
+# suite reads the database settings and its own fixtures.
 [[repos.hooks]]
 id = "test-rust"
 name = "run rust tests"
@@ -252,6 +255,7 @@ language = "system"
 stages = ["pre-push"]
 files = { glob = [
     ".cargo/config.toml",
+    ".tool-versions",
     "**/*.rs",
     "**/Cargo.toml",
     "Cargo.lock",
@@ -277,6 +281,7 @@ language = "system"
 stages = ["pre-push"]
 files = { glob = [
     ".cargo/config.toml",
+    ".tool-versions",
     "**/*.rs",
     "**/Cargo.toml",
     "Cargo.lock",

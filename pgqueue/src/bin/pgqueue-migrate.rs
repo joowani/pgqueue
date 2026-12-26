@@ -1,6 +1,5 @@
 //! Applies the embedded PGQueue database migrations and exits.
 
-use anyhow::Context;
 use pgqueue::Queue;
 
 const USAGE: &str = "\
@@ -15,9 +14,15 @@ async fn main() -> anyhow::Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
-        anyhow::bail!("unexpected argument {argument:?}\n\n{USAGE}");
+        // Not repeated, because it can be a URL with a password, and this goes to a deployment's log.
+        anyhow::bail!("unexpected argument; pgqueue-migrate takes none\n\n{USAGE}");
     }
-    let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
+    let database_url = match std::env::var("DATABASE_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => anyhow::bail!("DATABASE_URL is not set"),
+        // Avoid printing the raw value, which may contain a password.
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("DATABASE_URL is not valid UTF-8"),
+    };
     Queue::connect(&database_url).await?;
     println!("PGQueue migrations are current");
     Ok(())

@@ -145,6 +145,16 @@ impl QueueCounters {
         self.aborted.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts an attempt that left its row in `status`.
+    pub(crate) fn record_outcome(&self, status: JobStatus) {
+        match status {
+            JobStatus::Queued => self.record_retry(),
+            JobStatus::Complete => self.record_complete(),
+            JobStatus::Failed => self.record_failed(),
+            _ => self.record_abort(),
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> QueueStats {
         QueueStats {
             complete: self.complete.load(Ordering::Relaxed),
@@ -611,8 +621,20 @@ impl QueueNotifyListener {
 /// and statement pooling do not preserve those guarantees and are unsupported.
 ///
 /// A call fails once the database has sent nothing for a minute, or for an hour
-/// in the case of [`Queue::purge_queued_jobs`]. For a shorter limit, put
-/// `tokio::time::timeout` around the call.
+/// in the case of [`Queue::purge_queued_jobs`]. [`Queue::enqueue_batch`] allows
+/// another second for each dedupe key, and for every 256 KiB it sends.
+/// [`Queue::connect`] allows a minute more than its
+/// [`QueueBuilder::migration_lock_timeout`], and sets no limit on a migration.
+/// [`Queue::enqueue_in`] and [`Queue::enqueue_batch_in`] run on your connection
+/// and have no limit. For a shorter limit, put `tokio::time::timeout` around the
+/// call.
+///
+/// Two kinds of calls can go on for longer. One that needs a lock another
+/// transaction holds waits until it gets the lock, or until a timeout of the
+/// session's own, such as `lock_timeout`, runs out. One that waits for a job to
+/// finish, such as [`Queue::enqueue_and_wait`] or
+/// [`JobHandle::wait`](crate::JobHandle::wait), keeps asking until its own
+/// timeout.
 #[derive(Clone)]
 pub struct Queue {
     database: Arc<Database>,
@@ -659,9 +681,9 @@ pub struct Consumer {
 
 /// One dequeued attempt owned by a [`Consumer`].
 ///
-/// Dropping an attempt that never settled — no [`Attempt::finish`] or
-/// [`Attempt::retry`] answered `Ok(true)`, and no finish as aborted was
-/// refused — hands it to a background recovery
+/// An attempt settles once [`Attempt::finish`] or [`Attempt::retry`] answers
+/// `Ok(true)`, or once a finish as aborted is refused and no earlier call was
+/// left unanswered. Dropping one that never settled hands it to a background recovery
 /// task rather than abandoning it: the consumer's own task may have panicked
 /// or been cancelled while its heartbeat loop runs on, and a heartbeat is
 /// precisely the assertion that every claimed attempt is still being worked,
@@ -675,15 +697,38 @@ pub struct Consumer {
 /// to the one the queue was connected in.
 /// Settling explicitly remains the contract — the drop path is the net under
 /// it, not a way to finish work.
+/// Tracks statuses an attempt's unanswered transitions may have left on its row.
+#[derive(Default)]
+struct AttemptDoubt {
+    unanswered: std::collections::HashSet<JobStatus>,
+    in_flight: usize,
+}
+
 #[must_use = "an unsettled attempt is requeued by a background recovery task when dropped"]
 pub struct Attempt {
     queue: Queue,
     row: JobRow,
     runtime: Option<tokio::runtime::Handle>,
     settled: std::sync::atomic::AtomicBool,
-    /// The status that a transition was to leave the row in, for as long as nobody knows whether it did: it is still
-    /// under way, was dropped, or never got its reply.
-    in_doubt: std::sync::Mutex<Option<JobStatus>>,
+    /// Statuses that unanswered transitions may have left the row in, plus in-flight transition count.
+    doubt: std::sync::Mutex<AttemptDoubt>,
+}
+
+/// Puts `status` back in doubt when a transition to it ends without an answer (e.g. dropped mid-flight).
+struct UnansweredTransition<'a> {
+    attempt: &'a Attempt,
+    status: JobStatus,
+    finished: bool,
+}
+
+impl Drop for UnansweredTransition<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut doubt = self.attempt.doubt();
+            doubt.in_flight -= 1;
+            doubt.unanswered.insert(self.status);
+        }
+    }
 }
 
 impl Consumer {
@@ -717,7 +762,7 @@ impl Consumer {
                 row,
                 runtime: runtime.clone(),
                 settled: std::sync::atomic::AtomicBool::new(false),
-                in_doubt: std::sync::Mutex::new(None),
+                doubt: std::sync::Mutex::new(AttemptDoubt::default()),
             })
             .collect())
     }
@@ -760,23 +805,46 @@ impl Attempt {
         &self.row
     }
 
-    /// Makes one try at a transition to `status`, and tells it whether the last try at the same one went unanswered, so
-    /// that it can recognize its own outcome (see [`Database::recorded_before`]).
+    fn doubt(&self) -> std::sync::MutexGuard<'_, AttemptDoubt> {
+        self.doubt.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Makes one try at a transition to `status`, and tells it whether an earlier one went unanswered, so that it can
+    /// recognize its own outcome (see [`Database::recorded_before`]). Claims any pending doubt for `status` up front so
+    /// concurrent retries cannot both recognize the same recorded outcome.
     async fn transition(
         &self,
         status: JobStatus,
+        settle_on_refusal: bool,
         attempt: impl AsyncFnOnce(FinalizeMode) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
-        let in_doubt = || self.in_doubt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = in_doubt().replace(status);
-        let outcome = attempt(FinalizeMode::Consumer { in_doubt: before == Some(status) }).await;
-        *in_doubt() = match &outcome {
-            Ok(true) => None,
-            Ok(false) if before == Some(status) => None,
-            Err(error) if leaves_in_doubt(error) => Some(status),
-            // Refused, which says nothing about an earlier try at another status.
-            Ok(false) | Err(_) => before,
+        let in_doubt = {
+            let mut doubt = self.doubt();
+            doubt.in_flight += 1;
+            doubt.unanswered.remove(&status)
         };
+        let mut transition = UnansweredTransition { attempt: self, status, finished: false };
+        let outcome = attempt(FinalizeMode::Consumer { in_doubt }).await;
+        let mut doubt = self.doubt();
+        transition.finished = true;
+        doubt.in_flight -= 1;
+        match &outcome {
+            Ok(true) => {
+                doubt.unanswered.clear();
+                self.settled.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(false) => {
+                // A refused abort settles the attempt only when no other transition is in doubt or still in flight.
+                if settle_on_refusal && doubt.unanswered.is_empty() && doubt.in_flight == 0 {
+                    self.settled.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            Err(error) => {
+                if in_doubt || leaves_in_doubt(error) {
+                    doubt.unanswered.insert(status);
+                }
+            }
+        }
         outcome
     }
 
@@ -788,15 +856,12 @@ impl Attempt {
     /// have been recorded. The same call then answers `true`.
     pub async fn finish(&self, status: JobStatus, result: Option<Value>, error: Option<&str>) -> Result<bool, Error> {
         let database = &self.queue.database;
-        let finished = self
-            .transition(status, async |mode| database.finish(&self.row, status, result.as_ref(), error, mode).await)
-            .await?;
-        // A refused abort settles it too: finishing as aborted accepts every row this attempt still owns, so the
-        // refusal means the row has moved on, and the drop recovery could only find the same.
-        if finished || status == JobStatus::Aborted {
-            self.settled.store(true, std::sync::atomic::Ordering::Release);
-        }
-        Ok(finished)
+        // A refused abort settles it too when no earlier transition is in doubt or in flight: finishing as aborted
+        // accepts every row this attempt still owns, so the refusal means the row has moved on.
+        self.transition(status, status == JobStatus::Aborted, async |mode| {
+            database.finish(&self.row, status, result.as_ref(), error, mode).await
+        })
+        .await
     }
 
     /// Requeues this failed attempt if it still owns the row and may retry.
@@ -813,19 +878,15 @@ impl Attempt {
     /// by finishing as aborted.
     pub async fn retry(&self, error: &str) -> Result<bool, Error> {
         let database = &self.queue.database;
-        let retried =
-            self.transition(JobStatus::Queued, async |mode| database.retry(&self.row, error, mode).await).await?;
-        if retried {
-            self.settled.store(true, std::sync::atomic::Ordering::Release);
-        }
-        Ok(retried)
+        self.transition(JobStatus::Queued, false, async |mode| database.retry(&self.row, error, mode).await).await
     }
 }
 
 impl Drop for Attempt {
     fn drop(&mut self) {
         // Only a transition this capability *made* settles it, or a refused
-        // abort, which only a row that moved on refuses. Any other refused one —
+        // abort with no earlier transition in doubt, which only a row that
+        // moved on refuses. Any other refused one —
         // `Ok(false)` — deliberately does not: the refusal may mean the row is
         // an abort awaiting acknowledgment or an exhausted final attempt, and
         // if the caller drops instead of following the documented protocol,
@@ -833,7 +894,8 @@ impl Drop for Attempt {
         // guards every write here does, so a row that genuinely moved on to
         // another attempt or a terminal state is a no-op.
         if !self.settled.load(std::sync::atomic::Ordering::Acquire) {
-            self.queue.database.spawn_dropped_attempt_recovery(&self.row, self.runtime.clone());
+            let in_doubt = self.doubt().unanswered.iter().copied().collect();
+            self.queue.database.spawn_dropped_attempt_recovery(&self.row, in_doubt, self.runtime.clone());
         }
     }
 }
@@ -890,20 +952,33 @@ impl QueueBuilder {
     /// hook grants them, as with `SET ROLE`, a worker does both through this pool
     /// instead.
     ///
-    /// The pool must connect directly to PostgreSQL or through a session-mode
-    /// proxy. Transaction and statement pooling are unsupported because the
-    /// listener and sweeper leadership lock depend on PostgreSQL session state.
+    /// Size the pool as [`QueueBuilder::connections`] advises. It must connect
+    /// directly to PostgreSQL or through a session-mode proxy. Transaction and
+    /// statement pooling are unsupported because the listener and sweeper
+    /// leadership lock depend on PostgreSQL session state.
     /// PgBouncer also refuses a startup parameter that sqlx sends by default, so
     /// build such a pool from options with `extra_float_digits(None)`, as a
     /// queue connected from a URL does.
     ///
     /// A failover can leave idle connections that never answer again. sqlx tests
     /// an idle connection before handing it out, but waits for the answer until
-    /// the pool's `acquire_timeout` (30 seconds by default) fails the operation. A
-    /// queue connected from a URL gives up on such a connection after 10 seconds
-    /// and opens another. For the same here, build the pool with
+    /// the pool's `acquire_timeout` (30 seconds by default) runs out. The queue
+    /// gives up on such a connection after a second and opens another. For your
+    /// own queries on the pool to do the same, build it with
     /// `test_before_acquire(false)` and a `before_acquire` hook that pings the
     /// connection under a timeout and returns `Ok(false)` if it runs out.
+    /// Without that hook, `test_before_acquire(false)` leaves the connections
+    /// untested, and a call on one that never answers fails after a minute.
+    ///
+    /// If you give up on a query of your own, as at a timeout, its connection
+    /// keeps its place in the pool until the server has answered. sqlx sets no
+    /// limit to that wait, so after a failover the queue can be left without a
+    /// connection until the operating system gives up on the silent ones, often a
+    /// quarter of an hour later. An `after_release` hook that pings the connection
+    /// under a timeout, and returns `Ok(false)` if it runs out, frees the place
+    /// sooner. Do not make that timeout too short, because the server goes on with
+    /// a query whose connection is closed. In the pool that the queue makes
+    /// itself, it is a minute.
     pub fn pool(mut self, pool: PgPool) -> Self {
         self.pool = Some(pool);
         self
@@ -922,6 +997,12 @@ impl QueueBuilder {
     /// the lease lapses. A worker refused that one renews through the pool.
     /// If the pool's connections fail a worker while it shuts down, as after a
     /// failover, it opens up to two more to give back its unfinished jobs.
+    ///
+    /// Give a worker a `max` of at least two. With one, a statement that gets no
+    /// answer holds up everything else the worker does for up to a minute. And
+    /// leave room between `min` and `max`: after an outage, sqlx can take five
+    /// minutes to give up on each connection it was opening to keep `min` of
+    /// them, and until then these count toward `max`.
     ///
     /// Sizing this past what the server will grant fails late and opaquely.
     /// PostgreSQL answers a refused connection with `53300 too_many_connections`,
@@ -1124,7 +1205,9 @@ impl Queue {
         self.database.name()
     }
 
-    /// The underlying connection pool.
+    /// The underlying connection pool. Your own queries on it share its
+    /// connections with the queue; see [`QueueBuilder::pool`] for what becomes of
+    /// one that you give up on.
     pub fn pool(&self) -> &PgPool {
         self.database.pool()
     }
@@ -1340,7 +1423,12 @@ impl Queue {
     /// Existing jobs and occurrence history are left alone. A running worker
     /// that still registers the same key will recreate the schedule during its
     /// next reconciliation pass, so remove the registration from the deployed
-    /// worker before calling this method.
+    /// worker before calling this method. Returns `false` if the queue has no
+    /// schedule with that key.
+    ///
+    /// After an `Err`, the schedule may be gone all the same, since the
+    /// database's answer can be lost with its connection. The same call then
+    /// returns `false`.
     pub async fn remove_cron_schedule(&self, dedupe_key: &str) -> Result<bool, Error> {
         validate_dedupe_key(dedupe_key)?;
         self.database.remove_cron_schedule(dedupe_key).await

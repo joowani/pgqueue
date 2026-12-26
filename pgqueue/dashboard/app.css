@@ -123,6 +123,9 @@ nav.breadcrumbs > ol:first-of-type, nav.breadcrumbs > ol:last-of-type { margin-i
 .account-menu > ul button:focus-visible { outline: 2px solid var(--pico-primary); outline-offset: -2px; }
 .account-message { color: var(--pgj-status-good); font-size: 0.72rem; }
 .account-message.error { color: var(--pgj-status-critical); }
+/* Clamped to one line with the full text in `title`, like `.refresh-error`, so a long logout error never pushes the
+   account menu off a desktop header. `:not(:empty)` keeps an empty slot from reserving width. */
+.account-message:not(:empty) { display: -webkit-box; min-width: 6rem; max-width: 24rem; overflow: hidden; overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 1; }
 /* Cut short to one line, with an ellipsis and the whole message in its `title`, down to the few words that still say
    what it is. Clamped rather than kept from wrapping: unwrapped, the whole message was the narrowest `.nav-context`
    could get, so it never gave way to the breadcrumbs. On its own row, on a narrow screen, it is capped at the header's
@@ -191,7 +194,9 @@ h2 { margin: 0 0 0.55rem; font-size: 0.95rem; }
 /* The leading icon of an action button. Sized in `em`, so it follows its button's label. */
 .icon { width: 1.15em; height: 1.15em; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 /* `scroll-padding-top`: the header row, which sticks to the top of the box, and room for a focus ring. Without it, a
-   row the keyboard moved to could stay behind that header, because the browser took it to be in view. */
+   row the keyboard moved to could stay behind that header, because the browser took it to be in view. A list's box is a
+   `role=region`, not a `role=group`: Pico lays out a group as one row of joined controls, and stretched a short list's
+   rows down the whole page. */
 .table-scroll { width: 100%; min-width: 0; min-height: 0; margin: 0; overflow: auto; overscroll-behavior: contain; scroll-padding-top: 3.25rem; background: var(--pico-background-color); scrollbar-gutter: auto; }
 /* `.table-frame` owns the box's border, and draws it in `::after` on top of the rows rather than as its own
    `border`. A plain border sits *under* the content, so the rounded clip that `overflow: hidden` puts on the sticky
@@ -308,6 +313,9 @@ article.error-banner { margin: 0; padding: 0.75rem 1rem; border: 1px solid var(-
   .page-content { padding: 1rem; }
   .home-page, .queue-page { gap: 0.85rem; }
   .nav-context { max-width: 100%; flex: none; align-self: flex-end; margin: 0; padding: 0.2rem 0; border: 0; }
+  /* The longest one says that a log-out got no answer. On one line, it pushed the account menu off a phone's screen. */
+  .account-message { white-space: normal; overflow-wrap: anywhere; }
+  .account-message:not(:empty) { display: inline; min-width: 0; max-width: none; overflow: visible; -webkit-line-clamp: unset; }
   .breadcrumbs { width: 100%; height: auto; overflow: visible; }
   .breadcrumbs ol { min-height: 2.75rem; height: auto; flex-wrap: wrap; align-content: center; padding-block: 0.2rem; overflow: visible; }
   /* The crumbs wrap here, and a step longer than the screen gets a line of its own and is cut short there, with an

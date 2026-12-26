@@ -479,9 +479,9 @@ mod enqueue_and_wait {
         holder.rollback().await.unwrap();
     }
 
-    /// A queue over connections whose sessions start with `lock_timeout` set, as a role or connection default would.
-    async fn queue_with_session_lock_timeout(pool: &PgPool, lock_timeout: &str) -> TestDb {
-        let options = pool.connect_options().as_ref().clone().options([("lock_timeout", lock_timeout)]);
+    /// A queue over connections whose sessions start with `setting` set, as a role or connection default would.
+    async fn queue_with_session_timeout(pool: &PgPool, setting: &str, timeout: &str) -> TestDb {
+        let options = pool.connect_options().as_ref().clone().options([(setting, timeout)]);
         let db =
             TestDb::new(sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_with(options).await.unwrap())
                 .await;
@@ -496,9 +496,9 @@ mod enqueue_and_wait {
     async fn test_enqueue_and_wait_keeps_a_shorter_session_lock_timeout(pool: PgPool) {
         let mut holder = pool.begin().await.unwrap();
         let (strict, longer, lenient) = tokio::join!(
-            queue_with_session_lock_timeout(&pool, "50ms"),
-            queue_with_session_lock_timeout(&pool, "250ms"),
-            queue_with_session_lock_timeout(&pool, "60s"),
+            queue_with_session_timeout(&pool, "lock_timeout", "50ms"),
+            queue_with_session_timeout(&pool, "lock_timeout", "250ms"),
+            queue_with_session_timeout(&pool, "lock_timeout", "60s"),
         );
         strict.queue.enqueue_in(&mut holder, double::job(1).dedupe_key("held")).await.unwrap().unwrap();
 
@@ -532,6 +532,35 @@ mod enqueue_and_wait {
             || async { advisory_lock_waiters(&pool).await == 0 },
         )
         .await;
+        holder.rollback().await.unwrap();
+    }
+
+    /// A call that waits for a lock sends a statement for each stretch of the wait. The session's other timeouts ended
+    /// only the first stretch longer than they are, so a call could take three times as long as they allow.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_session_timeout_bounds_a_lock_wait_as_a_whole(pool: PgPool) {
+        let mut holder = pool.begin().await.unwrap();
+        let queues = tokio::join!(
+            queue_with_session_timeout(&pool, "statement_timeout", "2s"),
+            queue_with_session_timeout(&pool, "transaction_timeout", "2s"),
+        );
+        queues.0.queue.enqueue_in(&mut holder, double::job(1).dedupe_key("held")).await.unwrap().unwrap();
+        let refused = tokio::join!(
+            queues.0.queue.enqueue(double::job(2).dedupe_key("held")),
+            queues.1.queue.enqueue(double::job(2).dedupe_key("held")),
+        );
+        for refused in [refused.0, refused.1] {
+            let error = refused.map(drop).unwrap_err();
+            // The stretch that used up what the session allows was refused as the ones before it were. A timeout that
+            // ended one itself has a code of its own.
+            assert!(
+                matches!(
+                    &error,
+                    Error::Db(sqlx::Error::Database(refusal)) if refusal.code().as_deref() == Some("55P03")
+                ),
+                "{error}"
+            );
+        }
         holder.rollback().await.unwrap();
     }
 
@@ -713,6 +742,64 @@ mod enqueue_and_wait {
         assert_eq!(active.id, id);
         assert!(control.queue.finish(&active, JobStatus::Complete, Some(serde_json::json!(4)), None).await.unwrap());
         assert_eq!(tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap().unwrap().unwrap(), 4);
+    }
+
+    /// A wait whose connection the server ends while it registers, as in a failover, registers again on another one. It
+    /// used to take that for a refusal, and could then learn of the job's end only at its next poll.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_wait_registers_again_after_the_server_ends_its_session(pool: PgPool) {
+        let db = TestDb::new(pool.clone()).await;
+        pgqueue::__test_support::set_wait_poll_intervals(
+            &db.queue,
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        );
+        let handle = db.queue.enqueue(double::job(2)).await.unwrap().unwrap();
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN SHARE MODE").execute(&mut *holder).await.unwrap();
+        let wait = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.wait(None).await })
+        };
+        crate::wait_until(Duration::from_secs(10), Duration::from_millis(10), "registration never blocked", || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query LIKE '%UPDATE pgqueue.jobs SET awaited%'",
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .unwrap_or(false)
+        })
+        .await;
+        holder.rollback().await.unwrap();
+        crate::wait_until(Duration::from_secs(10), Duration::from_millis(10), "the wait never registered", || async {
+            is_awaited(&db.queue, handle.id()).await
+        })
+        .await;
+        let active = db.queue.dequeue(1, uuid::Uuid::now_v7()).await.unwrap().remove(0);
+        assert!(db.queue.finish(&active, JobStatus::Complete, Some(serde_json::json!(4)), None).await.unwrap());
+        assert_eq!(wait.await.unwrap().unwrap(), 4);
+    }
+
+    /// A wait on a job that is deleted as it ends reads it only once, so that read may take as long as any other call.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_wait_outlasts_a_slow_read_of_a_job_with_no_retention(pool: PgPool) {
+        const IO_TIMEOUT: Duration = Duration::from_millis(500);
+        let db = TestDb::new(pool.clone()).await;
+        let handle = db.queue.enqueue(forgets_failures::job(())).await.unwrap().unwrap();
+        assert!(handle.abort("no longer needed").await.unwrap());
+        pgqueue::__test_support::set_io_timeout(&db.queue, IO_TIMEOUT);
+        pgqueue::__test_support::set_lock_timeouts(&db.queue, Duration::from_secs(60), Duration::from_secs(60));
+        let mut table = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.jobs IN ACCESS EXCLUSIVE MODE").execute(&mut *table).await.unwrap();
+        let wait = tokio::spawn(async move { handle.wait(None).await });
+        crate::wait_for_lock_waiter(&db, JOB_OUTCOME_READ, "the wait did not read its job").await;
+        tokio::time::sleep(IO_TIMEOUT * 2).await;
+        table.rollback().await.unwrap();
+        let error = wait.await.unwrap().unwrap_err();
+        assert!(matches!(error, Error::Job(_)), "{error}");
     }
 
     /// Waits on a locked row hold no connections while the lock stays held, keep rechecking without
@@ -902,24 +989,20 @@ mod enqueue_and_wait {
     /// only a generic expired result.
     #[sqlx::test(migrations = "./migrations")]
     async fn test_wait_preserves_a_failed_event_across_a_read_timeout_and_retention_sweep(pool: PgPool) {
-        // One second, not less: the same timeout bounds opening this pool's connection, which a machine busy with
-        // the parallel suite can take hundreds of milliseconds to do.
+        const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(2500);
+        // Longer than setup + finish delivery on a machine busy with the parallel suite (so a fallback poll cannot fire
+        // before the event arrives and spin on the occupied pool), yet shorter than `ACQUIRE_TIMEOUT` (so poll_deadline
+        // is already due the instant the event-triggered re-fetch fails and the pool is released).
+        const POLL_INTERVAL: Duration = Duration::from_secs(2);
         let query_pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(Duration::from_secs(1))
+            .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect_with(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
         let db = TestDb::new(query_pool.clone()).await;
         let control = TestDb::new(pool.clone()).await;
-        // Longer than setup + finish delivery (so a fallback poll cannot fire before the event arrives and spin
-        // on the occupied pool), yet shorter than the 1s acquire_timeout (so poll_deadline is already due the
-        // instant the event-triggered re-fetch fails and the pool is released).
-        pgqueue::__test_support::set_wait_poll_intervals(
-            &db.queue,
-            Duration::from_millis(750),
-            Duration::from_millis(750),
-        );
+        pgqueue::__test_support::set_wait_poll_intervals(&db.queue, POLL_INTERVAL, POLL_INTERVAL);
         let _listener = pgqueue::__test_support::listener_health(&db.queue);
         wait_for_done_listener(&db).await;
 
@@ -953,7 +1036,7 @@ mod enqueue_and_wait {
         // acquires the connection after the sweep, finds the row gone, and resolves from the event it is still
         // holding — a wait that discarded the event on a failed read passed that way every time.
         crate::wait_until(
-            Duration::from_secs(5),
+            ACQUIRE_TIMEOUT * 3,
             Duration::from_millis(10),
             "the event-triggered re-fetch never failed",
             || async { !recorded.matching("job completion read failed; falling back to polling").is_empty() },

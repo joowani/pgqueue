@@ -8,6 +8,9 @@ services:
       POSTGRES_USER: pgqueue
       POSTGRES_PASSWORD: pgqueue
       POSTGRES_DB: pgqueue
+      # Every test opens connections of its own, and hashing the password for one takes an unoptimized test build about
+      # 40 ms with the default 4,096 rounds. The password is no secret, so one round will do.
+      POSTGRES_INITDB_ARGS: -c scram_iterations=1
     ports:
       # These are guessable development credentials, so bind them to loopback
       # rather than publishing them on every interface.

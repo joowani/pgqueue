@@ -13,8 +13,11 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use uuid::Uuid;
 
-use crate::cron_test::set_cron_due;
-use crate::worker_test::{SilenceableRelay, relayed_queue_named, slow_down_commits, wait_for_slow_commits};
+use crate::cron_test::{set_cron_due, wait_for_schedule};
+use crate::worker_test::{
+    SilenceableRelay, hold_commits, relayed_queue_named, release_commits, roll_back_the_held_commit,
+    wait_for_held_commits,
+};
 use crate::{EnqueueResultTestExt, QueueProtocolTestExt, TestDb, stop_run, test_timers, wait_until, with_config};
 
 #[pgqueue::job]
@@ -87,42 +90,104 @@ impl Lines {
     }
 }
 
-/// What becomes of a worker or its connections while a commit that [`slow_down_commits`] holds up is under way. In
-/// each case the server goes through with it.
+/// What becomes of a worker or its connections while a commit that [`hold_commits`] holds up is under way. In each case
+/// the server goes through with it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MidCommit {
     Nothing,
     ConnectionsAreCut,
+    /// The server takes no new ones for a moment either, as in a failover.
+    ConnectionsAreCutAndRefused,
     ConnectionsGoSilent,
+    /// The pass that commits is cut off before the worker would give up on a silent connection.
+    ConnectionsGoSilentLateInAPass,
+    ProxyLosesItsServer,
     WorkerIsStopped,
 }
 
 impl MidCommit {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 7] = [
         Self::Nothing,
         Self::ConnectionsAreCut,
+        Self::ConnectionsAreCutAndRefused,
         Self::ConnectionsGoSilent,
+        Self::ConnectionsGoSilentLateInAPass,
+        Self::ProxyLosesItsServer,
         Self::WorkerIsStopped,
     ];
 
     /// A queue for it to happen to.
     async fn queue(self, pool: &PgPool, name: &str) -> (SilenceableRelay, Queue) {
-        if self != Self::ConnectionsGoSilent {
-            return relayed_queue_named(pool, 4, name).await;
+        let (relay, queue) = relayed_queue_named(pool, 4, name).await;
+        if self == Self::ConnectionsGoSilent {
+            pgqueue::__test_support::set_io_timeout(&queue, Duration::from_millis(200));
         }
-        // One connection, because a pool of the application's hands out its idle ones without noticing they are silent.
-        let (relay, queue) = relayed_queue_named(pool, 1, name).await;
-        pgqueue::__test_support::set_io_timeout(&queue, Duration::from_millis(200));
         (relay, queue)
     }
 
+    /// How long a pass that it happens in may take. In the short one, the first of two commits gets half of it, the
+    /// second half of the rest, and either needs a second more for the pool's other silent connections.
+    fn pass_timeout(self) -> Duration {
+        Duration::from_secs(if self == Self::ConnectionsGoSilentLateInAPass { 16 } else { 60 })
+    }
+
     async fn happen(self, pool: &PgPool, relay: &SilenceableRelay, shutdown: &CancellationToken) {
-        wait_for_slow_commits(pool, 1).await;
+        let committing = wait_for_held_commits(pool, 1).await;
+        let connected: Vec<i32> =
+            sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname = current_database()")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        let opened = relay.opened_connections();
         match self {
             Self::Nothing => {}
             Self::ConnectionsAreCut => relay.cut_open_connections(),
-            Self::ConnectionsGoSilent => relay.silence_open_connections(),
-            Self::WorkerIsStopped => shutdown.cancel(),
+            Self::ConnectionsAreCutAndRefused => {
+                relay.refuse_new_connections();
+                relay.cut_open_connections();
+            }
+            Self::ConnectionsGoSilent | Self::ConnectionsGoSilentLateInAPass => relay.silence_open_connections(),
+            Self::ProxyLosesItsServer => relay.lose_server(),
+            Self::WorkerIsStopped => {
+                shutdown.cancel();
+                // Long enough for the worker to give up on the commit, if it would.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        release_commits(pool).await;
+        if self == Self::ConnectionsAreCutAndRefused {
+            wait_until(
+                Duration::from_secs(10),
+                Duration::from_millis(5),
+                "no connection was refused twice",
+                || async { relay.opened_connections() >= opened + 2 },
+            )
+            .await;
+            relay.relay_new_connections();
+        }
+        if matches!(self, Self::ConnectionsGoSilent | Self::ConnectionsGoSilentLateInAPass) {
+            // By the time the worker notices, others may have run a job that was committed, and deleted it.
+            wait_until(Duration::from_secs(10), Duration::from_millis(5), "the commit did not end", || async {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT count(*) = 0 FROM pg_stat_activity WHERE pid = ANY($1) AND backend_xid IS NOT NULL",
+                )
+                .bind(&committing)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            })
+            .await;
+            sqlx::query("DELETE FROM pgqueue.jobs WHERE status = 'queued'").execute(pool).await.unwrap();
+            // Whatever else went silent in the middle of a transaction, such as a heartbeat, would hold its locks for
+            // half a minute, and the worker's shutdown with them.
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE pid = ANY($1) AND xact_start IS NOT NULL AND pid <> pg_backend_pid()",
+            )
+            .bind(&connected)
+            .execute(pool)
+            .await
+            .unwrap();
         }
     }
 }
@@ -182,7 +247,7 @@ async fn test_a_failed_job_logs_its_contract_line(pool: PgPool) {
 /// Whatever happens as the publication is committed, since no later pass finds the occurrence due.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_published_cron_occurrence_logs_its_contract_line(pool: PgPool) {
-    slow_down_commits(&pool, "TG_OP = 'INSERT'", 300).await;
+    hold_commits(&pool, "TG_OP = 'INSERT'").await;
     let bursts = [false, true].into_iter().flat_map(|burst| MidCommit::ALL.map(|event| (burst, event)));
     for (burst, event) in bursts {
         let queue_name = format!("{event:?}-{burst}");
@@ -196,6 +261,7 @@ async fn test_a_published_cron_occurrence_logs_its_contract_line(pool: PgPool) {
                 )
                 .timers(test_timers());
             let worker = if burst { worker.burst(true).dequeue_timeout(Duration::from_millis(50)) } else { worker };
+            let worker = pgqueue::__test_support::worker_cron_pass_timeout(worker, event.pass_timeout());
             let timeouts =
                 WorkerShutdownTimeouts { shutdown_step: PATIENT_SHUTDOWN, ..WorkerShutdownTimeouts::default() };
             pgqueue::__test_support::worker_shutdown_timeouts(worker, timeouts).build().unwrap()
@@ -218,6 +284,34 @@ async fn test_a_published_cron_occurrence_logs_its_contract_line(pool: PgPool) {
     }
 }
 
+/// A session that the server ends in the middle of a commit published nothing. The pass that repeats it logs its own.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_publication_that_was_rolled_back_is_not_logged(pool: PgPool) {
+    hold_commits(&pool, "TG_OP = 'INSERT'").await;
+    let db = TestDb::new(pool.clone()).await;
+    let worker = Worker::builder(db.queue.clone())
+        .schedule_cron_with_options(
+            "0 3 1 1 *",
+            contract_job::job(true).dedupe_key("contract"),
+            CronOptions { revision: 1, misfire: CronMisfirePolicy::FireOnce },
+        )
+        .timers(test_timers())
+        .build()
+        .unwrap();
+    let (lines, _recording) = Lines::start();
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(worker.run_until(shutdown.clone()));
+    wait_for_schedule(&pool, db.queue.name(), "contract").await;
+    set_cron_due(&pool, db.queue.name(), "contract", None).await;
+    roll_back_the_held_commit(&pool).await;
+    lines.wait_for("published cron occurrence", 1).await;
+    stop_run(&shutdown, run).await;
+
+    let published: Uuid = sqlx::query_scalar("SELECT id FROM pgqueue.jobs").fetch_one(&pool).await.unwrap();
+    let logged = lines.saying("published cron occurrence");
+    assert_eq!(logged.iter().map(|line| &line.fields["job.id"]).collect::<Vec<_>>(), [&json!(published)]);
+}
+
 /// Leaves `queue` with two jobs of a worker that is gone, of which the sweeper retries one and aborts the other.
 async fn leave_jobs_stuck(pool: &PgPool, queue: &Queue) {
     for (name, max_attempts) in [("sweep-retried", 2), ("sweep-aborted", 1)] {
@@ -238,18 +332,26 @@ async fn leave_jobs_stuck(pool: &PgPool, queue: &Queue) {
 /// Whatever happens as a recovery is committed, since no later pass finds the job stuck.
 #[sqlx::test(migrations = "./migrations")]
 async fn test_a_swept_job_logs_its_contract_line(pool: PgPool) {
-    slow_down_commits(&pool, "OLD.status = 'aborting'", 300).await;
+    hold_commits(&pool, "OLD.status = 'aborting'").await;
     for event in MidCommit::ALL {
         let (relay, queue) = event.queue(&pool, &format!("{event:?}")).await;
         leave_jobs_stuck(&pool, &queue).await;
+        let mut sweeper = pgqueue::__test_support::sweeper_pass_deadline(queue.sweeper(), event.pass_timeout());
         let worker = Worker::builder(queue).register_job(contract_job).timers(test_timers());
         let timeouts = WorkerShutdownTimeouts { shutdown_step: PATIENT_SHUTDOWN, ..WorkerShutdownTimeouts::default() };
         let worker = pgqueue::__test_support::worker_shutdown_timeouts(worker, timeouts).build().unwrap();
 
         let (lines, _recording) = Lines::start();
         let shutdown = CancellationToken::new();
-        let sweeping = pgqueue::__test_support::run_worker_sweeper(worker, shutdown.clone(), Duration::from_secs(60));
-        let sweeping = tokio::spawn(sweeping);
+        let stopping = shutdown.clone();
+        let sweeping = tokio::spawn(async move {
+            // A worker's own passes are never this short.
+            if event == MidCommit::ConnectionsGoSilentLateInAPass {
+                let _ = sweeper.sweep().await;
+            } else {
+                pgqueue::__test_support::run_worker_sweeper(worker, stopping, Duration::from_secs(60)).await;
+            }
+        });
         for batch in 0..2 {
             lines.wait_for("swept stuck job", batch).await;
             event.happen(&pool, &relay, &shutdown).await;
@@ -273,6 +375,28 @@ async fn test_a_swept_job_logs_its_contract_line(pool: PgPool) {
             "{event:?}"
         );
     }
+}
+
+/// A session that the server ends in the middle of a commit recovered nothing. The pass goes on with its other batch,
+/// and the pass that repeats the recovery logs its own.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_recovery_that_was_rolled_back_is_not_logged(pool: PgPool) {
+    hold_commits(&pool, "OLD.status = 'aborting'").await;
+    let db = TestDb::new(pool.clone()).await;
+    leave_jobs_stuck(&pool, &db.queue).await;
+    let (lines, _recording) = Lines::start();
+    let mut sweeper = db.queue.sweeper();
+    let (failed, ()) = tokio::join!(sweeper.sweep(), roll_back_the_held_commit(&pool));
+    failed.expect_err("the commit was rolled back");
+    let logged = || {
+        let lines = lines.saying("swept stuck job");
+        lines.iter().map(|line| line.fields["job.name"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(logged(), ["sweep-aborted"]);
+
+    assert_eq!(sweeper.sweep().await.unwrap().swept.len(), 1);
+    assert_eq!(logged(), ["sweep-aborted", "sweep-retried"]);
+    sweeper.release().await;
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -249,7 +249,9 @@ impl TestDb {
             .expect("read test database name");
         // The smallest legal grace, so a sweep reclaims as promptly as a test
         // needs without waiting out a production-sized cushion. Zero is refused
-        // by `connect`: it collapses the recovery window entirely.
+        // by `connect`: it collapses the recovery window entirely. On a busy
+        // machine, a late heartbeat is then enough for a sweep to take a worker
+        // for dead, so a test that needs its running jobs sets a longer one.
         let queue = customize(Queue::builder("postgres://unused").pool(pool.clone()).sweep_grace(MIN_SWEEP_GRACE))
             .connect()
             .await

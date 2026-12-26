@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::{FormRejection, JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, FromRequestParts, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, FromRequestParts, Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -46,16 +46,16 @@ pub(crate) struct DashboardState {
     /// still-running attempts. A cache for each queue, so that one whose
     /// database does not answer holds up no other.
     queue_signals: Vec<RoundCache<Result<DashboardQueueSignals, ErrorAnswer>>>,
-    /// How long a direct database call waits for a lock in a request without an [`ActionDeadline`], as served by
+    /// How long a direct database call has in a request without an [`ActionDeadline`], as served by
     /// [`Dashboard::router`] in an application's own server, which this crate sets no request deadline in.
     action_lock_wait: Duration,
 }
 
 impl DashboardState {
-    /// When a query in this request stops waiting for a lock. Use [`ActionDeadline`], or for a router without
-    /// request limits, [`DashboardState::action_lock_wait`] from now. Bounded there too, because the application's
-    /// own request timeout, or a client hanging up, drops the action exactly as the limiter does, and would park its
-    /// connection just the same. `None` only past the clock's range.
+    /// When a query in this request gives up, on a lock or on the answer to a read. Use [`ActionDeadline`], or for a
+    /// router without request limits, [`DashboardState::action_lock_wait`] from now. Bounded there too, because the
+    /// application's own request timeout, or a client hanging up, drops the action exactly as the limiter does, and
+    /// would park its connection just the same. `None` only past the clock's range.
     fn action_deadline(&self, deadline: Option<Extension<ActionDeadline>>) -> Option<tokio::time::Instant> {
         match deadline {
             Some(Extension(ActionDeadline(at))) => Some(at),
@@ -74,11 +74,11 @@ const HEALTH_PROBE_TTL: Duration = Duration::from_millis(500);
 /// while extra tabs — and extra clients — cost nothing.
 const QUEUE_SIGNALS_TTL: Duration = Duration::from_secs(1);
 
-/// The default [`DashboardServer::request_timeout`], and how long Retry and Abort wait for a lock on their job in a
-/// router no `DashboardServer` serves: see [`DashboardState::action_lock_wait`].
+/// The default [`DashboardServer::request_timeout`]. In a router no `DashboardServer` serves, how long a read has, and
+/// how long Retry and Abort wait for a lock on their job: see [`DashboardState::action_lock_wait`].
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// When direct reads, Retry and Abort stop waiting for database locks. Passed to handlers in the
+/// When direct reads end, and when Retry and Abort stop waiting for database locks. Passed to handlers in the
 /// request's extensions by [`enforce_request_limits`].
 ///
 /// The abort waited for the job's row lock, and the retry for its dedupe key's, with no bound of the server's own,
@@ -140,11 +140,11 @@ const ROUND_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const ROUND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the answer of a *slow* round — one that ran for
-/// [`ROUND_WAIT_TIMEOUT`] or longer — that no caller has received yet stays
-/// deliverable to the next caller, whatever the TTL says.
+/// [`RoundCache::wait_timeout`] or longer — that no caller has received yet
+/// stays deliverable to the next caller, whatever the TTL says.
 ///
-/// A round slower than [`ROUND_WAIT_TIMEOUT`] publishes after its waiters have
-/// given up, and its value is already older than the TTL by the time the
+/// A round slower than that publishes after its waiters have given up, and its
+/// value is already older than the TTL by the time the
 /// next request arrives — `app.mjs` polls every 5s against a 1s TTL, and an
 /// orchestrator probes `/health` every few seconds against a 500ms one. Gated on
 /// the TTL alone, that answer was never served: each request found it stale,
@@ -155,8 +155,8 @@ const ROUND_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// Only a slow round's answer. A quicker one that nobody received was not given
 /// up on for slowness: its only caller hung up — a probe client with a timeout
-/// of its own under [`ROUND_WAIT_TIMEOUT`] — or it is the refresh started by a
-/// caller that took a late answer, which returns without waiting for it. Taken
+/// of its own under [`RoundCache::wait_timeout`] — or it is the refresh started
+/// by a caller that took a late answer, which returns without waiting for it. Taken
 /// as late too, that refresh became the next caller's late answer, whose own
 /// refresh became the one after, and so on: a single slow round left every
 /// later answer one poll behind, outages and recoveries alike, however fast the
@@ -204,6 +204,8 @@ pub(crate) struct RoundCache<T> {
     /// concurrent request raced past the not-yet-written cache and took a
     /// pooled connection of its own.
     round: Arc<tokio::sync::Semaphore>,
+    /// How long a caller waits for a round: [`ROUND_WAIT_TIMEOUT`], or less
+    /// where that would use up its request's time.
     wait_timeout: Duration,
 }
 
@@ -214,8 +216,8 @@ struct RoundAnswer<T> {
     /// it too.
     at: tokio::time::Instant,
     value: T,
-    /// Whether the round ran for [`ROUND_WAIT_TIMEOUT`] or longer, timed from
-    /// before the caller that started it began to wait. Every caller that gave
+    /// Whether the round ran for [`RoundCache::wait_timeout`] or longer, timed
+    /// from before the caller that started it began to wait. Every caller that gave
     /// up on the round began waiting no earlier, so a round that outlasted any
     /// of them is always counted slow.
     slow: bool,
@@ -256,7 +258,7 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
     /// it, so that the rounds of several caches run side by side while their
     /// answers are awaited in turn.
     ///
-    /// `None` means no round published within [`ROUND_WAIT_TIMEOUT`] of the
+    /// `None` means no round published within [`RoundCache::wait_timeout`] of the
     /// call. The round itself keeps going, and its answer goes to the next
     /// caller even if it lands past the TTL, so the answer is only late, not
     /// lost, unless [`RoundCache::deliver_late`] refuses it.
@@ -292,7 +294,7 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
         // between — with a fresh value already computed and about to land. It
         // is not what guarantees the wait below is woken, either. A round that
         // is never polled again (runtime shutdown) releases its permit on drop
-        // without publishing, so [`ROUND_WAIT_TIMEOUT`] is what bounds the
+        // without publishing, so [`RoundCache::wait_timeout`] is what bounds the
         // waiter; the permit only bounds how many rounds run at once.
         if !fresh && let Ok(permit) = Arc::clone(&self.round).try_acquire_owned() {
             let published = self.published.clone();
@@ -309,7 +311,7 @@ impl<T: Clone + Send + Sync + 'static> RoundCache<T> {
                 // published value in place to age out of the TTL normally
                 // rather than overwriting it with a failure this round never
                 // actually observed. Its waiters are unaffected either way —
-                // they gave up a [`ROUND_WAIT_TIMEOUT`] ago.
+                // they gave up long ago.
                 if let Ok(value) = tokio::time::timeout(ROUND_TIMEOUT, round).await {
                     let at = tokio::time::Instant::now();
                     published.send_replace(Some(RoundAnswer {
@@ -600,8 +602,8 @@ pub struct Dashboard {
     /// [`QUEUE_SIGNALS_TTL`] unless a test overrode it, for the same reason and
     /// on the same terms.
     queue_signals_ttl: Duration,
-    /// [`DEFAULT_REQUEST_TIMEOUT`] unless a test overrode it, on the same terms: it exists so that a test can see an
-    /// action refused a held lock without waiting out half a minute.
+    /// [`DEFAULT_REQUEST_TIMEOUT`] unless a test overrode it, on the same terms: it exists so that a test can see a
+    /// read or an action give up without waiting out half a minute.
     action_lock_wait: Duration,
     /// [`ROUND_WAIT_TIMEOUT`] unless a test overrode it.
     round_wait_timeout: Duration,
@@ -672,7 +674,7 @@ impl Dashboard {
         self
     }
 
-    /// The same, for how long Retry and Abort wait for a lock on their job in a router without request limits.
+    /// The same, for how long a read or an action may take in a router without request limits.
     #[cfg(feature = "_test")]
     pub(crate) fn with_action_lock_wait(mut self, wait: Duration) -> Self {
         self.action_lock_wait = wait;
@@ -913,9 +915,10 @@ impl Dashboard {
     /// `into_make_service_with_connect_info::<SocketAddr>()`, or set [`Dashboard::trusted_proxy_hops`] behind a reverse
     /// proxy, so that the login throttle can tell one client from another (see [`Dashboard`]).
     ///
-    /// The router sets no request deadline of its own (see [`DashboardServer::request_timeout`]), so the Retry and
-    /// Abort actions wait at most 30 seconds for each lock another transaction holds on their job, then answer
-    /// `503 Service Unavailable` with the job unchanged. A Retry can wait for two: its job's row, then its dedupe key.
+    /// The router sets no request deadline of its own (see [`DashboardServer::request_timeout`]). A read that the
+    /// database leaves unanswered for 30 seconds answers `504 Gateway Timeout`. The Retry and Abort actions wait at
+    /// most 30 seconds for each lock another transaction holds on their job, then answer `503 Service Unavailable` with
+    /// the job unchanged. A Retry can wait for two: its job's row, then its dedupe key.
     ///
     /// ```no_run
     /// # fn build(queue: pgqueue::Queue) -> Result<axum::Router, pgqueue::Error> {
@@ -1005,9 +1008,14 @@ impl Dashboard {
         if queues.is_empty() {
             return Err(Error::Config("dashboard requires at least one queue".into()));
         }
-        let queue_signals = queues
-            .iter()
-            .map(|_| RoundCache::with_wait_timeout(self.queue_signals_ttl, self.round_wait_timeout, Result::is_ok));
+        // The request limiter cuts off the whole overview, so a wait as long as its timeout hid every queue behind one
+        // that does not answer.
+        let signals_wait = match &request_limits {
+            Some(limits) => self.round_wait_timeout.min(limits.timeout / 2),
+            None => self.round_wait_timeout,
+        };
+        let queue_signals =
+            queues.iter().map(|_| RoundCache::with_wait_timeout(self.queue_signals_ttl, signals_wait, Result::is_ok));
         let state = Arc::new(DashboardState {
             queue_signals: queue_signals.collect(),
             queues,
@@ -1022,7 +1030,7 @@ impl Dashboard {
             DashboardAuthentication::Basic { username, .. } => username.as_str(),
             DashboardAuthentication::Unconfigured | DashboardAuthentication::Unauthenticated => "anonymous",
         };
-        let index = render_index(&root, username, auth_enabled);
+        let index = render_index(&root, username, auth_enabled, request_limits.as_ref().map(|limits| limits.timeout));
         let shell = get(move || {
             let index = index.clone();
             async move { Html(index) }
@@ -2224,7 +2232,9 @@ pub(crate) async fn list_queues(State(state): State<Arc<DashboardState>>) -> Res
         match answer.await.unwrap_or(Err(LATE)) {
             Ok(signals) => rows.push(json!(signals)),
             Err(failure) => {
-                rows.push(json!({ "name": queue.name(), "error": failure.1 }));
+                // Pages of 0.5.1 and older, which a rolling deploy mixes with this version, do not know `error` and
+                // fail on a row without `execution`.
+                rows.push(json!({ "name": queue.name(), "execution": "unavailable", "error": failure.1 }));
                 failures.push(failure);
             }
         }
@@ -2576,15 +2586,23 @@ mod dashboard_api_tests {
 
 // Embedded dashboard files
 
-fn render_index(root: &str, username: &str, auth_enabled: bool) -> axum::body::Bytes {
+fn render_index(
+    root: &str,
+    username: &str,
+    auth_enabled: bool,
+    request_timeout: Option<Duration>,
+) -> axum::body::Bytes {
     let root = html_attr_escape(root);
     let username = html_attr_escape(username);
+    // No page waits for longer than a day, and a browser refuses a timer beyond 2^53 milliseconds.
+    let request_timeout_ms = request_timeout.unwrap_or_default().min(Duration::from_secs(86_400)).as_millis();
     axum::body::Bytes::from(render_template(
         include_str!("../dashboard/index.html"),
         &[
             ("root", root.as_str()),
             ("username", username.as_str()),
             ("auth_enabled", if auth_enabled { "true" } else { "false" }),
+            ("request_timeout_ms", request_timeout_ms.to_string().as_str()),
             ("version", PUBLIC_FILES_VERSION.as_str()),
         ],
     ))
@@ -2828,14 +2846,17 @@ const PUBLIC_FILES: &[(&str, &str, &[u8])] = &[
     ("pico.min.css", "text/css; charset=utf-8", include_bytes!("../dashboard/pico.min.css")),
 ];
 
-async fn serve_file(path: Path<String>) -> Response {
+async fn serve_file(path: Path<String>, RawQuery(query): RawQuery) -> Response {
     let Some((_, content_type, contents)) = PUBLIC_FILES.iter().find(|(name, ..)| *name == path.as_str()) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
+    // A rolling deploy can bring the page of one version its files from another. Kept under the URL the page asked for,
+    // they would outlast the deploy in the browser.
+    let is_foreign = query.is_some_and(|query| query != format!("v={}", *PUBLIC_FILES_VERSION));
     (
         [
             (header::CONTENT_TYPE, *content_type),
-            (header::CACHE_CONTROL, "max-age=3600"),
+            (header::CACHE_CONTROL, if is_foreign { "no-store" } else { "max-age=3600" }),
         ],
         *contents,
     )

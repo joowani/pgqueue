@@ -333,6 +333,7 @@ const paintElements = (page, markup, regionAt) => {
         : null);
       ancestors[".pager-controls"] = () => ({ querySelector: sibling });
       if (pager === "jobs" || pager === "crons") ancestors[".table-frame"] = () => page.jobsFrame;
+      if (pager === "workers") ancestors[".table-frame"] = () => page.workersFrame;
     }
     const element = fakeElement(page, attributes, ancestors);
     const textStart = index + tag.length;
@@ -352,14 +353,18 @@ const paintElements = (page, markup, regionAt) => {
 // finds as `.app-header`) rebuilds only what follows it, so the header's stand-ins, menu, message and notice survive,
 // and one that keeps the content too replaces only the parts it sets `outerHTML` on (`page.parts`, the children of
 // `.page-content`), so the stand-ins of every other part survive as well. `page.paints` counts paints, not parts.
-const bootDashboard = async (t, { tag, path, fetch, root = "", selection = null, auth = false }) => {
+const bootDashboard = async (
+  t,
+  { tag, path, fetch, root = "", selection = null, auth = false, requestTimeout = 30_000 },
+) => {
   // `assigned` collects every URL the page sends the browser to with `location.assign`, and `reloads` counts reloads.
   const location = {
     pathname: path, assign: (url) => page.assigned.push(url), reload: () => { page.reloads += 1; },
   };
   let timerId = 0;
   const page = {
-    markup: "", headerMarkup: "", paints: 0, pushes: 0, scrollers: [], notice: null, jobsFrame: null, poll: null,
+    markup: "", headerMarkup: "", paints: 0, pushes: 0, scrollers: [], notice: null, jobsFrame: null,
+    workersFrame: null, poll: null,
     location, assigned: [], reloads: 0, parts: [], regions: new Map(), replacing: false,
     handlers: new Map(), documentHandlers: new Map(), windowHandlers: new Map(), timers: new Map(),
     elements: new Map(), menu: null, accountMessage: null, actionMessage: null, search: null,
@@ -434,6 +439,15 @@ const bootDashboard = async (t, { tag, path, fetch, root = "", selection = null,
       page.jobsFrame = marked({ closest: (selector) => (selector === ".page-content > *" ? page.parts[jobsRegion] : null) });
       page.regions.set("jobsFrame", jobsRegion);
     }
+    const workersAt = value.indexOf('class="table-section workers-section"');
+    page.workersFrame = null;
+    if (workersAt >= 0) {
+      const workersRegion = regionAt(workersAt);
+      page.workersFrame = marked({
+        closest: (selector) => (selector === ".page-content > *" ? page.parts[workersRegion] : null),
+      });
+      page.regions.set("workersFrame", workersRegion);
+    }
     const noticeAt = value.indexOf('class="refresh-error"');
     page.notice = noticeAt < 0 ? null : { hidden: true, textContent: "", title: "" };
     if (noticeAt >= 0) page.regions.set("notice", regionAt(noticeAt));
@@ -458,7 +472,7 @@ const bootDashboard = async (t, { tag, path, fetch, root = "", selection = null,
     if (before.scrollers.includes(activeElement) && !page.scrollers.includes(activeElement)) {
       page.document.activeElement = page.document.body;
     }
-    for (const key of ["jobsFrame", "notice", "menu", "accountMessage", "actionMessage", "search"]) {
+    for (const key of ["jobsFrame", "workersFrame", "notice", "menu", "accountMessage", "actionMessage", "search"]) {
       if (carried(key)) page[key] = before[key];
     }
   };
@@ -492,6 +506,7 @@ const bootDashboard = async (t, { tag, path, fetch, root = "", selection = null,
     querySelector: (selector) => {
       if (selector === ".app-header") return page.headerMarkup ? page.header : null;
       if (selector === ".jobs-section .table-frame") return page.jobsFrame;
+      if (selector === ".workers-section .table-frame") return page.workersFrame;
       if (selector === ".refresh-error") return page.notice;
       if (selector === ".account-menu") return page.menu;
       if (selector === ".account-menu[open]") return page.menu?.hasAttribute("open") ? page.menu : null;
@@ -537,6 +552,10 @@ const bootDashboard = async (t, { tag, path, fetch, root = "", selection = null,
     querySelector: (selector) => {
       if (selector === 'meta[name="pgqueue-root"]') return { content: root };
       if (selector === 'meta[name="pgqueue-auth-enabled"]') return { content: String(auth) };
+      // `null` is a page from a replica that still runs 0.5.1, which does not have it.
+      if (selector === 'meta[name="pgqueue-request-timeout-ms"]') {
+        return requestTimeout === null ? null : { content: String(requestTimeout) };
+      }
       return null;
     },
     getElementById: (id) => {
@@ -611,10 +630,15 @@ const followLink = (page, path, options = {}) => {
   page.handlers.get("click")({ target: link, button: 0, preventDefault() {}, ...options });
 };
 
-// A read the server never answers. As with a real fetch, giving up on it rejects it with the signal's reason, an
-// AbortError.
+// A request the server never answers, or never to the end. Giving up on it rejects it with the signal's reason, an
+// AbortError once the page was left, as Fetch has it.
 const stalledRead = (signal) => new Promise((_, reject) => {
   signal?.addEventListener("abort", () => reject(signal.reason));
+});
+
+// The same where the browser rejects it with an AbortError whatever the reason: Safari, and for a body Firefox.
+const plainlyStalledRead = (signal) => new Promise((_, reject) => {
+  signal?.addEventListener("abort", () => reject(new DOMException("Fetch is aborted", "AbortError")));
 });
 
 // The reads of a queue page whose jobs fill two pages, with every URL noted in `requests`. While `stalled()`, a listing
@@ -721,6 +745,8 @@ test("the queue page and its tables keep their scroll positions across a repaint
   page.scroller("page").scrollTop = 282;
   const table = page.scroller("jobs");
   Object.assign(table, { scrollLeft: 120, scrollTop: 60 });
+  // With very large text on a phone, the status filters scroll sideways in a box of their own.
+  page.scroller("filters").scrollLeft = 80;
   workers = [{ id: "worker-1", stats: { complete: 1 } }];
   jobs = queueJobs(4);
   page.poll();
@@ -730,6 +756,7 @@ test("the queue page and its tables keep their scroll positions across a repaint
   const repainted = page.scroller("jobs");
   assert.notEqual(repainted, table, "the poll did not rebuild the table");
   assert.deepEqual([repainted.scrollLeft, repainted.scrollTop], [120, 60], "the repaint threw the table back to its start");
+  assert.equal(page.scroller("filters").scrollLeft, 80, "the repaint threw the status filters back to their start");
 });
 
 test("a page opens at its own scroll position, not at the last page's", async (t) => {
@@ -760,6 +787,20 @@ test("short and narrow screens scroll the queue page instead of squeezing the jo
   for (const { condition } of blocks) {
     for (const [, size] of condition.matchAll(/(?:width|height):\s*([^)]+)\)/g)) assert.match(size, /^[\d.]+em$/);
   }
+});
+
+test("an account message clamps on desktop and wraps on a narrow screen instead of pushing the account menu off it", async () => {
+  const stylesheet = await readFile(new URL("../../dashboard/app.css", import.meta.url), "utf8");
+  const desktop = /\n\.account-message:not\(:empty\)\s*\{([^}]*)\}/.exec(stylesheet)?.[1] ?? "";
+  assert.match(desktop, /display:\s*-webkit-box/);
+  assert.match(desktop, /-webkit-line-clamp:\s*1/);
+  const blocks = mediaBlocks(stylesheet);
+  const stacked = blocks.find(({ rules }) => rules.get(".app-header")?.["flex-direction"] === "column");
+  assert.equal(stacked.rules.get(".account-message")?.["white-space"], "normal");
+  const mobile = stacked.rules.get(".account-message:not(:empty)");
+  assert.equal(mobile?.display, "inline");
+  assert.equal(mobile?.overflow, "visible");
+  assert.equal(mobile?.["-webkit-line-clamp"], "unset");
 });
 
 test("a detail page puts each label above its value where a time no longer fits beside it", async () => {
@@ -1113,6 +1154,22 @@ for (const scrollKey of ["job-payload", "job-error", "job-details"]) {
   });
 }
 
+test("a focused error box hands its focus to the page's crumb once it has nothing to scroll", async (t) => {
+  const id = "66666666-6666-6666-6666-666666666666";
+  let error = "at frame\n".repeat(400);
+  const page = await bootDashboard(t, {
+    tag: "shorter-error-focus-test",
+    path: `/queues/main/jobs/${id}`,
+    fetch: async () => jobBody(id, { status: "running", error }),
+  });
+  page.document.activeElement = page.scroller("job-error");
+  error = "timed out";
+  page.poll();
+  await settle();
+  assert.match(page.markup, /data-scroll-key="job-error">timed out</);
+  assert.equal(page.document.activeElement?.id, "breadcrumb-current", "focus fell to <body>");
+});
+
 for (const [version, suffix] of [["testfp", "?v=testfp"], [null, ""]]) {
   test(`the breadcrumb logo carries the fingerprint the module was loaded with (${version ?? "none"})`, async (t) => {
     const page = await bootDashboard(t, {
@@ -1182,6 +1239,81 @@ test("a repaint deferred for a selection lands as soon as the selection goes", a
   await settle();
   assert.equal(page.paints, 2, "the deferred repaint waited for the next poll");
   assert.match(page.markup, /id="row-worker-worker-1"/);
+});
+
+test("a page returned to before the next one painted is painted again, text selected or not", async (t) => {
+  const id = "77777777-7777-7777-7777-777777777777";
+  const selection = textSelection();
+  const page = await bootDashboard(t, {
+    tag: "selection-return-test",
+    path: `/queues/main/jobs/${id}`,
+    selection,
+    fetch: async (url, { signal } = {}) => (url.endsWith(id) ? jobBody(id) : stalledRead(signal)),
+  });
+  selection.isCollapsed = false;
+  await visit(page, "/queues/main");
+  assert.equal(page.element("action-retry").disabled, true);
+  await visit(page, `/queues/main/jobs/${id}`);
+  assert.equal(page.scroller("page").getAttribute("aria-busy"), null, "the page stayed busy");
+  assert.equal(page.element("action-retry").disabled, false, "Retry stayed off on the page it came back to");
+
+  // An active pointer or scroll gesture on the page being left does not hold back returning to it either.
+  selection.isCollapsed = true;
+  await visit(page, "/queues/main");
+  page.handlers.get("pointerdown")();
+  page.handlers.get("scroll")();
+  await visit(page, `/queues/main/jobs/${id}`);
+  assert.equal(page.scroller("page").getAttribute("aria-busy"), null, "a gesture held back the return paint");
+  assert.equal(page.element("action-retry").disabled, false, "Retry stayed off under an active gesture");
+});
+
+test("text selected before a click into a search box holds back nothing", async (t) => {
+  const selection = textSelection();
+  const requests = [];
+  const page = await bootDashboard(t, {
+    tag: "selection-search-test",
+    path: "/queues/main",
+    selection,
+    fetch: twoPages(requests),
+  });
+  // Firefox still reports the selection then, though it no longer shows it.
+  const selectAndSearch = () => {
+    selection.isCollapsed = false;
+    page.element("job-name-filter").focus();
+  };
+  selectAndSearch();
+  page.poll();
+  await settle();
+  assert.equal(jobListings(requests).length, 2, "a poll waited for a selection nobody sees");
+
+  // It shows it again once the focus moves on, so typing gives it up, and so does Enter.
+  typeName(page, "email");
+  await settle();
+  assert.ok(page.list(), "the suggestions never opened");
+  assert.equal(selection.drops, 1);
+  selectAndSearch();
+  await submitJobName(page);
+  assert.equal(lastListing(requests).searchParams.get("name"), "email");
+  assert.equal(selection.drops, 2);
+});
+
+test("a poll does not wait for text selected before a click into the queue search", async (t) => {
+  const selection = textSelection();
+  let reads = 0;
+  const page = await bootDashboard(t, {
+    tag: "selection-queue-search-test",
+    path: "/",
+    selection,
+    fetch: async () => {
+      reads += 1;
+      return jsonResponse({ queues: [] });
+    },
+  });
+  selection.isCollapsed = false;
+  page.element("queue-name-filter").focus();
+  page.poll();
+  await settle();
+  assert.equal(reads, 2);
 });
 
 test("paging is not held back by a text selection", async (t) => {
@@ -1688,6 +1820,88 @@ test("a server that stops answering is reported once the read runs out of time, 
   assert.equal(page.notice.hidden, true);
 });
 
+test("a server allowed longer for a request gets longer to answer one", async (t) => {
+  const limits = [];
+  t.mock.method(AbortSignal, "timeout", (delay) => {
+    limits.push(delay);
+    return new AbortController().signal;
+  });
+  const id = "44444444-4444-4444-4444-444444444444";
+  const page = await bootDashboard(t, {
+    tag: "raised-request-timeout-test", path: `/queues/main/jobs/${id}`, requestTimeout: 300_000,
+    fetch: async (_url, { method }) => (method === "POST" ? jsonResponse({ retried: false }) : jobBody(id)),
+  });
+  await clickElement(page, page.element("action-retry"), "button[data-action]");
+  await settle();
+  assert.deepEqual(limits.filter((delay) => delay <= 300_000), [], "the page gave up before the server did");
+  assert.equal(limits.length, 3);
+});
+
+test("an answer that stalls after its headers is reported as late, not as unreadable", async (t) => {
+  let expire;
+  t.mock.method(AbortSignal, "timeout", () => {
+    const limit = new AbortController();
+    expire = () => limit.abort(new DOMException("timed out", "TimeoutError"));
+    return limit.signal;
+  });
+  let stalled = false;
+  const page = await bootDashboard(t, {
+    tag: "stalled-body-test",
+    path: "/",
+    fetch: async (_url, { signal }) => (stalled
+      ? { ok: true, json: () => stalledRead(signal) }
+      : jsonResponse({ queues: [] })),
+  });
+  stalled = true;
+  page.poll();
+  await settle();
+  expire();
+  await settle();
+  assert.equal(page.notice.textContent, "Refresh failed: The dashboard server did not answer in time.");
+});
+
+test("a server that takes too long is not taken for a page that was left, whatever the browser calls it", async (t) => {
+  let expire;
+  t.mock.method(AbortSignal, "timeout", () => {
+    const limit = new AbortController();
+    expire = () => limit.abort(new DOMException("timed out", "TimeoutError"));
+    return limit.signal;
+  });
+  const late = "The dashboard server did not answer in time.";
+  const unsure = `${late} Your request may still take effect.`;
+  const refused = "The dashboard server answered with an error (503).";
+  // What stalls, and what the page then says about a refresh and about an action.
+  const stalls = {
+    request: [plainlyStalledRead, late, unsure],
+    answer: [(signal) => {
+      const body = () => plainlyStalledRead(signal);
+      return { ok: true, json: body, text: body };
+    }, late, unsure],
+    refusal: [(signal) => ({ ok: false, status: 503, json: () => plainlyStalledRead(signal) }), refused, refused],
+  };
+  const id = "44444444-4444-4444-4444-444444444444";
+  for (const [name, [stall, refreshed, acted]] of Object.entries(stalls)) {
+    let stalled = false;
+    const page = await bootDashboard(t, {
+      tag: `plain-abort-${name}-test`,
+      path: `/queues/main/jobs/${id}`,
+      fetch: async (_url, { signal }) => (stalled ? stall(signal) : jobBody(id)),
+    });
+    stalled = true;
+    page.poll();
+    await settle();
+    expire();
+    await settle();
+    assert.equal(page.notice.textContent, `Refresh failed: ${refreshed}`);
+
+    void clickElement(page, page.element("action-retry"), "button[data-action]");
+    await settle();
+    expire();
+    await settle();
+    assert.equal(page.actionMessage.querySelector(".action-message-text").textContent, acted);
+  }
+});
+
 test("a body the server could not parse is printed as it came, not as a string", async (t) => {
   const id = "44444444-4444-4444-4444-444444444444";
   const page = await bootDashboard(t, {
@@ -1697,6 +1911,58 @@ test("a body the server could not parse is printed as it came, not as a string",
   });
   assert.match(page.markup, /data-scroll-key="job-payload">\[\[&quot;a&quot;\]\]<\/pre>/);
   assert.match(page.markup, /data-scroll-key="job-result">&quot;text&quot;<\/pre>/);
+});
+
+test("a body and an error the server cut short are printed as they came, and say so", async (t) => {
+  const id = "44444444-4444-4444-4444-444444444444";
+  const page = await bootDashboard(t, {
+    tag: "truncated-body-test",
+    path: `/queues/main/jobs/${id}`,
+    fetch: async () => jobBody(id, {
+      payload: '{"a": "b', payload_truncated: true, error: "at frame", error_truncated: true,
+    }),
+  });
+  const cut = '<span class="truncated">… truncated</span>';
+  assert.ok(page.markup.includes(`data-scroll-key="job-payload">{&quot;a&quot;: &quot;b${cut}</pre>`));
+  assert.ok(page.markup.includes(`data-scroll-key="job-error">at frame${cut}</div>`));
+});
+
+test("a cut body, a suggested name, a cron expression and an error page are text as well", async (t) => {
+  const hostile = `<img src=x onerror=alert(1)>"'&`;
+  const id = "99999999-9999-9999-9999-999999999999";
+  const detail = await bootDashboard(t, {
+    tag: "hostile-cut-test",
+    path: `/queues/main/jobs/${id}`,
+    fetch: async () => jobBody(id, {
+      payload: hostile, payload_truncated: true, result: hostile, result_unparsed: true,
+    }),
+  });
+  assert.match(detail.markup, /… truncated/);
+  assert.doesNotMatch(detail.markup, /<img src=x/);
+
+  const page = await bootDashboard(t, {
+    tag: "hostile-suggestion-test",
+    path: "/queues/main",
+    fetch: async (url) => {
+      if (url.includes("/job-names?")) return jsonResponse({ names: [hostile] });
+      if (url.includes("/workers?")) return jsonResponse({ workers: [] });
+      return jsonResponse({ jobs: queueJobs(1).map((job) => ({ ...job, cron_expr: hostile })) });
+    },
+  });
+  typeName(page, '"img');
+  await settle();
+  assert.ok(page.list(), "the suggestions never opened");
+  assert.doesNotMatch(page.markup, /<img src=x|value=""img/);
+  await clickOn(page, "button[data-kind]", { kind: "cron" });
+  await settle();
+  assert.match(page.markup, /Schedule \(UTC\)/);
+  assert.doesNotMatch(page.markup, /<img src=x/);
+
+  const failed = await bootDashboard(t, {
+    tag: "hostile-error-test", path: "/", fetch: async () => failedResponse(404, hostile),
+  });
+  assert.match(failed.markup, /error-banner/);
+  assert.doesNotMatch(failed.markup, /<img src=x/);
 });
 
 test("a poll that comes due during a slow render is skipped, not queued", async (t) => {
@@ -2399,6 +2665,34 @@ test("a navigation hands focus to the new page's crumb, and says the page's name
   assert.equal(page.announcer.textContent, "Queue main");
 });
 
+for (const failing of [false, true]) {
+  const name = `Back from a retry whose job has not loaded${failing ? ", to a page that fails to refresh," : ""}`;
+  test(`${name} hands the focus Retry lost to the page's crumb`, async (t) => {
+    const [id, nextId] = queueJobs(2).map((job) => job.id);
+    let reads = 0;
+    const page = await bootDashboard(t, {
+      tag: `return-focus-test-${failing}`,
+      path: `/queues/main/jobs/${id}`,
+      fetch: async (url, options = {}) => {
+        if (options.method === "POST") return jsonResponse({ retried: true, job_id: nextId });
+        if (url.endsWith(nextId)) return stalledRead(options.signal);
+        reads += 1;
+        return failing && reads > 1 ? failedResponse(503, "database unavailable") : jobBody(id);
+      },
+    });
+    const retry = page.element("action-retry");
+    retry.focus();
+    await clickElement(page, retry, "button[data-action]");
+    await settle();
+    assert.equal(page.location.pathname, `/queues/main/jobs/${nextId}`);
+    assert.equal(page.document.activeElement, page.document.body);
+    await visit(page, `/queues/main/jobs/${id}`);
+    assert.equal(reads, 2);
+    assert.equal(page.paints, failing ? 1 : 2);
+    assert.equal(page.document.activeElement?.id, "breadcrumb-current", "focus stayed on <body>");
+  });
+}
+
 test("a navigation marks the page it leaves busy and refuses its actions until a page paints", async (t) => {
   const firstId = "eeeeeeee-0000-7000-8000-000000000001";
   const secondId = "eeeeeeee-0000-7000-8000-000000000002";
@@ -2448,8 +2742,11 @@ test("the lists of a page being left take no clicks, and are not read out on the
     },
   });
   typeName(page, "email");
+  await submitJobName(page);
+  typeName(page, "email");
   await settle();
   const option = page.options()[0];
+  page.announcer.textContent = "";
   const { id } = queueJobs(1)[0];
   followLink(page, `/queues/main/jobs/${id}`);
   await settle();
@@ -2458,17 +2755,30 @@ test("the lists of a page being left take no clicks, and are not read out on the
   await clickElement(page, page.element("kind-tab-cron"), "button[data-kind]");
   await clickElement(page, page.element("pager-jobs-next"), "button[data-page]");
   await clickElement(page, option, "button[data-job-name]");
-  // Typing is not held back, which says nothing about the list either.
-  typeName(page, "emai");
-  await settle();
+  // While cached suggestions still exist on the left page, ArrowDown must not reopen them or trigger a render.
+  page.handlers.get("keydown")({
+    target: page.element("job-name-filter"),
+    key: "ArrowDown",
+    preventDefault() {
+      assert.fail("ArrowDown acted on a page being left");
+    },
+  });
+  // Typing is not held back, and Back then lists the jobs without the filter it took away.
+  const filter = page.element("job-name-filter");
+  filter.value = "emai";
+  page.handlers.get("input")({ target: filter });
+  assert.equal(page.timers.size, 0, "typing on a page being left armed a suggestion timer");
+  await submitJobName(page);
   assert.equal(page.element("status-filter-failed").getAttribute("aria-pressed"), "false");
   assert.equal(page.element("kind-tab-cron").getAttribute("aria-pressed"), "false");
-  assert.deepEqual(requests.slice(before).filter((url) => !url.includes("/job-names?")), [], "a read was started over");
+  assert.deepEqual(requests.slice(before), [], "a read was started over");
 
   opened.resolve(jobBody(id));
   await settle();
   assert.match(page.markup, new RegExp(`<h2>Job ${id}</h2>`));
+  const afterJob = requests.length;
   page.runTimers();
+  assert.equal(requests.length, afterJob, "a left page's suggestion timer fired on the destination page");
   assert.doesNotMatch(page.announcer.textContent, /Showing|undefined/);
   await visit(page, "/queues/main");
   const { searchParams } = lastListing(requests);
@@ -2476,12 +2786,46 @@ test("the lists of a page being left take no clicks, and are not read out on the
   assert.equal(searchParams.get("kind"), "job", "Back came to a list the operator had not seen");
 });
 
+test("typing in job search while navigating to another queue does not leak into the destination queue", async (t) => {
+  const other = Promise.withResolvers();
+  const requests = [];
+  const page = await bootDashboard(t, {
+    tag: "cross-queue-search-leak-test",
+    path: "/queues/main",
+    fetch: async (url) => {
+      requests.push(url);
+      if (url.includes("/queues/other/")) {
+        await other.promise;
+        return jsonResponse(url.includes("/workers?") ? { workers: [] } : { jobs: queueJobs(2) });
+      }
+      if (url.includes("/workers?")) return jsonResponse({ workers: [] });
+      return jsonResponse({ jobs: queueJobs(2) });
+    },
+  });
+  page.location.pathname = "/queues/other";
+  page.windowHandlers.get("popstate")();
+  const beforeInput = requests.length;
+  const filter = page.element("job-name-filter");
+  filter.value = "leaked-from-main";
+  page.handlers.get("input")({ target: filter });
+  assert.equal(page.timers.size, 0, "typing on a left queue armed a suggestion timer");
+  other.resolve();
+  await settle();
+  assert.equal(page.element("job-name-filter").value, "", "old queue's typed search leaked into destination queue");
+  const afterOther = requests.length;
+  page.runTimers();
+  assert.equal(requests.length, afterOther, "a left queue's timer fired on the destination queue");
+  assert.equal(requests.slice(beforeInput).filter((url) => url.includes("/job-names?")).length, 0);
+});
+
 test("a search typed into while its page is being left is not read out on the next one", async (t) => {
   const opened = Promise.withResolvers();
+  const requests = [];
   const page = await bootDashboard(t, {
     tag: "left-search-test",
     path: "/",
     fetch: async (url) => {
+      requests.push(url);
       if (url.endsWith("/queues")) return jsonResponse({ queues: [{ name: "main", execution: "idle" }] });
       await opened.promise;
       return jsonResponse(url.includes("/workers?") ? { workers: [] } : { jobs: queueJobs(3) });
@@ -2491,11 +2835,35 @@ test("a search typed into while its page is being left is not read out on the ne
   const search = page.element("queue-name-filter");
   search.value = "ma";
   page.handlers.get("input")({ target: search });
+  assert.equal(page.timers.size, 0, "typing into queue search while leaving armed a debounce timer");
   opened.resolve();
   await settle();
   assert.match(page.markup, /class="page-content queue-page"/);
+  const afterNav = requests.length;
   page.runTimers();
+  assert.equal(requests.length, afterNav, "the left queue search timer triggered an extra fetch on the destination");
   assert.doesNotMatch(page.announcer.textContent, /Queues/);
+
+  // Typing *before* leaving arms the debounce timer; both navigate() and popstate must clear it.
+  for (const leave of [
+    () => followLink(page, "/queues/main"),
+    () => {
+      page.location.pathname = "/queues/main";
+      page.windowHandlers.get("popstate")();
+    },
+  ]) {
+    await visit(page, "/");
+    const homeSearch = page.element("queue-name-filter");
+    homeSearch.value = "main";
+    page.handlers.get("input")({ target: homeSearch });
+    assert.ok(page.timers.size > 0, "queue search did not arm its debounce timer");
+    leave();
+    await settle();
+    assert.match(page.markup, /class="page-content queue-page"/);
+    const beforeTimers = requests.length;
+    page.runTimers();
+    assert.equal(requests.length, beforeTimers, "leaving / did not cancel the armed queue search timer");
+  }
 });
 
 test("timestamps name their zone, and cron schedules say they are UTC", async (t) => {
@@ -2600,11 +2968,14 @@ test("Back to the page being left, when its refresh fails, takes the busy markin
       return failing ? failedResponse(503, "database unavailable") : jobBody(firstId);
     },
   });
+  const link = page.element("breadcrumb-%2Fqueues%2Fmain");
+  link.focus();
   await visit(page, `/queues/main/jobs/${secondId}`);
   assert.equal(page.scroller("page").getAttribute("aria-busy"), "true");
   failing = true;
   await visit(page, `/queues/main/jobs/${firstId}`);
   assert.equal(page.paints, 1, "a failed refresh replaced the page");
+  assert.equal(page.document.activeElement, link, "the failed refresh took the focus");
   assert.equal(page.scroller("page").getAttribute("aria-busy"), null, "the page stayed busy");
   assert.equal(page.element("action-retry").disabled, false, "Retry stayed off on the page it came back to");
   assert.equal(page.notice.hidden, false);
@@ -2714,7 +3085,7 @@ test("an action that gets no answer says so in the end, and holds back no other 
   await clickElement(page, retry(), "button[data-action]");
   assert.deepEqual(posts.map(({ url }) => url), [first, second].map((id) => `/api/queues/main/jobs/${id}/retry`));
 
-  // Behind an application's own server, a retry can wait half a minute each for a connection and for two locks.
+  // Behind an application's own server, a retry's two lock waits and I/O timeout can take up to 70 seconds.
   assert.ok(posts[0].limit.delay > 90_000, "the page gave up before the server did");
   posts[0].limit.expire();
   await unanswered;
@@ -2836,11 +3207,16 @@ test("a page turn, a filter, a switch and a search are read out once they land, 
   typeName(page, "email");
   await submitJobName(page);
   assert.equal(await heard(), "No cron jobs found.");
+  typeName(page, "emai");
+  assert.equal(await heard(), "No cron jobs found.", "typing took the filter away, and nothing said what is listed");
   empty = false;
   page.poll();
   assert.equal(await heard(), "", "a poll that changed the list was read out");
   assert.match(page.markup, /Showing 1-25/);
 
+  await clickElement(page, page.element("status-filter-failed"), "button[data-status]");
+  await visit(page, "/queues/other");
+  assert.equal(await heard(), "Queue other", "its list was read out for a filter on the page before");
   await clickElement(page, page.element("status-filter-failed"), "button[data-status]");
   await visit(page, "/");
   // Focus moves onto the crumb, which reads the new page's name out.
@@ -2912,10 +3288,10 @@ test("a poll that changes only the workers table leaves the jobs section, and th
   }
 });
 
-for (const [list, path, row] of [
-  ["queues", "/", "link-queue-main"],
-  ["workers", "/queues/main", "link-worker-main"],
-  ["jobs", "/queues/main", "link-entry-main"],
+for (const [list, title, path, row] of [
+  ["queues", "Queues", "/", "link-queue-main"],
+  ["workers", "Workers", "/queues/main", "link-worker-main"],
+  ["jobs", "Jobs", "/queues/main", "link-entry-main"],
 ]) {
   test(`a row that a poll takes out of the ${list} table hands its focus to the table`, async (t) => {
     let count = 3;
@@ -2939,10 +3315,14 @@ for (const [list, path, row] of [
       assert.equal(page.element(`${row}-${count}`), undefined, "the row stayed in the listing");
       assert.equal(page.document.activeElement, page.scroller(list), "focus fell to <body> with the row it was on");
     }
+    // Which is all a screen reader then says.
+    assert.match(page.markup, new RegExp(`data-scroll-key="${list}" [^>]*role="region" aria-label="${title}"`));
+    // Navigating away while focus sits on the scroll box still focuses the destination crumb, not the next scroll box.
     count = 1;
-    page.element(`${row}-0`).focus();
     await visit(page, path === "/" ? "/queues/main" : "/queues/other");
     assert.equal(page.document.activeElement?.id, "breadcrumb-current", "nothing named the page navigated to");
+    page.runTimers();
+    assert.equal(page.announcer.textContent, "", "moving focus to the crumb should not also double-announce");
   });
 }
 
@@ -3426,6 +3806,11 @@ test("the attempts shown leave out the claims that were given back", async (t) =
   assert.match(page.markup, /<td class="num">1\/1<\/td>/);
   await visit(page, `/queues/main/jobs/${job.id}`);
   assert.match(page.markup, /<th scope="row">Attempts<\/th><td>1\/1<\/td>/);
+
+  // A deploy under way: this list comes from a replica that does not send them yet.
+  delete interrupted.refunds;
+  await visit(page, "/queues/main");
+  assert.match(page.markup, /<td class="num">13\/13<\/td>/);
 });
 
 test("statistics the server cut short or could not read are not shown as never reported", async (t) => {
@@ -3461,6 +3846,7 @@ test("Log Out ends the session and opens the sign-in page, or says why it could 
   await clickElement(page, logout, "button[data-account-action]");
   assert.deepEqual([page.assigned, logout.disabled], [[], false]);
   assert.equal(page.accountMessage.textContent, "internal server error");
+  assert.equal(page.accountMessage.title, "internal server error");
   answer = jsonResponse({});
   await clickElement(page, logout, "button[data-account-action]");
   assert.deepEqual(posts, ["/admin/api/account/logout", "/admin/api/account/logout"]);
@@ -3510,8 +3896,10 @@ test("the password form reports a mismatch and a refusal, and closes once the pa
   assert.deepEqual([error.textContent, dialog.hasAttribute("open"), form.resets], ["", false, 2]);
   assert.equal(page.document.activeElement, page.element("account-summary"), "the closed dialog left focus on nothing");
   assert.equal(page.accountMessage.textContent, "Password changed.");
+  assert.equal(page.accountMessage.title, "Password changed.");
   page.runTimers();
   assert.equal(page.accountMessage.textContent, "", "the message never went away");
+  assert.equal(page.accountMessage.title, "", "the message tooltip never went away");
 });
 
 test("a queue that could not be read keeps its row and link, beside those of the others", async (t) => {
@@ -3564,4 +3952,103 @@ test("the queue search narrows the overview, back on its first page", async (t) 
   assert.match(page.markup, /Showing 1-3/);
   assert.match(page.markup, /mail-2/);
   assert.doesNotMatch(page.markup, /queue-59/);
+});
+
+for (const [name, requestTimeout] of [
+  ["the server sets no limit", 0],
+  ["the server's limit is short", 1_500],
+  ["the page does not know the server's limit", null],
+]) {
+  test(`a read gets 35 seconds where ${name}`, async (t) => {
+    const limits = [];
+    t.mock.method(AbortSignal, "timeout", (delay) => {
+      limits.push(delay);
+      return new AbortController().signal;
+    });
+    await bootDashboard(t, {
+      tag: `read-limit-${requestTimeout}-test`,
+      path: "/",
+      requestTimeout,
+      fetch: async () => jsonResponse({ queues: [] }),
+    });
+    assert.deepEqual(limits, [35_000]);
+  });
+}
+
+test("a browser without AbortSignal.any still cancels the read of a page being left", async (t) => {
+  const { any } = AbortSignal;
+  AbortSignal.any = undefined;
+  t.after(() => { AbortSignal.any = any; });
+  const page = await bootDashboard(t, {
+    tag: "no-signal-any-test",
+    path: "/",
+    fetch: async (url, { signal }) => {
+      if (url.endsWith("/queues")) return stalledRead(signal);
+      return jsonResponse(url.includes("/workers?") ? { workers: [] } : { jobs: [] });
+    },
+  });
+  await visit(page, "/queues/main");
+  assert.match(page.markup, /class="page-content queue-page"/, "the stalled read held the page back");
+});
+
+test("a retry answered while the next page is still loading opens nothing", async (t) => {
+  const [id, retriedAs] = queueJobs(2).map((job) => job.id);
+  const answer = Promise.withResolvers();
+  const page = await bootDashboard(t, {
+    tag: "leaving-retry-test",
+    path: `/queues/main/jobs/${id}`,
+    fetch: async (url, options = {}) => {
+      if (options.method === "POST") return answer.promise;
+      return url.endsWith("/queues") ? stalledRead(options.signal) : jobBody(id);
+    },
+  });
+  const retried = clickElement(page, page.element("action-retry"), "button[data-action]");
+  await visit(page, "/");
+  answer.resolve(jsonResponse({ retried: true, job_id: retriedAs }));
+  await retried;
+  await settle();
+  assert.equal(page.location.pathname, "/", "the answer took the operator to the new job");
+});
+
+test("a second row clicked while the first one's page is loading opens instead", async (t) => {
+  const jobs = queueJobs(2);
+  const page = await bootDashboard(t, {
+    tag: "second-row-test",
+    path: "/queues/main",
+    fetch: async (url, { signal }) => {
+      if (url.includes("/workers?")) return jsonResponse({ workers: [] });
+      if (url.includes("/jobs?")) return jsonResponse({ jobs });
+      return url.endsWith(jobs[0].id) ? stalledRead(signal) : jobBody(jobs[1].id);
+    },
+  });
+  for (const { id } of jobs) {
+    const row = { dataset: { rowNav: `/queues/main/jobs/${id}` } };
+    row.closest = (selector) => (selector === "tr[data-row-nav]" ? row : null);
+    page.handlers.get("click")({ target: row, button: 0, preventDefault() {} });
+    await settle();
+  }
+  assert.equal(page.location.pathname, `/queues/main/jobs/${jobs[1].id}`);
+  assert.match(page.markup, new RegExp(`<h2>Job ${jobs[1].id}</h2>`));
+});
+
+test("a page turn marks its own table as changing, and no other", async (t) => {
+  const page = await bootDashboard(t, {
+    tag: "page-turn-frame-test",
+    path: "/queues/main",
+    fetch: async (url, { signal }) => {
+      if (url.includes("cursor_")) return stalledRead(signal);
+      if (url.includes("/workers?")) {
+        const next_cursor = { started_at: "2026-01-01T00:00:00Z", id: "worker-1" };
+        return jsonResponse({ workers: [{ id: "worker-1", stats: null }], next_cursor });
+      }
+      const jobs = queueJobs(25);
+      return jsonResponse({ jobs, next_cursor: { enqueued_at: "2026-01-01T00:00:00Z", id: jobs.at(-1).id } });
+    },
+  });
+  void clickElement(page, page.element("pager-workers-next"), "button[data-page]");
+  assert.equal(page.element("pager-workers-next").getAttribute("aria-disabled"), "true");
+  assert.equal(page.workersFrame.getAttribute("aria-busy"), "true", "the workers gave no sign that they were changing");
+  assert.equal(page.jobsFrame.getAttribute("aria-busy"), null, "a page of workers dimmed the jobs");
+  void clickElement(page, page.element("pager-jobs-next"), "button[data-page]");
+  assert.equal(page.jobsFrame.getAttribute("aria-busy"), "true", "the jobs gave no sign that they were changing");
 });

@@ -141,7 +141,8 @@ transactions.
 
 If a table of your own references `pgqueue.jobs`, declare the foreign key `ON DELETE CASCADE` or `ON DELETE SET NULL`.
 Otherwise, PostgreSQL refuses to delete a referenced job once its retention ends, and the queue's other expired jobs
-stay with it.
+stay with it. Also give the referencing column an index, because PostgreSQL searches your table for every job it
+deletes.
 
 ## Cron Jobs
 

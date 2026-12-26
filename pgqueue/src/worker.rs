@@ -25,7 +25,7 @@ use crate::dashboard::{
 };
 use crate::database::{
     Database, DatabaseAbortClaim, DatabaseCronAuthority, DatabaseCronScheduleResult, DatabaseFinishBatchItem,
-    FinalizeMode, LeaseConnection, LeaseIntake, WriteDeadline, leaves_in_doubt,
+    DatabaseRefund, FinalizeMode, LeaseConnection, LeaseIntake, WriteDeadline, leaves_in_doubt,
 };
 use crate::job::{
     CronDefinition, CronOptions, JobBuilder, JobContext, JobCronEntry, JobDefinition, JobError, JobErrorKind, JobRow,
@@ -39,9 +39,9 @@ use crate::{Error, trace};
 const WORKER_INFO_TTL_MULTIPLIER: u32 = 3;
 const HARD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(1);
-// A sweep loop stopped mid-shutdown finishes its pass and releases its leadership inside the timer step's
-// `SHUTDOWN_STEP_TIMEOUT`, a fifth of which goes to the pass, so the release's bounds have to fit in the rest; see
-// `sweeper::RELEASE_UNLOCK_TIMEOUT`.
+// The sweep loop of a worker that is stopped finishes its pass and releases its leadership. With no job to wait for, it
+// has only the timer step's `SHUTDOWN_STEP_TIMEOUT` for both. A fifth of that goes to the pass, so the release's bounds
+// have to fit in the rest; see `sweeper::RELEASE_UNLOCK_TIMEOUT`.
 const _: () = assert!(
     crate::sweeper::RELEASE_UNLOCK_TIMEOUT.as_millis() + crate::sweeper::RELEASE_CLOSE_TIMEOUT.as_millis()
         < SHUTDOWN_STEP_TIMEOUT.as_millis() * 4 / 5
@@ -54,7 +54,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const LOST_CLAIMS_TIMEOUT: Duration = Duration::from_secs(60);
 const LOST_CLAIMS_ERROR: &str = "jobs claimed on a lost connection could not be returned to the queue";
 
-/// Test-only overrides for the worker's shutdown bounds and [`RETRY_INTERVAL`].
+/// Test-only overrides for the worker's shutdown bounds and `RETRY_INTERVAL`.
 #[cfg(feature = "_test")]
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerShutdownTimeouts {
@@ -95,7 +95,8 @@ const _: () = assert!(
 );
 /// How long one of a shutdown's writes may take: a refund shared by many attempts, a buffered row requeued or finished
 /// on its own, or the last try [`finalize`] keeps time for in the force window. Under [`HARD_SHUTDOWN_TIMEOUT`], so
-/// that a locked buffered row goes to the back before `retire_fetcher` aborts the drain.
+/// that a locked buffered row goes to the back before `retire_fetcher` aborts the drain. What goes through
+/// [`with_db_deadline_or_stop`] has this long as well once the worker is stopped.
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const _: () = assert!(SHUTDOWN_WRITE_TIMEOUT.as_millis() < FORCE_SHUTDOWN_FINALIZE_TIMEOUT.as_millis());
 /// The most rows a shutdown requeues in one statement, small enough that each fits [`SHUTDOWN_WRITE_TIMEOUT`] on a
@@ -168,6 +169,19 @@ async fn with_db_deadline_at<T>(
     }
 }
 
+/// [`with_db_deadline`] for an operation that can hold a connection of the pool when the worker is stopped. Once
+/// `stop_intake` is cancelled, it has [`WorkerInner::shutdown_write_timeout`] left: unanswered for a minute, it could
+/// keep the last outcomes from getting a connection until the worker was gone.
+async fn with_db_deadline_or_stop<T>(
+    inner: &WorkerInner,
+    stop_intake: &CancellationToken,
+    operation: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    finish_under_way(stop_intake.cancelled(), inner.shutdown_write_timeout(), with_db_deadline(operation))
+        .await
+        .unwrap_or(Err(Error::WorkerTask(DB_OPERATION_DEADLINE_EXCEEDED)))
+}
+
 /// What a worker reports for a database operation it abandoned at its deadline — or, for a write run under a
 /// [`WriteDeadline`], one whose lock wait the server ended there.
 const DB_OPERATION_DEADLINE_EXCEEDED: &str = "worker database operation exceeded its deadline";
@@ -189,15 +203,12 @@ const HEARTBEAT_DEADLINE_FLOOR: Duration = Duration::from_secs(5);
 /// gone.
 ///
 /// The heartbeat can keep to that bound because it renews on a connection of its own, outside the queue's pool (see
-/// `Database::renew_worker_lease`); the pool had two ways to hold one past it. Its queue: an acquire waits its turn
-/// under the pool's 30s `acquire_timeout`, so a deadline counted from before the pool handed a connection over
-/// abandoned heartbeats that were merely queued, and the pool is fair, so each retry went to the back of the queue
-/// again and no heartbeat landed. And its ping: an idle connection is tested before it is handed out, and in a pool the
-/// application made, nothing but that same 30s bounds the test. So a connection that went dead while idle — how a
-/// failover, a partition or a NAT entry dropped for idleness usually leaves one — held a heartbeat for the whole
-/// default lease. A connection of its own has neither: a dead one costs a heartbeat its deadline, and the retry opens
-/// another. Only a heartbeat that cannot open one goes through the pool, where it waits its turn as before but takes an
-/// idle connection without the test.
+/// `Database::renew_worker_lease`). In the pool an acquire waits its turn under the 30s `acquire_timeout`, so a
+/// deadline counted from before the pool handed a connection over abandoned heartbeats that were merely queued, and
+/// the pool is fair, so each retry went to the back of the queue again and no heartbeat landed. A connection of its own
+/// that goes dead — how a failover, a partition or a NAT entry dropped for idleness usually leaves one — costs a
+/// heartbeat its deadline, and the retry opens another. Only a heartbeat that cannot open one goes through the pool,
+/// where it waits its turn as before.
 ///
 /// The floor keeps a short interval — tests run them in milliseconds — from abandoning writes that are merely slow:
 /// below it a lease is shorter than an ordinary latency spike, and abandoning would turn a late heartbeat into a
@@ -903,13 +914,14 @@ impl WorkerBuilder {
     /// `running` for recovery. Each fails the run rather than reporting a
     /// drain.
     ///
-    /// Two waits can outlast the budget before they fail the run. If another
+    /// Three waits can outlast the budget before they fail the run. If another
     /// transaction holds the schedule or the dedupe key of a cron locked, the
     /// burst publishes its other crons, and then waits for a minute, or for the
     /// budget if that is longer. Jobs this worker claimed on a connection that
     /// was lost before the claim was acknowledged have to return to the queue
     /// first, and once there is nothing else to do, the burst waits up to a
-    /// minute for them.
+    /// minute for them. And if the database stops answering without closing its
+    /// connections, the run fails a minute or two after the budget has run out.
     ///
     /// Two lease states are deliberately *not* failures: a cron
     /// superseded by a higher revision is skipped exactly as the continuous
@@ -1567,10 +1579,10 @@ async fn run_finish_batch_flusher(inner: Arc<WorkerInner>, id: u64) {
                     let _ = reply.send(outcome);
                 }
             }
-            // Any database error rolls back the entire batch statement. Falling back to single-row
-            // guarded finalization lets healthy siblings commit while the offending row surfaces
-            // its exact typed SQLSTATE error.
-            Ok(Err(Error::Db(sqlx::Error::Database(_)))) => {
+            // A database error that refuses the batch rolls back the entire statement. Falling back to
+            // single-row guarded finalization lets healthy siblings commit while the offending row
+            // surfaces its exact typed SQLSTATE error.
+            Ok(Err(error @ Error::Db(sqlx::Error::Database(_)))) if !leaves_in_doubt(&error) => {
                 for reply in replies {
                     let _ = reply.send(BatchFinishOutcome::Fallback);
                 }
@@ -1670,30 +1682,13 @@ async fn finish_worker_validated(
 
 /// The refund of an attempt a shutdown ended, on its way to [`send_refunds`].
 struct PendingRefund {
-    id: Uuid,
-    attempts: i32,
-    error: String,
-    /// Whether a batch requeued the attempt.
+    refund: DatabaseRefund,
+    /// Whether a batch requeued the attempt. Dropped if nobody knows, because the batch's own reply was lost.
     reply: oneshot::Sender<bool>,
 }
 
-/// Gives back an attempt this worker's shutdown ended, with a refund; `false` once the row is no longer the attempt's
-/// to give back.
-async fn requeue_shutdown(inner: &WorkerInner, job: &JobRow, error: &str, bound: FinalizeMode) -> Result<bool, Error> {
-    let (reply, requeued) = oneshot::channel();
-    let _ = inner.refunds.send(PendingRefund { id: job.id, attempts: job.attempts, error: error.to_owned(), reply });
-    if let Ok(true) = requeued.await {
-        // Not by the batch, as in `finish_worker_validated`.
-        inner.database.count_outcome(JobStatus::Queued);
-        return Ok(true);
-    }
-    // Left out of the batch: locked, refused by its guards, in one that failed, or requeued by one that lost its reply.
-    // Its own write tells which.
-    inner.database.requeue_shutdown(job, error, bound.doubted()).await
-}
-
-/// Sends the refunds [`requeue_shutdown`] asks for, those waiting at one time in one statement. Each in a transaction
-/// of its own, hundreds of attempts behind a small pool a few milliseconds from PostgreSQL outlasted
+/// Sends the refunds [`FinalizeWrites::refund`] asks for, those waiting at one time in one statement. Each in a
+/// transaction of its own, hundreds of attempts behind a small pool a few milliseconds from PostgreSQL outlasted
 /// [`FORCE_SHUTDOWN_FINALIZE_TIMEOUT`], and the sweeper later aborted those left `running` with no attempt to spare.
 ///
 /// A task of the worker's own, so that no attempt that runs out of time takes the others' refunds with it. It ends once
@@ -1711,16 +1706,20 @@ async fn send_refunds(
         if batch.is_empty() {
             continue;
         }
-        let refunds = batch.iter().map(|refund| (refund.id, refund.attempts, &*refund.error)).collect::<Vec<_>>();
-        let requeued = requeue_together(&inner, &refunds, &mut own).await;
-        for refund in batch.drain(..) {
-            let _ = refund.reply.send(requeued.contains(&(refund.id, refund.attempts)));
+        let (mut refunds, replies): (Vec<_>, Vec<_>) =
+            batch.drain(..).map(|pending| (pending.refund, pending.reply)).unzip();
+        let requeued = requeue_together(&inner, &mut refunds, &mut own).await;
+        for (refund, reply) in refunds.iter().zip(replies) {
+            let requeued = requeued.contains(&(refund.id, refund.attempts));
+            if requeued || !refund.in_doubt {
+                let _ = reply.send(requeued);
+            }
         }
     }
 }
 
-/// Sends one batch of refunds, each an attempt's job id, number and error, and returns the attempts requeued, for the
-/// caller to count: none if it failed.
+/// Sends one batch of refunds and returns the attempts requeued, for the caller to count: none if it failed. A send
+/// that lost its reply leaves the refunds in doubt.
 ///
 /// One that failed, most likely with its connection, is sent again on a connection opened for it: the time left would
 /// not fit hundreds of refunds sent one at a time, and after a failover, say, every idle connection of the pool may be
@@ -1729,7 +1728,7 @@ async fn send_refunds(
 /// could be opened for: the pool's next connection may work, and is all that sending the refunds one by one would have.
 async fn requeue_together(
     inner: &WorkerInner,
-    refunds: &[(Uuid, i32, &str)],
+    refunds: &mut [DatabaseRefund],
     own: &mut Option<sqlx::PgConnection>,
 ) -> HashSet<(Uuid, i32)> {
     for open in [false, true, false] {
@@ -1740,14 +1739,17 @@ async fn requeue_together(
             connection = inner.database.open_connection(connect_timeout).await.ok();
         }
         let deadline = tokio::time::Instant::now() + inner.shutdown_write_timeout();
-        let mode = shutdown_write(inner, deadline, 1);
-        let requeued = inner.database.requeue_shutdown_batch(refunds, inner.id, mode, connection.as_mut());
+        let bound = shutdown_write(inner, deadline, 1, false);
+        let requeued = inner.database.requeue_shutdown_batch(refunds, inner.id, bound, connection.as_mut());
         match with_db_deadline_at(deadline, requeued).await {
             Ok(requeued) => {
                 *own = connection;
                 return requeued;
             }
             Err(error) => {
+                for refund in &mut *refunds {
+                    refund.in_doubt |= leaves_in_doubt(&error);
+                }
                 tracing::warn!(%error, jobs = refunds.len(), "failed to requeue jobs together during shutdown");
                 if open && !matches!(error, Error::Db(sqlx::Error::Database(_))) {
                     break;
@@ -1868,7 +1870,7 @@ impl Worker {
             //
             // Every cron therefore starts out unreconciled, and reconciliation takes each one it settles off the list,
             // so an entry the budget cuts off stays queued for the retries the burst scheduler runs under its own
-            // budget, and fails the run with if they cannot settle. Left off the list, it was scheduled as though
+            // budget, and fails the run if they cannot settle it. Left off the list, it was scheduled as though
             // settled, against a stored row it had never upgraded: a pending revision bump read as a definition
             // conflict and disabled the cron, while `run_until` still returned `Ok`.
             cron_state.unreconciled.extend(inner.crons.iter().map(|entry| entry.dedupe_key.clone()));
@@ -1904,8 +1906,8 @@ impl Worker {
             }
         }
         // Held to a heartbeat's deadline, like every renewal after it: one that fails is retried at once, by the
-        // heartbeat loop's first tick, and a write stalled on a pooled connection that will never answer — which the
-        // pool hands it untested (see `Database::write_worker_lease_within`) — only held up everything after it.
+        // heartbeat loop's first tick, and a write stalled on a connection that went silent only held up everything
+        // after it.
         let interval = inner.timers.worker_info;
         let startup = write_worker_info_within(&inner, worker_info_ttl(interval), heartbeat_deadline(interval));
         if before_shutdown(&shutdown, &dropped, startup).await.is_none() {
@@ -1967,13 +1969,15 @@ impl Worker {
             "notification health loop"
         });
         let timer_inner = inner.clone();
+        let abort_stop_intake = stop_intake.clone();
         let abort_token = timer_token.clone();
         timer_tasks.spawn(async move {
-            abort_loop(timer_inner, abort_token).await;
+            abort_loop(timer_inner, abort_stop_intake, abort_token).await;
             "abort loop"
         });
         let timer_inner = inner.clone();
-        let sweep_token = timer_token.clone();
+        // A worker that is stopped leaves the sweeping to others, and the pool to the outcomes of its last jobs.
+        let sweep_token = stop_intake.clone();
         timer_tasks.spawn(async move {
             sweep_loop(timer_inner, sweep_token).await;
             "sweep loop"
@@ -1987,6 +1991,7 @@ impl Worker {
         if !inner.burst && !inner.crons.is_empty() {
             let timer_inner = inner.clone();
             let schedule_token = timer_token.clone();
+            cron_state.stop_intake = stop_intake.clone();
             timer_tasks.spawn(async move {
                 schedule_loop(timer_inner, schedule_token, cron_holder_warned, cron_state, period).await;
                 "schedule loop"
@@ -2034,10 +2039,9 @@ impl Worker {
             }
             outcome = &mut fetcher_exit => {
                 fetcher_stopped = true;
-                // The fetcher only ever names a reason for a burst it ended
-                // because it could not reach the database or maintain its
-                // lease; every other exit leaves this `None` and the join
-                // below supplies the error.
+                // The fetcher only ever names a reason for a burst it ended,
+                // see `fetch_loop`; every other exit leaves this `None` and the
+                // join below supplies the error.
                 outcome.ok().flatten()
             }
             error = wait_for_background_exit(&mut timer_tasks) => {
@@ -2252,7 +2256,7 @@ impl WorkerShutdown {
         }
     }
 
-    /// Stops the abort, sweep, schedule, and heartbeat loops.
+    /// Stops the timer loops and waits for them. The sweep loop was already told to stop with the intake.
     async fn stop_timers(&mut self, inner: &Arc<WorkerInner>, run_error: &mut Option<Error>) {
         self.timer_token.cancel();
         if tokio::time::timeout(
@@ -2393,7 +2397,8 @@ async fn before_shutdown<T>(
 /// Runs `work` to its end, or for at most `limit` more once `stop` resolves. `None` means that it was cut off.
 ///
 /// Cut off at once, a commit under way left nobody to log what it published or recovered, and alerts wait for those
-/// lines.
+/// lines. One on a connection that has gone silent still goes unlogged, because a stopping worker has no time to find
+/// out what became of it.
 async fn finish_under_way<T>(
     stop: impl Future<Output = ()>,
     limit: Duration,
@@ -3130,6 +3135,251 @@ mod worker_intake_tests {
     }
     impl JobDefinition for NoopJob {}
 
+    /// A worker with a due cron for each of `keys`, and what it remembers of having reconciled them.
+    async fn with_due_crons(
+        pool: &sqlx::PgPool,
+        keys: &[String],
+        pass_timeout: Duration,
+    ) -> (Worker, CronSchedulingState) {
+        // Two connections, so that it publishes one cron at a time.
+        let own = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_lazy_with(pool.connect_options().as_ref().clone());
+        let queue = Queue::builder("postgres://unused").pool(own).connect().await.unwrap();
+        let options = crate::CronOptions { revision: 1, misfire: crate::CronMisfirePolicy::FireOnce };
+        let mut worker =
+            Worker::builder(queue).with_cron_pass_timeout(pass_timeout).dequeue_timeout(Duration::from_secs(1));
+        for key in keys {
+            let job = JobBuilder::<NoopJob>::new(()).dedupe_key(key);
+            worker = worker.schedule_cron_with_options("0 0 1 1 *", job, options);
+        }
+        let worker = worker.build().unwrap();
+        let mut state =
+            CronSchedulingState { unreconciled: keys.iter().cloned().collect(), ..CronSchedulingState::default() };
+        reconcile_all_crons(&worker.inner, &mut state, Duration::from_secs(1)).await;
+        assert!(state.unreconciled.is_empty());
+        sqlx::query("UPDATE pgqueue.cron_schedules SET next_run_at = now()").execute(pool).await.unwrap();
+        (worker, state)
+    }
+
+    /// Has PostgreSQL run `statements` before each publication.
+    async fn before_publications(pool: &sqlx::PgPool, statements: &str) {
+        let trigger = format!(
+            "CREATE FUNCTION before_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {statements} RETURN NEW; END $$;
+             CREATE TRIGGER before_publication BEFORE INSERT ON pgqueue.jobs
+             FOR EACH ROW EXECUTE FUNCTION before_publication()"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(trigger)).execute(pool).await.unwrap();
+    }
+
+    /// Runs the scheduling of a burst that has to give up. Returns why it did, and what it published.
+    async fn failed_burst(worker: &Worker, state: &mut CronSchedulingState) -> (&'static str, Vec<String>) {
+        let mut warned = HashSet::new();
+        let burst = schedule_burst_crons(&worker.inner, &mut warned, state);
+        let result = tokio::time::timeout(Duration::from_secs(60), burst).await.expect("the burst did not end");
+        let Err(Error::WorkerTask(reason)) = result else { panic!("it published every cron: {result:?}") };
+        let published = sqlx::query_scalar::<_, String>("SELECT dedupe_key FROM pgqueue.jobs")
+            .fetch_all(worker.inner.database.pool())
+            .await;
+        (reason, published.unwrap())
+    }
+
+    /// Enough locked crons to fill each pass of a burst, and a free one. Returns the transaction that holds the locks.
+    async fn with_locked_crons(
+        pool: &sqlx::PgPool,
+    ) -> (Worker, CronSchedulingState, sqlx::Transaction<'static, sqlx::Postgres>) {
+        let keys = (0..40).map(|index| format!("held-{index}")).chain(["free".into()]).collect::<Vec<_>>();
+        let (worker, state) = with_due_crons(pool, &keys, Duration::from_secs(3)).await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM pgqueue.cron_schedules WHERE dedupe_key <> 'free' FOR UPDATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        (worker, state, holder)
+    }
+
+    /// Locked crons do not keep a burst from one that has to be reconciled first.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_locked_crons_leave_a_burst_time_to_reconcile_another(pool: sqlx::PgPool) {
+        let (worker, mut state, _holder) = with_locked_crons(&pool).await;
+        // As a connection that was lost during its publication leaves it.
+        state.unreconciled.insert("free".into());
+        let (reason, published) = failed_burst(&worker, &mut state).await;
+        assert!(reason.contains("locks"), "{reason}");
+        assert_eq!(state.contended.len(), 40, "a locked cron was never tried");
+        assert_eq!(published, ["free"]);
+    }
+
+    /// Nor do they use up the `dequeue_timeout` in which a burst repeats a cron that failed. A pass that they fill
+    /// takes longer than that.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_burst_repeats_a_cron_that_failed_in_a_pass_full_of_locked_ones(pool: sqlx::PgPool) {
+        let (worker, mut state, _holder) = with_locked_crons(&pool).await;
+        // As earlier passes leave the others, so that this one comes first and their locks are no progress.
+        state.contended = (0..40).map(|index| (format!("held-{index}"), 1)).collect();
+        state.ever_contended = (0..40).map(|index| (format!("held-{index}"), false)).collect();
+        sqlx::query("CREATE SEQUENCE publications").execute(&pool).await.unwrap();
+        let refuse_first = "IF nextval('publications') = 1 THEN RAISE EXCEPTION 'refused'; END IF;";
+        before_publications(&pool, refuse_first).await;
+        let (reason, published) = failed_burst(&worker, &mut state).await;
+        assert!(reason.contains("locks"), "{reason}");
+        assert_eq!(published, ["free"]);
+    }
+
+    /// A cron that fails is reconciled before its next try. That passed for the end of its trouble, so one that always
+    /// failed got a new `dequeue_timeout` each time, and the burst never ended.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_burst_gives_up_on_a_cron_that_keeps_failing(pool: sqlx::PgPool) {
+        let (worker, mut state) = with_due_crons(&pool, &["slow".into()], Duration::from_secs(3)).await;
+        // So slowly that no time is left to reconcile it in the same pass.
+        before_publications(&pool, "PERFORM pg_sleep(2.6); RAISE EXCEPTION 'refused';").await;
+        let (reason, _) = failed_burst(&worker, &mut state).await;
+        assert!(reason.contains("failed"), "{reason}");
+    }
+
+    /// Nor may it count as progress in a pass in which others fail. Progress lets a burst go on whatever its budget,
+    /// and two that failed in turn would have kept it going for good.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_failing_pass_makes_no_progress_by_reconciling_a_failed_cron(pool: sqlx::PgPool) {
+        let (worker, mut state) = with_due_crons(&pool, &["old".into(), "new".into()], Duration::from_secs(60)).await;
+        let through = worker.inner.database.now().await.unwrap();
+        let pass = async |state: &mut CronSchedulingState| {
+            let mut warned = HashSet::new();
+            let outcome = run_cron_pass(&worker.inner, &mut warned, state, Some(through), Duration::from_secs(1)).await;
+            assert!(!outcome.unfinished && state.unreconciled.is_empty());
+            (outcome.failing, outcome.advance_again)
+        };
+        before_publications(&pool, "RAISE EXCEPTION 'refused';").await;
+        state.unreconciled.insert("old".into());
+        assert_eq!(pass(&mut state).await, (true, true), "a cron that was reconciled for the first time has its turn");
+        state.unreconciled.insert("old".into());
+        state.unpublished = HashSet::from(["old".into()]);
+        assert_eq!(pass(&mut state).await, (true, false));
+
+        // One that is published, by whichever worker, is out of trouble.
+        assert_eq!(state.unpublished.len(), 2);
+        sqlx::query("DROP TRIGGER before_publication ON pgqueue.jobs").execute(&pool).await.unwrap();
+        assert_eq!(pass(&mut state).await, (false, true));
+        assert!(state.unpublished.is_empty());
+        state.unpublished.insert("old".into());
+        assert_eq!(pass(&mut state).await, (false, false));
+        assert!(state.unpublished.is_empty());
+    }
+
+    /// A burst that has recovered from one failure gets the whole `dequeue_timeout` for the next. It used to run from
+    /// the start of the burst.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_burst_gets_a_new_dequeue_timeout_once_it_has_recovered(pool: sqlx::PgPool) {
+        let keys = ["early".into(), "late".into()];
+        let (worker, mut state) = with_due_crons(&pool, &keys, Duration::from_secs(60)).await;
+        sqlx::raw_sql("CREATE SEQUENCE early; CREATE SEQUENCE late").execute(&pool).await.unwrap();
+        // "early" fails at first. A second later it is published, and "late", which was locked so far, fails.
+        let trouble = "CASE NEW.dedupe_key || nextval(NEW.dedupe_key::regclass)
+                           WHEN 'early1', 'late3' THEN RAISE EXCEPTION 'refused';
+                           WHEN 'late1', 'late2' THEN RAISE lock_not_available;
+                           ELSE NULL;
+                       END CASE;";
+        before_publications(&pool, trouble).await;
+        schedule_burst_crons(&worker.inner, &mut HashSet::new(), &mut state).await.unwrap();
+        let published = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs").fetch_one(&pool).await;
+        assert_eq!(published.unwrap(), 2);
+    }
+
+    /// So does one whose cron fails, waits for a lock as it is reconciled, and fails again. The wait used to count too.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_burst_gets_a_new_dequeue_timeout_after_a_wait_for_a_lock(pool: sqlx::PgPool) {
+        let (worker, mut state) = with_due_crons(&pool, &["refused".into()], Duration::from_secs(60)).await;
+        before_publications(&pool, "IF nextval('publications') < 3 THEN RAISE EXCEPTION 'refused'; END IF;").await;
+        // Two reconciliations find the lock, a second apart.
+        let locks = "CREATE SEQUENCE publications; CREATE SEQUENCE reconciliations;
+                     CREATE FUNCTION before_reconciliation() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN IF nextval('reconciliations') < 3 THEN RAISE lock_not_available; END IF; RETURN NEW; END $$;
+                     CREATE TRIGGER before_reconciliation BEFORE INSERT ON pgqueue.cron_schedules
+                     FOR EACH ROW EXECUTE FUNCTION before_reconciliation()";
+        sqlx::raw_sql(locks).execute(&pool).await.unwrap();
+        schedule_burst_crons(&worker.inner, &mut HashSet::new(), &mut state).await.unwrap();
+        let published = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs").fetch_one(&pool).await;
+        assert_eq!(published.unwrap(), 1);
+    }
+
+    /// However small its budget, a burst that one cron fails still tries another that it has only just reconciled.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_failing_burst_still_publishes_a_cron_it_has_just_reconciled(pool: sqlx::PgPool) {
+        let keys = ["refused".into(), "reconciled".into()];
+        let (mut worker, mut state) = with_due_crons(&pool, &keys, Duration::from_secs(60)).await;
+        Arc::get_mut(&mut worker.inner).unwrap().dequeue_timeout = Some(Duration::from_nanos(1));
+        // As a start-up that met a lock leaves it.
+        state.unreconciled.insert("reconciled".into());
+        before_publications(&pool, "IF NEW.dedupe_key = 'refused' THEN RAISE EXCEPTION 'refused'; END IF;").await;
+        let (reason, published) = failed_burst(&worker, &mut state).await;
+        assert!(reason.contains("failed"), "{reason}");
+        assert_eq!(published, ["reconciled"]);
+    }
+
+    /// Locks are progress of a pass that leaves crons out, because the next one reaches others. Crons that meet a lock
+    /// and fail in turn would offer new ones forever, so only the first that each meets counts, in either step.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_only_the_first_lock_of_a_cron_is_progress_of_a_burst(pool: sqlx::PgPool) {
+        const CRONS: usize = 30;
+        let keys = (0..CRONS).map(|index| format!("cron-{index}")).collect::<Vec<_>>();
+        // The waits for these locks fill more than a pass.
+        let (worker, mut state) = with_due_crons(&pool, &keys, Duration::from_millis(1500)).await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM pgqueue.cron_schedules FOR UPDATE").execute(&mut *holder).await.unwrap();
+        let through = worker.inner.database.now().await.unwrap();
+        let makes_progress = async |state: &mut CronSchedulingState| {
+            let mut warned = HashSet::new();
+            for _ in 0..10 {
+                let met = state.contended.clone();
+                let pass = run_cron_pass(&worker.inner, &mut warned, state, Some(through), Duration::from_secs(1));
+                let outcome = pass.await;
+                assert!(outcome.unfinished);
+                // One that a slow machine cut off, or left no time for any cron, says nothing about locks.
+                if !outcome.failing && state.contended != met {
+                    return outcome.advance_again;
+                }
+            }
+            panic!("no pass met a lock");
+        };
+        for (step, unreconciled) in [("publishing", Vec::new()), ("reconciling", keys)] {
+            state.unreconciled.extend(unreconciled);
+            let all = state.ever_contended.len() + CRONS;
+            while state.ever_contended.len() < all {
+                assert!(makes_progress(&mut state).await, "{step}: the crons left out were not tried at once");
+            }
+            // As their failures since then leave them.
+            state.contended.clear();
+            assert!(!makes_progress(&mut state).await, "{step}: locks met before were taken for progress");
+        }
+    }
+
+    /// A pass can spend nearly all its time on finding out which crons are due. It then tries none of them, which is no
+    /// failure of theirs, but a burst that ended there would leave them unpublished and say that all went well.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_a_burst_goes_on_after_a_pass_with_no_time_for_any_cron(pool: sqlx::PgPool) {
+        let (worker, mut state) = with_due_crons(&pool, &["late".into()], WORKER_DB_OPERATION_TIMEOUT).await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE pgqueue.cron_schedules IN ACCESS EXCLUSIVE MODE").execute(&mut *holder).await.unwrap();
+        let mut warned = HashSet::new();
+        let burst = schedule_burst_crons(&worker.inner, &mut warned, &mut state);
+        let use_up_the_pass = async {
+            let is_waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                              WHERE datname = current_database() AND wait_event_type = 'Lock')";
+            while !sqlx::query_scalar::<_, bool>(is_waiting).fetch_one(&pool).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(worker.inner.cron_pass_timeout * 9 / 10).await;
+            tokio::time::resume();
+            holder.rollback().await.unwrap();
+        };
+        let (scheduled, ()) = tokio::join!(burst, use_up_the_pass);
+        scheduled.unwrap();
+        let published = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pgqueue.jobs").fetch_one(&pool).await;
+        assert_eq!(published.unwrap(), 1, "the burst ended without its cron");
+    }
+
     /// Told to end, stopped, or late, a pass starts no other cron, and still settles those under way.
     #[sqlx::test(migrations = "./migrations")]
     async fn test_crons_run_several_at_once_in_a_random_order_until_the_pass_ends(pool: sqlx::PgPool) {
@@ -3144,7 +3394,8 @@ mod worker_intake_tests {
             worker = worker.schedule_cron("0 0 1 1 *", job);
         }
         let worker = worker.build().unwrap();
-        let last_start = std::cell::Cell::new(None);
+        let contended = HashMap::from(["cron-0", "cron-1"].map(|key| (key.to_owned(), 1)));
+        let pass_ends = std::cell::Cell::new(None);
         let run = async |stopping: &CancellationToken, settle: &dyn Fn() -> ControlFlow<()>| {
             let started = std::cell::RefCell::new(Vec::new());
             let mut settled = 0;
@@ -3152,8 +3403,8 @@ mod worker_intake_tests {
                 started.borrow_mut().push(entry.dedupe_key.clone());
                 tokio::task::yield_now()
             };
-            let crons = worker.inner.crons.iter().collect();
-            let left = run_crons(&worker.inner, stopping, last_start.get(), crons, start, |_, ()| {
+            let crons = in_turn(worker.inner.crons.iter().collect(), &contended);
+            let left = run_crons(&worker.inner, stopping, pass_ends.get(), crons, start, |_, ()| {
                 settled += 1;
                 settle()
             })
@@ -3166,18 +3417,22 @@ mod worker_intake_tests {
         assert_eq!((first.iter().collect::<HashSet<_>>().len(), settled, left), (CRONS, CRONS, 0));
         let (second, ..) = run(&stopping, &|| ControlFlow::Continue(())).await;
         assert_ne!(first, second, "the same crons are always the last");
+        for started in [first, second] {
+            assert!(started[CRONS - 2..].iter().all(|key| contended.contains_key(key)), "{started:?}");
+        }
 
         let (started, settled, _) = run(&stopping, &|| ControlFlow::Break(())).await;
         assert_eq!((started.len(), settled), (4, 4));
 
-        last_start.set(Some(tokio::time::Instant::now() + Duration::from_millis(200)));
+        let last_sixth = worker.inner.cron_pass_timeout / 6;
+        pass_ends.set(Some(tokio::time::Instant::now() + last_sixth + Duration::from_millis(200)));
         let wait_out = || {
             std::thread::sleep(Duration::from_millis(300));
             ControlFlow::Continue(())
         };
         let (started, settled, left) = run(&stopping, &wait_out).await;
         assert_eq!((started.len(), settled, left), (4, 4, CRONS - 4));
-        last_start.set(None);
+        pass_ends.set(None);
         let stop = || {
             stopping.cancel();
             ControlFlow::Continue(())
@@ -3240,15 +3495,16 @@ mod worker_intake_tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let reason = OnceLock::from(WorkerAbortReason::Swept);
             assert!(queue.abort_job(claimed.id, "operator said stop").await.unwrap());
+            let mut writes =
+                FinalizeWrites { bound: FinalizeMode::First { hurried: false }, unanswered: &mut HashSet::new() };
             try_finalize(
                 &worker.inner,
                 &claimed,
                 &WorkerAttemptResult::Cancelled,
-                &reason,
-                &CancellationToken::new(),
-                FinalizeMode::First { hurried: false },
+                Some(&WorkerAbortReason::Swept),
+                false,
+                &mut writes,
             )
             .await
             .unwrap();
@@ -3381,7 +3637,8 @@ mod worker_intake_tests {
 ///
 /// Returns the error that ended the loop, if one did. Only a burst worker that
 /// spent its whole [`WorkerBuilder::dequeue_timeout`] unable to reach the
-/// database, or unable to write the lease its claims need, produces one; every
+/// database, or unable to write the lease its claims need, or that waited
+/// [`LOST_CLAIMS_TIMEOUT`] for its lost claims, produces one; every
 /// other exit is a shutdown, which is not a failure. Whatever comes back
 /// becomes [`Worker::run_until`]'s result, because "the database was
 /// unreachable" and "the queue was empty" must not be the same answer to a
@@ -3429,6 +3686,10 @@ async fn fetch_loop(
             // A batched finish wakes several processors at once: while they register their demand, so that the next
             // claim takes a full batch rather than fragmenting.
             yield_while_growing(inner.concurrency, || intake.peek_unmet_demand()).await;
+            if stop.is_cancelled() {
+                drain_on_shutdown(&inner, &intake).await;
+                return None;
+            }
             let (want, demand_generation) = intake.begin_fetch();
             if want == 0 {
                 break;
@@ -3447,7 +3708,13 @@ async fn fetch_loop(
             );
             if out_of_patience && !recovering {
                 // Unanswered, it is no reason to give up.
-                recovering = with_db_deadline(inner.database.is_claim_open(inner.id)).await.unwrap_or(true);
+                let is_open = inner.database.is_claim_open(inner.id);
+                recovering = with_db_deadline_or_stop(&inner, &stop, is_open).await.unwrap_or(true);
+                if stop.is_cancelled() {
+                    intake.finish_fetch(None);
+                    drain_on_shutdown(&inner, &intake).await;
+                    return None;
+                }
             }
             // What is locked from here on is locked by someone else, for whom the budget starts over.
             if !recovering && recovering_since.take().is_some() {
@@ -3455,18 +3722,14 @@ async fn fetch_loop(
                 out_of_patience = false;
             }
             let mut fetched = 0usize;
-            let dequeue = with_db_deadline(inner.database.dequeue_worker_with_handoff(
-                want as i64,
-                inner.id,
-                |jobs, quarantined| {
-                    fetched = intake.publish_claimed(jobs);
-                    // Failed under this worker's id, so they count in its stats as the queue's.
-                    for _ in 0..quarantined {
-                        inner.counters.record_failed();
-                    }
-                },
-            ))
-            .await;
+            let dequeue = inner.database.dequeue_worker_with_handoff(want as i64, inner.id, |jobs, quarantined| {
+                fetched = intake.publish_claimed(jobs);
+                // Failed under this worker's id, so they count in its stats as the queue's.
+                for _ in 0..quarantined {
+                    inner.counters.record_failed();
+                }
+            });
+            let dequeue = with_db_deadline_or_stop(&inner, &stop, dequeue).await;
             // Ended before anything below can await or return, whatever the dequeue did: committed rows have already
             // entered shared state via `handoff`, and a processor waiting on this fetch to decide whether it may drain
             // is released now.
@@ -3791,15 +4054,14 @@ fn shutdown_lock_limit(inner: &WorkerInner, pending: usize) -> Duration {
     share.clamp(Duration::from_millis(1), Duration::from_secs(1).min(write))
 }
 
-fn shutdown_write(inner: &WorkerInner, at: tokio::time::Instant, pending: usize) -> FinalizeMode {
+fn shutdown_write(inner: &WorkerInner, at: tokio::time::Instant, pending: usize, in_doubt: bool) -> FinalizeMode {
     FinalizeMode::Bounded {
         deadline: WriteDeadline { at, exceeded: DB_OPERATION_DEADLINE_EXCEEDED },
         lock_limit: shutdown_lock_limit(inner, pending),
         stopping: true,
         batched: false,
         hurried: true,
-        // A batch or an earlier pass may have made the write already.
-        in_doubt: true,
+        in_doubt,
     }
 }
 
@@ -3809,6 +4071,9 @@ fn shutdown_write(inner: &WorkerInner, at: tokio::time::Instant, pending: usize)
 /// abort has reached — one at a time. Those share the lock budget across all pending rows, but each write has its own
 /// network deadline, so a large buffer does not shorten it below the time needed for an uncontended round trip.
 async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
+    // Which per-attempt writes lost their reply. Tracked per `(id, attempts, status)` so a lost write for one job or
+    // status cannot cause a different write to misclassify its row.
+    let mut unanswered: HashSet<(Uuid, i32, JobStatus)> = HashSet::new();
     loop {
         // One pass over the buffer. What a batch did not requeue goes back in it.
         let mut own = None;
@@ -3823,8 +4088,24 @@ async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
                 break;
             }
             unvisited -= batch.len();
-            let refunds = batch.iter().map(|job| (job.id, job.attempts, "cancelled")).collect::<Vec<_>>();
-            let requeued = requeue_together(inner, &refunds, &mut own).await;
+            let mut refunds = batch
+                .iter()
+                .map(|job| DatabaseRefund {
+                    id: job.id,
+                    attempts: job.attempts,
+                    error: "cancelled".to_owned(),
+                    in_doubt: unanswered.contains(&(job.id, job.attempts, JobStatus::Queued)),
+                })
+                .collect::<Vec<_>>();
+            let requeued = requeue_together(inner, &mut refunds, &mut own).await;
+            for refund in &refunds {
+                let key = (refund.id, refund.attempts, JobStatus::Queued);
+                if requeued.contains(&(refund.id, refund.attempts)) || !refund.in_doubt {
+                    unanswered.remove(&key);
+                } else {
+                    unanswered.insert(key);
+                }
+            }
             for _ in &requeued {
                 inner.database.count_outcome(JobStatus::Queued);
             }
@@ -3840,24 +4121,45 @@ async fn drain_on_shutdown(inner: &Arc<WorkerInner>, intake: &WorkerIntake) {
             let Some(job) = intake.lock_buffer().pop_front() else {
                 return;
             };
+            let requeue_key = (job.id, job.attempts, JobStatus::Queued);
+            let requeue_in_doubt = unanswered.contains(&requeue_key);
             let deadline = tokio::time::Instant::now() + inner.shutdown_write_timeout();
-            let requeued = inner.database.requeue_shutdown(&job, "cancelled", shutdown_write(inner, deadline, pending));
+            let bound = shutdown_write(inner, deadline, pending, requeue_in_doubt);
+            let requeued = inner.database.requeue_shutdown(&job, "cancelled", bound);
             match with_db_deadline_at(deadline, requeued).await {
-                Ok(true) => continue,
-                Ok(false) => {}
+                Ok(true) => {
+                    unanswered.remove(&requeue_key);
+                    continue;
+                }
+                Ok(false) => {
+                    unanswered.remove(&requeue_key);
+                }
                 Err(error) => {
+                    if requeue_in_doubt || leaves_in_doubt(&error) {
+                        unanswered.insert(requeue_key);
+                    }
                     tracing::error!(job.id = %job.id, %error, "failed to requeue buffered job during shutdown");
                     intake.lock_buffer().push_back(job);
                     continue;
                 }
             }
+            let abort_key = (job.id, job.attempts, JobStatus::Aborted);
+            let abort_in_doubt = unanswered.contains(&abort_key);
             let deadline = tokio::time::Instant::now() + inner.shutdown_write_timeout();
-            let aborted =
-                inner.database.finish(&job, JobStatus::Aborted, None, None, shutdown_write(inner, deadline, pending));
+            let bound = shutdown_write(inner, deadline, pending, abort_in_doubt);
+            let aborted = inner.database.finish(&job, JobStatus::Aborted, None, None, bound);
             match with_db_deadline_at(deadline, aborted).await {
-                Ok(true) => inner.counters.record_abort(),
-                Ok(false) => {}
+                Ok(true) => {
+                    unanswered.remove(&abort_key);
+                    inner.counters.record_abort();
+                }
+                Ok(false) => {
+                    unanswered.remove(&abort_key);
+                }
                 Err(error) => {
+                    if abort_in_doubt || leaves_in_doubt(&error) {
+                        unanswered.insert(abort_key);
+                    }
                     tracing::error!(job.id = %job.id, %error, "failed to finalize aborted buffered job during shutdown");
                     intake.lock_buffer().push_back(job);
                 }
@@ -4250,14 +4552,20 @@ async fn finalize(
     // this is always `Some`.
     let burst_budget = inner.burst.then_some(inner.dequeue_timeout).flatten();
     let mut failing_since: Option<tokio::time::Instant> = None;
-    // Whether a try so far may have been recorded, its reply lost with its connection or not waited for.
-    let mut in_doubt = false;
+    let mut unanswered = HashSet::new();
+    let mut decided_by = (None, false);
     let mut failure = FinalizeFailure { inner, counted: false };
     let mut force_deadline = None;
     let force_finalize = inner.force_finalize_timeout();
     let shutdown_write = inner.shutdown_write_timeout();
     let retry_interval = inner.retry_interval();
     loop {
+        // After a try that lost its reply, only the same write can take the job for its own. What decided on it may
+        // have changed since: the abort poll sees that the attempt lost its job, say, which was to this very write.
+        if unanswered.is_empty() {
+            decided_by = (abort_reason.get(), cooperative_shutdown.is_cancelled());
+        }
+        let (aborted_for, shutdown_began) = decided_by;
         let forced = force_shutdown.is_cancelled();
         let now = tokio::time::Instant::now();
         let deadline = if forced {
@@ -4265,7 +4573,16 @@ async fn finalize(
             if now >= cap {
                 return Ok(WorkerProcessResult::Unconfirmed);
             }
-            (now + inner.finalize_deadline).min(cap)
+            // Early enough for another, like a try in flight as the grace runs out. A refund needs no other: it gets
+            // past a silent connection by itself; see `requeue_together`.
+            let last_start = cap.checked_sub(shutdown_write).unwrap_or(now);
+            let refund = aborted_for.is_none()
+                && (matches!(end, WorkerAttemptResult::Cancelled)
+                    || matches!(
+                        &end,
+                        WorkerAttemptResult::Errored(error) if error.kind == JobErrorKind::Aborted && shutdown_began
+                    ));
+            (now + inner.finalize_deadline).min(if refund || now >= last_start { cap } else { last_start })
         } else {
             now + inner.finalize_deadline
         };
@@ -4293,10 +4610,11 @@ async fn finalize(
                 // hundreds behind a small pool outlasted the shutdown, and finished jobs were left `running`.
                 batched: first,
                 hurried: stopping || inner.burst,
-                in_doubt,
+                in_doubt: false,
             }
         };
-        let attempt = try_finalize(inner, job, &end, abort_reason, cooperative_shutdown, bound);
+        let mut writes = FinalizeWrites { bound, unanswered: &mut unanswered };
+        let attempt = try_finalize(inner, job, &end, aborted_for, shutdown_began, &mut writes);
         // A try in flight as the grace runs out ends early enough for another. Given the whole force window, one on a
         // connection that stopped answering had no successor, and up to a batch of finished jobs lost their outcomes.
         let grace_ran_out = async {
@@ -4335,7 +4653,6 @@ async fn finalize(
                 // refused transition is `Ok(false)`, not an error, so the
                 // ordinary "the row moved on" path never lands here.
                 failure.failed(&error);
-                in_doubt |= leaves_in_doubt(&error);
                 if force_shutdown.is_cancelled() {
                     // A short lock timeout gives other jobs a turn at the pool. Retry within
                     // the original force window, even if force arrived during a prior try.
@@ -4412,14 +4729,65 @@ impl Drop for FinalizeFailure<'_> {
     }
 }
 
-/// One try at recording `end` under the lock policy chosen by [`finalize`].
+/// The writes of one try at recording an attempt's end.
+struct FinalizeWrites<'a> {
+    /// The lock policy chosen by [`finalize`].
+    bound: FinalizeMode,
+    /// What the attempt's writes so far may have left the job as, because the server never answered them. Only another
+    /// write of the same outcome can take the job for its own.
+    unanswered: &'a mut HashSet<JobStatus>,
+}
+
+impl FinalizeWrites<'_> {
+    /// Makes `write`, which is to leave the job in `status`. Cut off before it is answered, it counts as unanswered.
+    async fn settle(
+        &mut self,
+        status: JobStatus,
+        write: impl AsyncFnOnce(FinalizeMode) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let in_doubt = !self.unanswered.insert(status);
+        let settled = write(if in_doubt { self.bound.doubted() } else { self.bound }).await;
+        let unanswered = match &settled {
+            // Whatever became of an earlier write, this one found it.
+            Ok(_) => false,
+            Err(error) => in_doubt || leaves_in_doubt(error),
+        };
+        if !unanswered {
+            self.unanswered.remove(&status);
+        }
+        settled
+    }
+
+    /// Gives back an attempt this worker's shutdown ended, with a refund; `false` once the row is no longer the
+    /// attempt's to give back.
+    async fn refund(&mut self, inner: &WorkerInner, job: &JobRow, error: &str) -> Result<bool, Error> {
+        let (reply, requeued) = oneshot::channel();
+        let in_doubt = !self.unanswered.insert(JobStatus::Queued);
+        let refund = DatabaseRefund { id: job.id, attempts: job.attempts, error: error.to_owned(), in_doubt };
+        let _ = inner.refunds.send(PendingRefund { refund, reply });
+        if let Ok(requeued) = requeued.await {
+            self.unanswered.remove(&JobStatus::Queued);
+            if requeued {
+                // Not by the batch, as in `finish_worker_validated`.
+                inner.database.count_outcome(JobStatus::Queued);
+                return Ok(true);
+            }
+        }
+        // Left out of the batch, locked or refused by its guards, the attempt has a write of its own, which tells
+        // which of them it was.
+        self.settle(JobStatus::Queued, async |bound| inner.database.requeue_shutdown(job, error, bound).await).await
+    }
+}
+
+/// One try at recording `end`. What it is recorded as depends on why the attempt was aborted and on whether a shutdown
+/// began.
 async fn try_finalize(
     inner: &Arc<WorkerInner>,
     job: &JobRow,
     end: &WorkerAttemptResult,
-    abort_reason: &OnceLock<WorkerAbortReason>,
-    cooperative_shutdown: &CancellationToken,
-    bound: FinalizeMode,
+    abort_reason: Option<&WorkerAbortReason>,
+    shutdown_began: bool,
+    writes: &mut FinalizeWrites<'_>,
 ) -> Result<WorkerProcessResult, Error> {
     let database = &inner.database;
     match end {
@@ -4431,7 +4799,7 @@ async fn try_finalize(
                 Some(value),
                 None,
                 WorkerProcessResult::Complete,
-                bound,
+                writes,
             )
             .await
         }
@@ -4443,21 +4811,18 @@ async fn try_finalize(
             // the handler's provenance that it stopped for cancellation; every
             // other kind remains a genuine attempt result. A user abort still
             // wins through `abort_reason` and the guarded database transition.
-            if error.kind == JobErrorKind::Aborted
-                && cooperative_shutdown.is_cancelled()
-                && abort_reason.get().is_none()
-            {
-                let stored_error = error.to_string();
-                return match requeue_shutdown(inner, job, &stored_error, bound).await {
+            if error.kind == JobErrorKind::Aborted && shutdown_began && abort_reason.is_none() {
+                return match writes.refund(inner, job, &error.to_string()).await {
                     Ok(true) => Ok(WorkerProcessResult::Requeued),
                     // See the shutdown arm of `Cancelled` below.
-                    Ok(false) => finish_aborted_fallback(database, job, bound).await,
+                    Ok(false) => finish_aborted_fallback(database, job, writes).await,
                     Err(db_error) => Err(db_error),
                 };
             }
             if job.is_retryable() && error.kind.is_retryable() {
                 let stored_error = error.to_string();
-                match database.retry(job, &stored_error, bound).await {
+                let retry = async |bound| database.retry(job, &stored_error, bound).await;
+                match writes.settle(JobStatus::Queued, retry).await {
                     Ok(true) => Ok(WorkerProcessResult::Retried(error.clone())),
                     // Retry refused. `Database::retry` itself converts a
                     // sweeper-marked abort into this retry — the marker-guarded
@@ -4467,7 +4832,7 @@ async fn try_finalize(
                     // a refusal meaning the row moved beyond this attempt: a
                     // user abort (never resurrected as a retry), another
                     // attempt's row, or no row at all. Classify from the row.
-                    Ok(false) => swept_retry_refusal_result(inner, job, error.clone(), bound).await,
+                    Ok(false) => swept_retry_refusal_result(inner, job, error.clone(), writes).await,
                     Err(db_error) => Err(db_error),
                 }
             } else {
@@ -4479,20 +4844,21 @@ async fn try_finalize(
                     None,
                     Some(&stored_error),
                     WorkerProcessResult::Failed(error.clone()),
-                    bound,
+                    writes,
                 )
                 .await
             }
         }
-        WorkerAttemptResult::Cancelled => match abort_reason.get() {
+        WorkerAttemptResult::Cancelled => match abort_reason {
             Some(WorkerAbortReason::Swept) if job.is_retryable() => {
                 // No handler error to record: the attempt ended because the
                 // sweeper took it away, and the marker already on the row says
                 // exactly that.
                 let error = JobError::new(JobErrorKind::Timeout, "swept");
-                match database.retry_swept(job, bound).await {
+                let retry = async |bound| database.retry_swept(job, bound).await;
+                match writes.settle(JobStatus::Queued, retry).await {
                     Ok(true) => Ok(WorkerProcessResult::Retried(error)),
-                    Ok(false) => swept_retry_refusal_result(inner, job, error, bound).await,
+                    Ok(false) => swept_retry_refusal_result(inner, job, error, writes).await,
                     Err(db_error) => Err(db_error),
                 }
             }
@@ -4513,7 +4879,9 @@ async fn try_finalize(
                 // The operator can take over a sweep request between the abort poll and this write.
                 // Preserve the current reason under the row lock, including a still-current sweep marker.
                 let stored = (!matches!(abort_reason, WorkerAbortReason::Swept)).then_some(reason);
-                match finish_worker_validated(inner, job, JobStatus::Aborted, None, stored, bound).await {
+                let abort =
+                    async |bound| finish_worker_validated(inner, job, JobStatus::Aborted, None, stored, bound).await;
+                match writes.settle(JobStatus::Aborted, abort).await {
                     Ok(true) => Ok(WorkerProcessResult::Aborted(error)),
                     Ok(false) => Ok(WorkerProcessResult::Unconfirmed),
                     Err(db_error) => Err(db_error),
@@ -4525,9 +4893,9 @@ async fn try_finalize(
             // the user abort under the operator's own reason. Left `aborting`, the row waited for a sweeper to reach it
             // once this worker's lease had lapsed — holding its dedupe key and every waiter until then, and
             // indefinitely when no worker was left running. A row that truly moved on refuses the fallback too.
-            None => match requeue_shutdown(inner, job, "cancelled", bound).await {
+            None => match writes.refund(inner, job, "cancelled").await {
                 Ok(true) => Ok(WorkerProcessResult::Requeued),
-                Ok(false) => finish_aborted_fallback(database, job, bound).await,
+                Ok(false) => finish_aborted_fallback(database, job, writes).await,
                 Err(db_error) => Err(db_error),
             },
         },
@@ -4542,11 +4910,14 @@ async fn try_finalize(
         // under a live worker that had already forgotten it, beyond the abort
         // loop (its in-flight entry is removed with this processor) and
         // beyond the sweeper (a live lease defers to the owner).
-        WorkerAttemptResult::Unhandled => match database.requeue_unhandled(job, bound).await {
-            Ok(true) => Ok(WorkerProcessResult::Bounced),
-            Ok(false) => finish_aborted_fallback(database, job, bound).await,
-            Err(db_error) => Err(db_error),
-        },
+        WorkerAttemptResult::Unhandled => {
+            let bounce = async |bound| database.requeue_unhandled(job, bound).await;
+            match writes.settle(JobStatus::Queued, bounce).await {
+                Ok(true) => Ok(WorkerProcessResult::Bounced),
+                Ok(false) => finish_aborted_fallback(database, job, writes).await,
+                Err(db_error) => Err(db_error),
+            }
+        }
     }
 }
 
@@ -4557,23 +4928,25 @@ async fn finish_with_swept_fallback(
     result: Option<&Value>,
     error: Option<&str>,
     process_result: WorkerProcessResult,
-    bound: FinalizeMode,
+    writes: &mut FinalizeWrites<'_>,
 ) -> Result<WorkerProcessResult, Error> {
     // `Database::finish` already lets a handler complete through a sweeper's
     // grace window while never overwriting a user-requested abort.
-    if finish_worker_validated(inner, job, status, result, error, bound).await? {
+    let finish = async |bound| finish_worker_validated(inner, job, status, result, error, bound).await;
+    if writes.settle(status, finish).await? {
         return Ok(process_result);
     }
-    finish_aborted_fallback(&inner.database, job, bound).await
+    finish_aborted_fallback(&inner.database, job, writes).await
 }
 
 async fn finish_aborted_fallback(
     database: &Database,
     job: &JobRow,
-    bound: FinalizeMode,
+    writes: &mut FinalizeWrites<'_>,
 ) -> Result<WorkerProcessResult, Error> {
     let aborted = JobError::new(JobErrorKind::Aborted, "abort requested during attempt");
-    match database.finish_validated(job, JobStatus::Aborted, None, None, bound).await {
+    let abort = async |bound| database.finish_validated(job, JobStatus::Aborted, None, None, bound).await;
+    match writes.settle(JobStatus::Aborted, abort).await {
         Ok(true) => Ok(WorkerProcessResult::Aborted(aborted)),
         Ok(false) => {
             tracing::debug!("job already finalized elsewhere (likely swept)");
@@ -4587,32 +4960,38 @@ async fn swept_retry_refusal_result(
     inner: &Arc<WorkerInner>,
     job: &JobRow,
     retry_error: JobError,
-    bound: FinalizeMode,
+    writes: &mut FinalizeWrites<'_>,
 ) -> Result<WorkerProcessResult, Error> {
     // The retry was refused. Only its attempt number, status and any abort reason matter here.
     // A SQL writer can have changed the documents since the claim, even to values this worker cannot decode.
     let mut patience = inner.database.io_timeout();
-    match inner.database.job_outcome(job.id, false, bound.read_deadline(), &mut patience).await {
-        Ok(Some(current)) if current.attempts > job.attempts || current.status == JobStatus::Queued => {
-            Ok(WorkerProcessResult::RetriedElsewhere(retry_error))
-        }
-        // Still this attempt's own row: a SQL writer lowered `max_attempts` since the claim, which leaves nothing to
-        // retry with. Unfinished, it stayed `running`, dedupe key and all, for as long as this worker lived.
-        Ok(Some(current)) if current.status == JobStatus::Running => {
-            let error = retry_error.to_string();
-            let failed = WorkerProcessResult::Failed(retry_error);
-            finish_with_swept_fallback(inner, job, JobStatus::Failed, None, Some(&error), failed, bound).await
-        }
-        // Neither requeue this follows ever writes `aborted`, so another actor finished the row: the sweeper, which
-        // counted the abort it made. Counting it again here put it on this worker's heartbeat as well.
-        Ok(Some(current)) if current.status == JobStatus::Aborted => {
-            let error = JobError::new(JobErrorKind::Aborted, current.error.as_deref().unwrap_or("aborted"));
-            Ok(WorkerProcessResult::AbortedElsewhere(error))
-        }
-        Ok(Some(_)) => finish_aborted_fallback(&inner.database, job, bound).await,
-        Ok(None) => Ok(WorkerProcessResult::Unconfirmed),
-        Err(db_error) => Err(db_error),
+    let deadline = writes.bound.read_deadline();
+    let current = inner.database.job_outcome(job.id, false, deadline, &mut patience).await?;
+    let status = current.as_ref().map(|current| current.status);
+    if status == Some(JobStatus::Queued) || current.as_ref().is_some_and(|current| current.attempts > job.attempts) {
+        return Ok(WorkerProcessResult::RetriedElsewhere(retry_error));
     }
+    // Still this attempt's own row: a SQL writer lowered `max_attempts` since the claim, which leaves nothing to
+    // retry with. Unfinished, it stayed `running`, dedupe key and all, for as long as this worker lived.
+    let mut outcome = if status == Some(JobStatus::Running) || writes.unanswered.contains(&JobStatus::Failed) {
+        let error = retry_error.to_string();
+        let failed = WorkerProcessResult::Failed(retry_error);
+        finish_with_swept_fallback(inner, job, JobStatus::Failed, None, Some(&error), failed, writes).await?
+    } else if status == Some(JobStatus::Aborting) || writes.unanswered.contains(&JobStatus::Aborted) {
+        finish_aborted_fallback(&inner.database, job, writes).await?
+    } else {
+        WorkerProcessResult::Unconfirmed
+    };
+    // Neither requeue this follows ever writes `aborted`, so unless the fallback did, another actor finished the row:
+    // the sweeper, which counted the abort it made. Counting it again here put it on this worker's heartbeat as well.
+    if matches!(outcome, WorkerProcessResult::Unconfirmed)
+        && let Some(current) = current
+        && current.status == JobStatus::Aborted
+    {
+        let error = JobError::new(JobErrorKind::Aborted, current.error.as_deref().unwrap_or("aborted"));
+        outcome = WorkerProcessResult::AbortedElsewhere(error);
+    }
+    Ok(outcome)
 }
 
 fn panic_message(join_error: tokio::task::JoinError) -> String {
@@ -4640,7 +5019,7 @@ fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
 /// Cancels in-flight attempts whose rows moved to `aborting`/`aborted`, were
 /// taken away by recovery — requeued, or re-claimed as a later attempt — or
 /// disappeared.
-async fn abort_loop(inner: Arc<WorkerInner>, token: CancellationToken) {
+async fn abort_loop(inner: Arc<WorkerInner>, stop_intake: CancellationToken, token: CancellationToken) {
     let mut interval = tokio::time::interval(inner.timers.abort);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -4663,10 +5042,17 @@ async fn abort_loop(inner: Arc<WorkerInner>, token: CancellationToken) {
         // into `Error::WorkerTask("timer shutdown timed out")`. Dropping this
         // read costs nothing: it is a `SELECT`, and by the time the timer token
         // is cancelled the processors have already drained.
+        let poll = async {
+            let mut connection = inner.database.acquire().await?;
+            // While it waits for its connection, a poll holds up nobody, and in a busy pool that can take longer than
+            // a stop leaves it.
+            let aborting = inner.database.aborting_of(&mut connection, &claims, inner.id);
+            with_db_deadline_or_stop(&inner, &stop_intake, aborting).await
+        };
         let poll = tokio::select! {
             biased;
             _ = token.cancelled() => return,
-            poll = with_db_deadline(inner.database.aborting_of(&claims, inner.id)) => poll,
+            poll = with_db_deadline(poll) => poll,
         };
         let poll = match poll {
             Ok(poll) => poll,
@@ -4803,14 +5189,14 @@ async fn run_cron_pass(
     through: Option<Timestamp>,
     period: Duration,
 ) -> CronPassOutcome {
-    state.last_start = Some(tokio::time::Instant::now() + inner.cron_pass_timeout * 5 / 6);
-    let pass = schedule_crons_once(inner, holder_warned, state, through, period);
-    let outcome = match tokio::time::timeout(inner.cron_pass_timeout, pass).await {
+    let pass_ends = tokio::time::Instant::now() + inner.cron_pass_timeout;
+    let pass = schedule_crons_once(inner, holder_warned, state, through, period, pass_ends);
+    let outcome = match tokio::time::timeout_at(pass_ends, pass).await {
         Ok(outcome) if !outcome.unfinished => return outcome,
         Ok(outcome) => outcome,
         Err(_) => {
             inner.health.failed(WorkerComponent::Scheduler, &CRON_PASS_DEADLINE_EXCEEDED);
-            CronPassOutcome { unfinished: true, advance_again: false, had_scheduling_failure: true }
+            CronPassOutcome { unfinished: true, advance_again: false, failing: true }
         }
     };
     tracing::warn!(worker.id = %inner.id, "{CRON_PASS_DEADLINE_EXCEEDED}");
@@ -4828,18 +5214,21 @@ async fn run_cron_pass(
 /// contract exists to rule out. A cron *disabled* by revision arbitration or a
 /// rejected definition is not trouble: that is the documented rolling-deploy
 /// state, it degrades health, and ordinary jobs keep flowing. Only the
-/// transient set counts against the budget: `state.unreconciled`, where every
-/// failed reconciliation and every failed `schedule_cron` lands for the next
-/// pass to retry, without the crons that wait for another transaction's lock.
+/// transient set counts against the budget: the crons whose reconciliation or
+/// `schedule_cron` failed in the last pass, and not those that wait for
+/// another transaction's lock or have not had their turn yet.
 async fn schedule_burst_crons(
     inner: &Arc<WorkerInner>,
     holder_warned: &mut HashSet<String>,
     state: &mut CronSchedulingState,
 ) -> Result<(), Error> {
     const FAILED: Error = Error::WorkerTask("burst cron scheduling failed for the whole dequeue timeout");
+    const LOCKED: Error =
+        Error::WorkerTask("burst cron scheduling waited too long for locks held by other transactions");
     // `build` refuses burst mode without a dequeue timeout, so the fallback is
     // unreachable — and fails closed if that ever changes.
-    let deadline = tokio::time::Instant::now() + inner.dequeue_timeout.unwrap_or(Duration::ZERO);
+    let budget = inner.dequeue_timeout.unwrap_or(Duration::ZERO);
+    let deadline = tokio::time::Instant::now() + budget;
     // The budget bounds how long *trouble* is retried, never a healthy first
     // attempt: a caller may configure it in nanoseconds to mean "one look and
     // out", and clamping individual operations to it starved reads that would
@@ -4861,6 +5250,7 @@ async fn schedule_burst_crons(
             }
         }
     };
+    let mut failing_since = None;
     let mut waiting_since = None;
     loop {
         let started = tokio::time::Instant::now();
@@ -4868,25 +5258,30 @@ async fn schedule_burst_crons(
         if state.stopping.is_cancelled() {
             return Ok(());
         }
-        let failing =
-            outcome.had_scheduling_failure || state.unreconciled.iter().any(|key| !state.contended.contains_key(key));
-        // Crons that an unfinished pass left out have not been tried yet, whatever became of the others.
-        if outcome.advance_again && (outcome.unfinished || !failing) {
+        // A cron that failed to be published is not out of trouble once it is reconciled again.
+        if !outcome.failing && state.unpublished.is_empty() {
+            failing_since = None;
+        }
+        if outcome.advance_again {
             continue;
         }
-        if !failing && !outcome.unfinished && state.contended.is_empty() {
+        if !outcome.failing && !outcome.unfinished && state.contended.is_empty() {
             return Ok(());
         }
         // A burst has no later tick to leave a cron to. If only locks that other transactions hold are in the way, it
-        // waits for them for a minute, however small its budget.
-        let give_up_at = if failing {
-            deadline
+        // waits for them for a minute, however small its budget. The budget for trouble runs from the first pass that
+        // failed and got nowhere, and starts over after such a wait.
+        let now = tokio::time::Instant::now();
+        let give_up_at = if outcome.failing {
+            *failing_since.get_or_insert(now) + budget
         } else {
+            failing_since = None;
             deadline.max(*waiting_since.get_or_insert(started) + inner.cron_pass_timeout)
         };
-        let remaining = give_up_at.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(FAILED);
+        let remaining = give_up_at.saturating_duration_since(now);
+        // No timer is finer than a millisecond.
+        if remaining < Duration::from_millis(1) {
+            return Err(if outcome.failing || state.contended.is_empty() { FAILED } else { LOCKED });
         }
         tokio::time::sleep(inner.retry_interval().min(remaining)).await;
     }
@@ -4895,11 +5290,12 @@ async fn schedule_burst_crons(
 /// What startup reconciliation decided about this worker's crons.
 #[derive(Default)]
 struct CronSchedulingState {
-    /// Cancelled when the worker stops. No other cron is started then, so that those under way are done in time; see
-    /// [`finish_under_way`].
+    /// Cancelled when the worker is stopped. While its jobs finish, crons are scheduled as before, but each database
+    /// operation gets only [`WorkerInner::shutdown_write_timeout`] once stopped; see [`with_db_deadline_or_stop`].
+    stop_intake: CancellationToken,
+    /// Cancelled when scheduling is to end. No other cron is started then, so that those under way are done in time;
+    /// see [`finish_under_way`].
     stopping: CancellationToken,
-    /// When the pass under way stops starting crons; see [`run_cron_pass`].
-    last_start: Option<tokio::time::Instant>,
     /// Dedupe keys this worker must not schedule.
     disabled: HashSet<String>,
     /// Dedupe keys that need reconciling again for a reason that may pass on a
@@ -4908,26 +5304,33 @@ struct CronSchedulingState {
     /// worker — so every scheduling pass retries them, once it has scheduled
     /// the rest.
     unreconciled: HashSet<String>,
+    /// Dedupe keys of the crons whose last publication failed, whether or not they have been reconciled since.
+    unpublished: HashSet<String>,
     /// Why each permanently rejected cron was disabled. Held apart from
     /// [`Self::rejected`] and never cleared: a disabled cron is never
     /// re-evaluated, so nothing can ever re-add its failure, and folding it in
     /// with the retryable ones let an *unrelated* transient cron recovering
     /// erase it and report the worker healthy.
     disabled_reasons: Vec<String>,
-    /// Reconciliation failures that a later attempt may clear. Discarded and
-    /// re-collected whenever those crons are retried.
-    rejected: Vec<String>,
-    /// Consecutive passes in which each schedule row this worker had to publish
-    /// against, or reconcile, was locked. Entries disappear after a pass gets
-    /// through to the row, or finds it neither due nor waiting to be reconciled.
+    /// Reconciliation failures that a later attempt may clear, keyed by dedupe key so a cron that never had a turn in
+    /// an out-of-time pass keeps its error.
+    rejected: HashMap<String, String>,
+    /// Pass-level error when reconciliation could not read the database clock.
+    clock_error: Option<String>,
+    /// Consecutive passes in which another transaction held a lock that each cron
+    /// needs to be published or reconciled: on its schedule row, its dedupe key,
+    /// or the notifications of a commit. Entries disappear after a pass gets the
+    /// cron through, or finds it neither due nor waiting to be reconciled.
     contended: HashMap<String, u32>,
+    /// Dedupe keys of the crons that ever met such a lock, and whether they did while they were to be reconciled.
+    ever_contended: HashSet<(String, bool)>,
 }
 
 impl CronSchedulingState {
     /// Every reconciliation failure still in force, permanent ones first. The others are sorted, because each pass
     /// finds them in an order of its own and health would report the same failures as a change.
     fn failures(&self) -> Vec<String> {
-        let mut rejected = self.rejected.clone();
+        let mut rejected: Vec<String> = self.rejected.values().cloned().chain(self.clock_error.clone()).collect();
         rejected.sort();
         let mut contended: Vec<String> = self
             .contended
@@ -4975,7 +5378,7 @@ async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulin
     } else {
         cron_lock_share(period, state.unreconciled.len(), inner.crons.len())
     };
-    reconcile_crons_into(inner, state, lock_wait).await;
+    reconcile_crons_into(inner, state, lock_wait, None).await;
     let failures = state.failures();
     if failures.is_empty() {
         inner.health.recovered(WorkerComponent::Scheduler);
@@ -4984,14 +5387,22 @@ async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulin
     }
 }
 
+/// The order in which a pass takes `crons`. It is random, so that none of them is always last, and several workers do
+/// not all start with the same ones. Only those that met a lock when they were last tried come after the others: enough
+/// of them to fill a pass could keep the rest from ever having their turn.
+fn in_turn<'a>(mut crons: Vec<&'a JobCronEntry>, contended: &HashMap<String, u32>) -> Vec<&'a JobCronEntry> {
+    crons.shuffle(&mut rand::rng());
+    crons.sort_by_key(|entry| contended.contains_key(&entry.dedupe_key));
+    crons
+}
+
 /// Runs `operation` on several of `crons` at once, passing each outcome to `settle` as it arrives. Once `settle`
-/// breaks, `stopping` is cancelled or `last_start` has passed, no other cron is started, but those under way are still
-/// waited for. Returns how many crons the last two kept from their turn.
+/// breaks, `stopping` is cancelled or the pass that ends at `pass_ends` is in its last sixth, no other cron is started,
+/// but those under way are still waited for. Returns how many crons the last two kept from their turn.
 ///
 /// Publishing one cron takes a dozen round trips, and an occurrence of a minutely cron is skipped once it is twelve
 /// seconds late. One at a time, at 25 milliseconds a round trip, a worker reached only the first 40 of 100 crons due
-/// together, and the rest never ran. In a random order, none of them is always last, and several workers do not all
-/// start with the same ones.
+/// together, and the rest never ran.
 ///
 /// They take up to half of the pool, because the worker's other loops need connections too, and at most four of them.
 /// PostgreSQL commits transactions that notify one at a time, and a publication that waits too long for its turn is
@@ -5001,19 +5412,19 @@ async fn reconcile_all_crons(inner: &Arc<WorkerInner>, state: &mut CronSchedulin
 async fn run_crons<'a, F: Future>(
     inner: &WorkerInner,
     stopping: &CancellationToken,
-    last_start: Option<tokio::time::Instant>,
-    mut crons: Vec<&'a JobCronEntry>,
+    pass_ends: Option<tokio::time::Instant>,
+    crons: Vec<&'a JobCronEntry>,
     operation: impl Fn(&'a JobCronEntry) -> F,
     mut settle: impl FnMut(&JobCronEntry, F::Output) -> ControlFlow<()>,
 ) -> usize {
     let at_once = (inner.database.pool().options().get_max_connections() / 2).clamp(1, 4) as usize;
-    crons.shuffle(&mut rand::rng());
+    let mut crons = crons.into_iter();
     let mut running = Vec::with_capacity(at_once);
     loop {
         while running.len() < at_once
             && !stopping.is_cancelled()
-            && last_start.is_none_or(|at| tokio::time::Instant::now() < at)
-            && let Some(entry) = crons.pop()
+            && pass_ends.is_none_or(|end| tokio::time::Instant::now() + inner.cron_pass_timeout / 6 < end)
+            && let Some(entry) = crons.next()
         {
             running.push((entry, Box::pin(operation(entry))));
         }
@@ -5030,41 +5441,61 @@ async fn run_crons<'a, F: Future>(
         })
         .await;
         if settle(entry, outcome).is_break() {
-            crons.clear();
+            crons = Vec::new().into_iter();
         }
     }
 }
 
 /// Reconciles pending crons, waiting for up to `lock_wait` for each one's schedule row, and leaves health reporting to
 /// the caller. Returns how many crons did not have their turn; see [`run_crons`].
-async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronSchedulingState, lock_wait: Duration) -> usize {
+async fn reconcile_crons_into(
+    inner: &Arc<WorkerInner>,
+    state: &mut CronSchedulingState,
+    lock_wait: Duration,
+    pass_ends: Option<tokio::time::Instant>,
+) -> usize {
     let pending = inner.crons.iter().filter(|entry| state.unreconciled.contains(&entry.dedupe_key)).collect();
+    let pending = in_turn(pending, &state.contended);
+    let stop_intake = state.stop_intake.clone();
     let reconcile = async |entry| {
         // One clock reading per entry. `reconcile_cron` is a round trip of its
         // own, so a reading shared across the loop is already stale by the time
         // a large registry reaches its last entries — and a cursor computed
         // from a stale clock lands in the past, making the cron instantly "due"
         // with an occurrence its own misfire policy then has to skip.
-        let now = with_db_deadline(inner.database.now()).await?;
-        Ok(with_db_deadline(inner.database.reconcile_cron(entry, now, lock_wait)).await)
+        let now = async {
+            let mut connection = inner.database.acquire().await?;
+            with_db_deadline_or_stop(inner, &stop_intake, Database::now_on(&mut connection)).await
+        };
+        let now = with_db_deadline(now).await?;
+        let reconciled = async {
+            let mut connection = inner.database.acquire().await?;
+            let reconcile = inner.database.reconcile_cron(&mut connection, entry, now, lock_wait);
+            with_db_deadline_or_stop(inner, &stop_intake, reconcile).await
+        };
+        Ok(with_db_deadline(reconciled).await)
     };
-    let mut unreachable = false;
+    let mut clock_ok = false;
+    let mut clock_err = None;
     let mut failures = CronFailures::logged_as(|CronFailure { cron, dedupe_key, crons, error }| {
         tracing::error!(%cron, %dedupe_key, crons, %error, permanent = false, "cron reconciliation failed");
     });
     let settle = |entry: &JobCronEntry, outcome: Result<Result<DatabaseCronAuthority, Error>, Error>| {
         let reconciled = match outcome {
-            Ok(reconciled) => reconciled,
+            Ok(reconciled) => {
+                clock_ok = true;
+                reconciled
+            }
             Err(error) => {
                 // Infrastructure, not a definition problem: a pool timeout or a
                 // failover during a rolling restart must not silently stop every
                 // cron for the rest of this process's life, so all of them stay
                 // pending and the scheduling loop retries them. The rest are left
                 // to its next pass: each would only try to connect once more.
-                if !std::mem::replace(&mut unreachable, true) {
+                if clock_err.is_none() {
                     let crons = state.unreconciled.len();
                     tracing::error!(crons, %error, "cron reconciliation could not read the database clock");
-                    state.rejected.push(format!("could not read the database clock: {error}"));
+                    clock_err = Some(format!("could not read the database clock: {error}"));
                 }
                 return ControlFlow::Break(());
             }
@@ -5075,6 +5506,7 @@ async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronScheduli
         match reconciled {
             Ok(DatabaseCronAuthority::Active) => {
                 state.unreconciled.remove(&entry.dedupe_key);
+                state.rejected.remove(&entry.dedupe_key);
             }
             // Another transaction held the schedule row for the whole wait
             // reconciliation allows it. Retried like a transient failure, and
@@ -5082,6 +5514,7 @@ async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronScheduli
             // health once the run persists.
             Ok(DatabaseCronAuthority::Contended) => {
                 state.unreconciled.insert(entry.dedupe_key.clone());
+                state.rejected.remove(&entry.dedupe_key);
                 let ticks = state.contended.entry(entry.dedupe_key.clone()).or_default();
                 *ticks = ticks.saturating_add(1);
                 if *ticks == 1 {
@@ -5101,6 +5534,7 @@ async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronScheduli
                     "cron superseded by a higher revision; not scheduled by this worker"
                 );
                 state.unreconciled.remove(&entry.dedupe_key);
+                state.rejected.remove(&entry.dedupe_key);
                 state.disabled.insert(entry.dedupe_key.clone());
                 state.disabled_reasons.push(format!(
                     "{}: local cron revision {} is superseded by durable revision {}",
@@ -5119,18 +5553,25 @@ async fn reconcile_crons_into(inner: &Arc<WorkerInner>, state: &mut CronScheduli
                     "cron reconciliation failed"
                 );
                 state.unreconciled.remove(&entry.dedupe_key);
+                state.rejected.remove(&entry.dedupe_key);
                 state.disabled.insert(entry.dedupe_key.clone());
                 state.disabled_reasons.push(format!("{}: {error}", entry.dedupe_key));
             }
             Err(error) => {
                 state.unreconciled.insert(entry.dedupe_key.clone());
-                state.rejected.push(format!("{}: {error}", entry.dedupe_key));
+                state.rejected.insert(entry.dedupe_key.clone(), format!("{}: {error}", entry.dedupe_key));
                 failures.add(entry, error.to_string());
             }
         }
         ControlFlow::Continue(())
     };
-    run_crons(inner, &state.stopping, state.last_start, pending, reconcile, settle).await
+    let left = run_crons(inner, &state.stopping, pass_ends, pending, reconcile, settle).await;
+    if let Some(error) = clock_err {
+        state.clock_error = Some(error);
+    } else if clock_ok {
+        state.clock_error = None;
+    }
+    left
 }
 
 /// Why crons failed in one pass, with one entry for each different error. An outage fails all of them alike on every
@@ -5178,8 +5619,11 @@ impl Drop for CronFailures {
 struct CronPassOutcome {
     /// The pass ran out of time before every cron had its turn.
     unfinished: bool,
+    /// The pass got a burst further, so another one follows at once, whatever its budget. Each cron does that only a
+    /// limited number of times, or a burst could go on without end.
     advance_again: bool,
-    had_scheduling_failure: bool,
+    /// A cron could not be published or reconciled, or the pass was cut off.
+    failing: bool,
 }
 
 /// One scheduling pass: publishes whatever is due among the crons this worker
@@ -5200,6 +5644,7 @@ async fn schedule_crons_once(
     state: &mut CronSchedulingState,
     through: Option<Timestamp>,
     period: Duration,
+    pass_ends: tokio::time::Instant,
 ) -> CronPassOutcome {
     let mut pass_failures = Vec::new();
     let mut failed_keys = HashSet::new();
@@ -5218,8 +5663,23 @@ async fn schedule_crons_once(
     let due = if candidates.is_empty() {
         HashSet::new()
     } else {
-        match inner.database.due_crons(&candidates, &revisions, through).await {
+        let due = async {
+            let mut connection = inner.database.acquire().await?;
+            // The wait for the connection does not count, as for the poll in `abort_loop`.
+            let due = inner.database.due_crons(&mut connection, &candidates, &revisions, through);
+            with_db_deadline_or_stop(inner, &state.stop_intake, due).await
+        };
+        match due.await {
             Ok(due) => due,
+            // While stopping, do not fan out to every cron on a failed due-check; a silent connection would otherwise
+            // multiply into up to four concurrent transactions competing with finalizations for the pool.
+            Err(error) if state.stop_intake.is_cancelled() => {
+                tracing::warn!(%error, "cron due-check failed during shutdown; skipping pass");
+                let mut failed = state.failures();
+                failed.push(format!("cron due-check failed: {error}"));
+                inner.health.failed(WorkerComponent::Scheduler, &failed.join("; "));
+                return CronPassOutcome { unfinished: false, advance_again: false, failing: true };
+            }
             Err(error) => {
                 tracing::debug!(%error, "cron due-check failed; scheduling every cron directly");
                 candidates.into_iter().map(str::to_owned).collect()
@@ -5227,11 +5687,16 @@ async fn schedule_crons_once(
         }
     };
     state.contended.retain(|key, _| due.contains(key) || state.unreconciled.contains(key));
+    state.unpublished.retain(|key| due.contains(key) || state.unreconciled.contains(key));
+    let crons = inner.crons.iter().filter(|entry| due.contains(&entry.dedupe_key)).collect();
+    let crons = in_turn(crons, &state.contended);
     let mut advance_again = false;
     let lock_wait = match through {
         Some(_) => inner.burst_cron_lock_wait(),
         None => cron_lock_share(period, due.len() + state.unreconciled.len(), inner.crons.len()),
     };
+    // Locked crons can fill every pass of a burst, so another sixth of it is left to reconciliation.
+    let publishing_ends = pass_ends - inner.cron_pass_timeout / 6;
     let mut failures = CronFailures::logged_as(|CronFailure { cron, dedupe_key, crons, error }| {
         tracing::warn!(%cron, %dedupe_key, crons, %error, "cron scheduling failed");
     });
@@ -5239,6 +5704,7 @@ async fn schedule_crons_once(
         if !matches!(&scheduled, Ok(DatabaseCronScheduleResult::Contended)) {
             state.contended.remove(&entry.dedupe_key);
         }
+        state.unpublished.remove(&entry.dedupe_key);
         match scheduled {
             Ok(DatabaseCronScheduleResult::NotDue) => {}
             // Continuous workers revisit a rolled-back cursor on the next tick. A burst needs
@@ -5356,6 +5822,7 @@ async fn schedule_crons_once(
             // lands in `state.disabled`.
             Err(error) => {
                 state.unreconciled.insert(entry.dedupe_key.clone());
+                state.unpublished.insert(entry.dedupe_key.clone());
                 failed_keys.insert(entry.dedupe_key.clone());
                 pass_failures.push(format!("{}: {error}", entry.template.name));
                 failures.add(entry, error.to_string());
@@ -5363,28 +5830,42 @@ async fn schedule_crons_once(
         }
         ControlFlow::Continue(())
     };
-    let crons = inner.crons.iter().filter(|entry| due.contains(&entry.dedupe_key)).collect();
-    let schedule = |entry| inner.database.schedule_cron(entry, through, lock_wait);
-    let mut left = run_crons(inner, &state.stopping, state.last_start, crons, schedule, settle).await;
+    let stop_intake = state.stop_intake.clone();
+    let schedule = |entry| {
+        let stop_intake = stop_intake.clone();
+        async move {
+            let connection = inner.database.acquire().await?;
+            // The wait for the connection does not count; once stopping, a silent statement gets only a write's time.
+            let scheduled = inner.database.schedule_cron(connection, entry, through, lock_wait, pass_ends);
+            finish_under_way(stop_intake.cancelled(), inner.shutdown_write_timeout(), scheduled)
+                .await
+                .unwrap_or(Err(Error::WorkerTask(DB_OPERATION_DEADLINE_EXCEEDED)))
+        }
+    };
+    let mut left = run_crons(inner, &state.stopping, Some(publishing_ends), crons, schedule, settle).await;
     drop(failures);
+    let mut failing = false;
     // Retry any cron whose reconciliation failed, so a blip at startup costs a
     // pass rather than every occurrence for the lifetime of the process.
     if !state.unreconciled.is_empty() && !state.stopping.is_cancelled() {
-        // Only the retryable failures are discarded here; `disabled_reasons`
-        // survives, so a permanently rejected cron keeps degrading health even
-        // while an unrelated transient one recovers.
-        state.rejected.clear();
-        let retry_keys = state.unreconciled.clone();
-        left += reconcile_crons_into(inner, state, lock_wait).await;
-        // Only a cron that was *already* unreconciled before this pass counts
-        // as progress toward another immediate pass; a cron whose
-        // `schedule_cron` failed this pass and whose schedule row still
-        // reconciled as active made no progress and must honor `dequeue_timeout`
-        // and `RETRY_INTERVAL`.
-        advance_again |= retry_keys.iter().any(|key| !failed_keys.contains(key) && !state.unreconciled.contains(key));
+        let pending = state.unreconciled.clone();
+        left += reconcile_crons_into(inner, state, lock_wait, Some(pass_ends)).await;
+        failing = !state.rejected.is_empty()
+            || state.clock_error.is_some()
+            || failed_keys.iter().any(|key| !state.disabled.contains(key));
+        // Crons that reconciled have their turn in another pass at once. But as long as passes fail, those that could
+        // not be published are only back where they were, and must honor `dequeue_timeout` and the retry interval.
+        let mut reconciled = pending.iter().filter(|key| !state.unreconciled.contains(*key));
+        advance_again |= reconciled.any(|key| !failing || !state.unpublished.contains(key));
     }
-    let had_scheduling_failure = failed_keys.iter().any(|key| !state.disabled.contains(key));
     let unfinished = left > 0 && !state.stopping.is_cancelled();
+    // The next pass leaves those that met a lock for last, so it reaches others. Only the first lock counts: crons that
+    // met one and failed in turn would always have some to offer.
+    let met_first_lock = state
+        .contended
+        .keys()
+        .fold(false, |met, key| met | state.ever_contended.insert((key.clone(), state.unreconciled.contains(key))));
+    advance_again |= unfinished && met_first_lock;
     let mut failed = state.failures();
     pass_failures.sort();
     failed.extend(pass_failures);
@@ -5396,7 +5877,7 @@ async fn schedule_crons_once(
     } else {
         inner.health.failed(WorkerComponent::Scheduler, &failed.join("; "));
     }
-    CronPassOutcome { unfinished, advance_again, had_scheduling_failure }
+    CronPassOutcome { unfinished, advance_again, failing }
 }
 
 /// Runs the sweeper on its timer; leadership is advisory-lock coordinated.
@@ -5443,8 +5924,8 @@ async fn run_sweep_loop_with_drain_time(inner: Arc<WorkerInner>, token: Cancella
             };
             match swept {
                 Ok((report, refused)) => {
-                    // A refused purge fails the tick, but the rest of the pass was done and may have more to do. Ending
-                    // the drain here recovered one batch of stuck jobs a tick for as long as the refusals lasted.
+                    // A refused step fails the tick, but the rest of the pass was done and may have more to do. Ending
+                    // the drain here recovered one batch of stuck jobs a tick for as long as a purge was refused.
                     failure = refused.or(failure);
                     if !report.has_more_work() {
                         break;

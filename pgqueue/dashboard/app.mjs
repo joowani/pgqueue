@@ -237,11 +237,12 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // one unhidden in the same step that fills it, is often never read out.
   const announcer = document.getElementById("announcer");
   const REFRESH_MS = 5000;
-  // Longer than the 30 seconds the server gives a request by default, so that its own answer comes first.
-  const READ_TIMEOUT_MS = 35000;
-  // Longer still: mounted in an application, the dashboard sets no limit on a request, and a Retry can then wait up to
-  // 30 seconds each for a connection and for two locks.
-  const POST_TIMEOUT_MS = 120000;
+  // How long the server gives a request; 0 where the dashboard sets no limit, mounted in an application.
+  const REQUEST_TIMEOUT_MS = Number(document.querySelector('meta[name="pgqueue-request-timeout-ms"]')?.content) || 0;
+  // Longer than the server takes to answer a read, at least 30 seconds, so that its own answer comes first.
+  const READ_TIMEOUT_MS = Math.max(REQUEST_TIMEOUT_MS, 30000) + 5000;
+  // Longer still: mounted in an application, a Retry's two lock waits and I/O timeout can take up to 70 seconds.
+  const POST_TIMEOUT_MS = Math.max(READ_TIMEOUT_MS, 120000);
   const ACCOUNT_MESSAGE_MS = 10000;
   const SCROLL_IDLE_MS = 150;
   const PRESS_LIMIT_MS = 1000;
@@ -313,15 +314,18 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
 
   const requestJson = async (path, { exact = false, ...options } = {}) => {
     const isRead = options.method === undefined;
+    const signal = isRead ? readSignal() : AbortSignal.timeout?.(POST_TIMEOUT_MS);
+    // Asked of the signal, not of the error: Safari ends a request, and Firefox an answer cut off after its headers,
+    // with an AbortError whether the page was left or the server took too long.
+    const timedOut = () => signal?.reason?.name === "TimeoutError";
     // What a failed request throws: `message`, unless the page gave up on the request itself.
     const requestError = (error, message) => {
-      if (error?.name === "AbortError") return error;
-      if (error?.name !== "TimeoutError") return new Error(message);
+      if (!timedOut()) return error?.name === "AbortError" ? error : new Error(message);
       const late = "The dashboard server did not answer in time.";
       return new Error(isRead ? late : `${late} Your request may still take effect.`);
     };
     const response = await fetch(`${ROOT}/api${path}`, {
-      signal: isRead ? readSignal() : AbortSignal.timeout?.(POST_TIMEOUT_MS),
+      signal,
       ...options,
       // On reads too, not only on the actions that require it: the server answers a request carrying it without a Basic
       // challenge, which the browser would otherwise meet with its own credentials dialog in place of the redirect
@@ -345,7 +349,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     if (!response.ok) {
       const body = await response.json().catch((error) => {
         // Aborting a read can reject the body after fetch has already returned the response headers.
-        if (error?.name === "AbortError") throw error;
+        if (error?.name === "AbortError" && !timedOut()) throw error;
         return {};
       });
       // The status goes with it: render() tells a page that is gone (a 404) from a refresh that failed (see
@@ -464,8 +468,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   };
 
   // The attempts a job has spent, of those it was given. A claim that was given back, as a worker that shuts down does,
-  // counts in both columns and in `refunds`: a job allowed one attempt and interrupted twelve times read 13/13.
-  const attemptsText = (job) => `${job.attempts - job.refunds}/${job.max_attempts - job.refunds}`;
+  // counts in both columns and in `refunds`: a job allowed one attempt and interrupted twelve times read 13/13. A list
+  // from a replica that still runs 0.5.1 has no `refunds`.
+  const attemptsText = ({ attempts, refunds = 0, max_attempts }) => `${attempts - refunds}/${max_attempts - refunds}`;
 
   // `value` is interpolated as HTML, because most callers pass a fragment they
   // built themselves (statusBadge, jsonBlock, errorBlock, a <span class="mono">).
@@ -663,7 +668,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
           </div>
         </form>
         <div class="table-frame">
-          <div class="table-scroll" data-scroll-key="queues" tabindex="-1"><table class="data-table">
+          <div class="table-scroll" data-scroll-key="queues" tabindex="-1" role="region" aria-label="${PAGED_LISTS.queues}"><table class="data-table">
             <thead><tr><th>Name</th><th>Ready since</th><th>Execution</th>
             <th>Next scheduled</th><th>Workers</th><th>Latest failure/abort</th></tr></thead>
             <tbody>${rows || '<tr class="empty-row"><td colspan="6">No queues found.</td></tr>'}</tbody>
@@ -825,7 +830,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       [`<section class="table-section workers-section">
         <h2>Workers</h2>
         <div class="table-frame">
-          <div class="table-scroll" data-scroll-key="workers" tabindex="-1"><table class="data-table">
+          <div class="table-scroll" data-scroll-key="workers" tabindex="-1" role="region" aria-label="${PAGED_LISTS.workers}"><table class="data-table">
             <thead><tr><th>Worker</th><th class="num">Complete</th><th class="num">Retried</th>
             <th class="num">Failed</th><th class="num">Aborted</th><th class="num">Uptime</th></tr></thead>
             <tbody>${workerRows || '<tr class="empty-row"><td colspan="6">No workers found.</td></tr>'}</tbody>
@@ -848,7 +853,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
             <button type="button" id="kind-tab-cron" data-testid="jobs-show-cron" data-kind="cron"
                     aria-pressed="${kind === "cron"}">Cron</button>
           </div>
-          <div class="filter-group">
+          <div class="filter-group" data-scroll-key="filters">
             <div class="segmented" role="group" aria-label="Filter jobs by status">${tabs}</div>
           </div>
           <form class="search-filter job-name-search" aria-label="Search by job name">
@@ -863,7 +868,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
           </form>
         </div>
         <div class="table-frame">
-          <div class="table-scroll" data-scroll-key="${entryKey}" tabindex="-1"><table class="data-table">
+          <div class="table-scroll" data-scroll-key="${entryKey}" tabindex="-1" role="region" aria-label="${PAGED_LISTS[entryKey]}"><table class="data-table">
             <thead><tr><th>ID</th><th>Name</th>${kind === "cron" ? "<th>Schedule (UTC)</th>" : ""}<th>Status</th><th class="num">Attempts</th>
             <th>Scheduled</th><th>Completed</th></tr></thead>
             <tbody>${rows || `<tr class="empty-row"><td colspan="${kind === "cron" ? 7 : 6}">${emptyEntries}</td></tr>`}</tbody>
@@ -1016,10 +1021,11 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // splits in two.
   let composing = false;
   // A repaint replaces the text a selection lives in, so copying a payload off a page that repaints on every heartbeat
-  // lost the selection mid-drag. Only a repaint of the page already shown waits — a navigation never does — and it
-  // lands as soon as the selection collapses (the `selectionchange` listener below).
+  // lost the selection mid-drag. Only a repaint of the page already shown waits — a navigation never does, not even
+  // one that returns to that page before the next one painted — and it lands as soon as the selection collapses (the
+  // `selectionchange` listener below).
   const selectingText = () => {
-    if (location.pathname !== paintedPath) return false;
+    if (navigationPending || location.pathname !== paintedPath) return false;
     const selection = document.getSelection?.();
     return Boolean(selection && !selection.isCollapsed && app.contains?.(selection.anchorNode));
   };
@@ -1039,8 +1045,13 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   const repaintDeferred = () =>
     composing
     || app.querySelector(".app-dialog[open]")
-    || selectingText()
-    || (location.pathname === paintedPath && (gestures.press || (gestures.scroll && lastMarkup !== null)));
+    // Firefox keeps the selection, out of sight, when a click moves the focus into a search box.
+    || (selectingText() && !document.activeElement?.matches?.("#queue-name-filter, #job-name-filter"))
+    || (
+      !navigationPending
+      && location.pathname === paintedPath
+      && (gestures.press || (gestures.scroll && lastMarkup !== null))
+    );
   // An action on the page gives the selection up instead. The repaint it asks for replaces the selected text anyway,
   // and a click on a button leaves a selection standing, so a filter, a page turn or an applied Abort otherwise waited
   // for the operator to click on some text and a poll to come round, while its state had already moved: a second
@@ -1101,6 +1112,8 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     const keptHeader = headerMarkup === lastHeaderMarkup ? app.querySelector(".app-header") : null;
     // Not the first page this tab shows: the browser itself reports a page load.
     const navigated = paintedPath != null && issuedPath !== paintedPath;
+    // Back, before the next page was painted, to the one still on screen.
+    const returned = navigationPending && !navigated;
     paintedPath = issuedPath;
     // Below a kept header the same goes for the page's content, part by part: a part whose markup is the one last
     // painted, and that no handler marked since (see markStale), is kept. Rebuilt with the rest, the status filter or
@@ -1188,7 +1201,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     });
     const crumb = app.querySelector(`#${CURRENT_CRUMB_ID}`);
     const scrollBox = focusScrollKey === undefined ? null : app.querySelector(`[data-scroll-key="${focusScrollKey}"]`);
-    let nextActive = focusId ? document.getElementById(focusId) : scrollBox;
+    let nextActive = focusId ? document.getElementById(focusId) : (navigated ? null : scrollBox);
     // focus() on a disabled element is a no-op, so finding it is not enough
     // — focus would fall to <body>. A pager reaches this by working normally
     // (Next on the last page), and its sibling takes the paging over, unless
@@ -1202,8 +1215,9 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     }
     // What held focus is gone, and focus fell to <body>, where a screen reader says nothing and a keyboard starts over.
     // The current crumb takes it, which names the page, a new one after a navigation. Only a row that left its list
-    // under a poll hands it to that list, so that Tab goes on to the rows still there.
-    if (!nextActive && (navigated || focusInApp)) {
+    // under a poll hands it to that list, so that Tab goes on to the rows still there. A page being left has lost the
+    // focus of its Retry or Abort already.
+    if (!nextActive && (navigated || returned || focusInApp)) {
       nextActive = navigated || focusScrollKey === "page" ? crumb : scrollBox ?? crumb;
     }
     // Focus the kept header still holds is left alone: focusing it again is what a screen reader reads out.
@@ -1212,6 +1226,8 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     if (navigated && !(moveFocus && nextActive.id === CURRENT_CRUMB_ID)) announce(pageName);
     if (moveFocus) {
       nextActive.focus({ preventScroll: true });
+      // A box that no longer scrolls, such as that of a shorter error, takes no focus.
+      if (document.activeElement !== nextActive) crumb?.focus({ preventScroll: true });
       // Only onto the input the offsets came from: a navigation can hand focus from a search box to the crumb.
       if (selectionStart != null && selectionEnd != null && nextActive.id === focusId) {
         if (nextActive.value === selectionValue) {
@@ -1319,6 +1335,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     // The page being left stays on screen until the next one paints, so the second click of a double-click lands on
     // the same link or row, and pushed a second history entry for the page the first was already opening.
     if (url === location.pathname) return;
+    clearTimeout(queueSearchTimer);
     closeNameSuggestions();
     clearActionMessage();
     abandonPageReads();
@@ -1351,6 +1368,10 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     app.querySelector(".page-content")?.removeAttribute("aria-busy");
     for (const button of navigationDisabled) button.disabled = false;
     navigationDisabled = [];
+    // No paint takes care of the focus a disabled button lost (see `returned` in paint()).
+    if (!app.contains(document.activeElement)) {
+      app.querySelector(`#${CURRENT_CRUMB_ID}`)?.focus({ preventScroll: true });
+    }
   };
 
   // A filter, a kind or a page turn shows only once its listing's read lands, and its control looked untouched until
@@ -1369,7 +1390,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   };
 
   const resetTableScroll = (name) => {
-    scrollPositions.set(scrollSlot(location.pathname, name), { left: 0, top: 0 });
+    scrollPositions.set(scrollSlot(renderedPath ?? location.pathname, name), { left: 0, top: 0 });
     const table = app.querySelector(`[data-scroll-key="${name}"]`);
     if (table) {
       table.scrollLeft = 0;
@@ -1472,6 +1493,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     if (!status) return;
     status.classList.remove("error");
     status.textContent = "";
+    status.title = "";
   };
 
   const setAccountMessage = (text, isError) => {
@@ -1480,6 +1502,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     if (!status) return;
     status.classList.toggle("error", isError);
     status.textContent = text;
+    status.title = text;
     // The only thing that ever clears it: render() moves this node across every
     // repaint, so nothing in the render path resets it.
     accountMessageTimer = setTimeout(clearAccountMessage, ACCOUNT_MESSAGE_MS);
@@ -1900,7 +1923,8 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
     }
     if (!event.target.matches(".search-filter")) return;
     event.preventDefault();
-    if (!event.target.matches(".job-name-search")) return;
+    // On a page being left, no more than a click does there (see the click handler).
+    if (!event.target.matches(".job-name-search") || navigationPending) return;
     const { view } = activeEntry();
     // Read back out of the painted list, not view.suggestions — see
     // suggestionOptions. Escape and outside clicks remove the list entirely, so
@@ -1922,7 +1946,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       // is how the arrows reopen a list Escape or an outside click removed.
       const options = suggestionOptions();
       const count = options.length || view.suggestions.length;
-      if (["ArrowDown", "ArrowUp"].includes(event.key) && count) {
+      if (["ArrowDown", "ArrowUp"].includes(event.key) && count && !navigationPending) {
         event.preventDefault();
         const delta = event.key === "ArrowDown" ? 1 : -1;
         view.suggestionIndex = Math.max(
@@ -1970,16 +1994,23 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   });
 
   app.addEventListener("input", (event) => {
+    dropSelection();
     if (event.target.id === "queue-name-filter") {
       queuesView.name = event.target.value;
       queuesView.offset = 0;
-      changedList = "queues";
       resetTableScroll("queues");
       clearTimeout(queueSearchTimer);
-      queueSearchTimer = setTimeout(render, 250);
+      if (!navigationPending) {
+        changedList = "queues";
+        queueSearchTimer = setTimeout(render, 250);
+      }
     }
     if (event.target.id === "job-name-filter") {
       const { view, key } = activeEntry();
+      const shown = parseRoute(paintedPath ?? location.pathname, ROOT);
+      // When navigating to another queue, queueView has already reassigned `view.queue`; do not leak the old queue's
+      // input into the destination queue.
+      if (shown.view !== "queue" || view.queue !== shown.queue) return;
       const committed = view.name;
       view.query = event.target.value;
       if (view.query !== view.name) view.name = "";
@@ -1996,11 +2027,14 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
       if (view.name !== committed) {
         resetCursor(view);
         resetTableScroll(key);
-        // Not left to the suggestion timer below, which focus moving on cancels.
-        markListingPending(key);
-        void render();
+        // Not left to the suggestion timer below, which focus moving on cancels. On a page being left, Back lists the
+        // jobs again.
+        if (!navigationPending) {
+          markListingPending(key);
+          void render();
+        }
       }
-      if (view.query) suggestionTimer = setTimeout(loadJobNameSuggestions, 250);
+      if (view.query && !navigationPending) suggestionTimer = setTimeout(loadJobNameSuggestions, 250);
     }
   });
 
@@ -2073,6 +2107,7 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
   // Back and Forward leave the page just as navigate() does, with no click for
   // the document handler to catch.
   window.addEventListener("popstate", () => {
+    clearTimeout(queueSearchTimer);
     closeNameSuggestions();
     clearActionMessage();
     abandonPageReads();

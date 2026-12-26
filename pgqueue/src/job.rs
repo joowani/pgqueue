@@ -22,7 +22,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::database::DatabaseEnqueueResult;
+use crate::database::{DatabaseEnqueueResult, leaves_in_doubt};
 use crate::queue::{Queue, QueueDoneEvent};
 use crate::{Error, trace};
 
@@ -3035,7 +3035,11 @@ impl Queue {
     ) -> Result<Vec<EnqueueResult<JobHandle<J>>>, Error> {
         let (batch, _) = collect_batch(jobs)?;
         let retentions = batch.iter().map(|(job, _)| job.config.retentions()).collect::<Vec<_>>();
-        let results = self.database().enqueue_batch_validated_in(transaction, &batch).await?;
+        let (results, wakeup) = self.database().enqueue_batch_validated_in(transaction, &batch).await?;
+        // Nothing here sees whether the caller commits.
+        if let Some(wakeup) = wakeup {
+            wakeup.commit();
+        }
         typed_batch_results::<J>(self, results, retentions)
     }
 
@@ -3296,7 +3300,8 @@ impl<J: JobType> JobHandle<J> {
             // already aborted may still read that terminal result. Running or
             // deleted rows cannot provide a reliable result.
             let database = self.queue.database();
-            if let Some(outcome) = database.job_outcome(self.id, true, deadline, &mut database.io_timeout()).await?
+            // Not repeated, so it has as long as any other call.
+            if let Some(outcome) = database.job_outcome(self.id, true, deadline, &mut database.answer_timeout()).await?
                 && outcome.status.is_terminal()
             {
                 return resolve(outcome);
@@ -3457,8 +3462,10 @@ impl<J: JobType> JobHandle<J> {
                                 %error,
                                 "could not register for completion; polling"
                             );
-                            // What the server refuses, as it does a read-only role, must not repeat on every poll.
-                            registering = !matches!(error, Error::Db(sqlx::Error::Database(_)));
+                            // What the server refuses, as it does a read-only role, must not repeat on every poll. A
+                            // server that ended the session has refused nothing.
+                            registering =
+                                leaves_in_doubt(&error) || !matches!(error, Error::Db(sqlx::Error::Database(_)));
                         }
                     }
                 }
