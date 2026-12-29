@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+#
+# Start PostgreSQL and run the workspace tests with coverage. A filtered run skips the coverage report.
+# Arguments after -- go to the Rust test binary. A single name also works as a filter.
+#
+# Usage: shell/scripts/test [-- TEST_BINARY_ARG...]
+
+set -euo pipefail
+
+case "${1:-}" in
+    -h|--help)
+        awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+if [[ "${1:-}" == -- ]]; then
+    shift
+elif (( $# > 1 )) || [[ "${1:-}" == -* ]]; then
+    echo 'Put test binary arguments after --.' >&2
+    exit 2
+fi
+
+# prek runs this suite on push and in CI, never on commit, which has to stay fast. The dashboard's JavaScript tests take
+# well under a second, so prek runs them in their own hook on every commit that touches the dashboard.
+
+cd "${BASH_SOURCE[0]%/*}/../.."
+export DATABASE_URL="${DATABASE_URL:-postgres://pgqueue:pgqueue@localhost:${PGQUEUE_POSTGRES_PORT:-3532}/pgqueue}"
+
+# Every test creates and migrates its own database, so only PostgreSQL itself needs to be reachable; skipping
+# `pgqueue-migrate` avoids compiling and linking a default-features binary before the instrumented suite builds. Run
+# `up` even when PostgreSQL already answers, so a change to `compose.yaml` recreates the container, as in CI.
+docker compose up -d --wait postgres
+
+# Reset the query-count table, which fills with dead test databases and then evicts rows the tests measure against.
+# Run psql in the Compose container, so the host needs no PostgreSQL client.
+docker compose exec -T postgres psql --username=pgqueue --dbname=pgqueue -Atc "SELECT pg_stat_statements_reset()" \
+    >/dev/null 2>&1 || true
+
+# Each SQLx test owns its database, so the cases run in parallel, one per CPU but at most 12: SQLx gives all the tests
+# of a binary 20 connections between them, and more tests than that can serve wait for one until they fail.
+cpus="$(getconf _NPROCESSORS_ONLN)"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$((cpus < 12 ? cpus : 12))}"
+
+test=(cargo llvm-cov --locked --quiet --workspace --all-features --doctests --no-report)
+
+# Forward arguments so a run can be narrowed, as in `shell/scripts/test dedupe`; the coverage floor is for the whole
+# suite, so a narrowed run skips the report. The `#[ignore]`d stress tier runs through `shell/scripts/stress`.
+if (( $# > 0 )); then
+    exec "${test[@]}" -- "$@"
+fi
+
+# The macro diagnostics compile a project of their own, which takes every CPU of a CI runner for a minute. They run
+# after the rest, whose timing assertions leave room for a machine busy with the suite, but not for that.
+compiles=job_test::macros::
+cargo llvm-cov clean --workspace
+"${test[@]}" -- --skip "${compiles}"
+"${test[@]}" -- "${compiles}"
+cargo llvm-cov report --doctests --fail-under-lines 90

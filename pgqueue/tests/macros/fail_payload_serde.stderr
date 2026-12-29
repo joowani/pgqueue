@@ -1,0 +1,88 @@
+error[E0277]: the trait bound `NotSerde: serde::de::DeserializeOwned` is not satisfied
+  --> tests/macros/fail_payload_serde.rs:10:37
+   |
+10 | async fn payload_without_derives(_: NotSerde) {}
+   |                                     ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `for<'de> serde_core::de::Deserialize<'de>` is not implemented for `NotSerde`
+  --> tests/macros/fail_payload_serde.rs:7:1
+   |
+ 7 | struct NotSerde;
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `serde_core::de::Deserialize<'de>`:
+             &'a Path
+             &'a [u8]
+             &'a serde_json::raw::RawValue
+             &'a str
+             `(T₁, T₂, …, Tₙ)` up to tuples of arity 16
+             Arc<T>
+             Atomic<bool>
+             Atomic<i16>
+           and $N others
+   = note: required for `NotSerde` to implement `serde_core::de::DeserializeOwned`
+note: required by a bound in `pgqueue::JobType::Args`
+  --> src/job.rs
+   |
+   | pub trait JobType: Copy + Send + Sync + 'static {
+   |     /// The payload: the first parameter of the annotated function.
+   |     type Args: Serialize + DeserializeOwned + Send + 'static;
+   |                            ^^^^^^^^^^^^^^^^ required by this bound in `JobType::Args`
+
+error[E0277]: the trait bound `NotSerde: serde::Serialize` is not satisfied
+  --> tests/macros/fail_payload_serde.rs:10:37
+   |
+10 | async fn payload_without_derives(_: NotSerde) {}
+   |                                     ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `serde_core::ser::Serialize` is not implemented for `NotSerde`
+  --> tests/macros/fail_payload_serde.rs:7:1
+   |
+ 7 | struct NotSerde;
+   | ^^^^^^^^^^^^^^^
+   = note: for local types consider adding `#[derive(serde::Serialize)]` to your `NotSerde` type
+   = note: for types from other crates check whether the crate offers a `serde` feature flag
+   = help: the following other types implement trait `serde_core::ser::Serialize`:
+             &'a T
+             &'a mut T
+             `(T₁, T₂, …, Tₙ)` up to tuples of arity 16
+             Arc<T>
+             Arguments<'a>
+             Atomic<bool>
+             Atomic<i16>
+             Atomic<i32>
+           and $N others
+note: required by a bound in `pgqueue::JobType::Args`
+  --> src/job.rs
+   |
+   | pub trait JobType: Copy + Send + Sync + 'static {
+   |     /// The payload: the first parameter of the annotated function.
+   |     type Args: Serialize + DeserializeOwned + Send + 'static;
+   |                ^^^^^^^^^ required by this bound in `JobType::Args`
+
+error[E0277]: the trait bound `NotSerde: serde::de::DeserializeOwned` is not satisfied
+  --> tests/macros/fail_payload_serde.rs:10:37
+   |
+10 | async fn payload_without_derives(_: NotSerde) {}
+   |                                     ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `for<'de> serde_core::de::Deserialize<'de>` is not implemented for `NotSerde`
+  --> tests/macros/fail_payload_serde.rs:7:1
+   |
+ 7 | struct NotSerde;
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `serde_core::de::Deserialize<'de>`:
+             &'a Path
+             &'a [u8]
+             &'a serde_json::raw::RawValue
+             &'a str
+             `(T₁, T₂, …, Tₙ)` up to tuples of arity 16
+             Arc<T>
+             Atomic<bool>
+             Atomic<i16>
+           and $N others
+   = note: required for `NotSerde` to implement `serde_core::de::DeserializeOwned`
+note: required by a bound in `pgqueue::__private::decode_payload`
+  --> src/lib.rs
+   |
+   |     pub fn decode_payload<T: DeserializeOwned>(payload: &Value) -> Result<T, JobError> {
+   |                              ^^^^^^^^^^^^^^^^ required by this bound in `decode_payload`

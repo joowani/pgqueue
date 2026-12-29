@@ -1,0 +1,125 @@
+# OS
+.AppleDouble
+.DS_Store
+.LSOverride
+.Spotlight-V100
+.Trashes
+._*
+Desktop.ini
+Thumbs.db
+desktop.ini
+
+# Environment
+.direnv/
+.env
+.env.*
+!.env.example
+.envrc
+.envrc.*
+
+# Agents
+**/.claude/*.lock
+**/.claude/settings.local.json
+**/.claude/worktrees/
+.aider*
+.playwright-mcp/
+.worktrees/
+/PLAN.md
+/plan.html
+/plans/
+PREVIEW.html
+TODO.md
+# Shared, despite any global ignore of .claude/settings.*.
+!.claude/settings.json
+
+# Editors
+*.iml
+*.sw[mnop]
+.cursor/
+.idea/
+.vim/
+.vs/
+.vscode/
+.zed/
+
+# Build
+*.pdb
+build/
+debug/
+dist/
+out/
+target/
+
+# Temp
+*.tmp
+.cache/
+.temp/
+.tmp/
+temp/
+tmp/
+
+# Secrets
+*.jks
+*.key
+*.keystore
+*.mobileprovision
+*.p12
+*.p8
+*.pem
+*.pfx
+*service-account*.json
+.dev.vars
+.netrc
+application_default_credentials.json
+gha-creds-*.json
+id_ecdsa
+id_ed25519
+id_rsa
+
+# Backups
+**/*.rs.bk
+*.bak
+*.bk
+*.orig
+*.rej
+*~
+
+# Logs
+*.log
+*.log.[0-9]*
+*.log.gz
+lerna-debug.log*
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Databases
+*.db
+*.db-*
+.sqlx/
+
+# Testing
+*.profdata
+*.profraw
+coverage/
+lcov.info
+mutants.out*/
+perf.data*
+rustc-ice-*.txt
+
+# Playwright
+.playwright/
+playwright-report/
+test-results/
+
+# Node.js
+*.tsbuildinfo
+.astro/
+.pnp
+.pnp.js
+.pnpm-store/
+.react-router/
+.tanstack/
+.vite/
+node_modules/

@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+#
+# Tag the commit, publish both crates and create the release from CI. VERSION must match the workspace (x.y.z).
+# Use --check to validate the version and migration history without publishing.
+#
+# Usage: shell/scripts/publish [--check] VERSION
+
+set -euo pipefail
+
+case "${1:-}" in
+    -h|--help)
+        awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+
+cd "${BASH_SOURCE[0]%/*}/../.."
+usage="Usage: shell/scripts/publish [--check] VERSION"
+
+# Every argument is read, so `--check` counts in any position and anything unexpected is refused: a flag after the
+# version used to be ignored, which turned a check into a real, irreversible release.
+check_only=false
+version=""
+for argument in "$@"; do
+    case "$argument" in
+        --check)
+            if $check_only; then
+                echo 'Pass --check only once.' >&2
+                exit 2
+            fi
+            check_only=true
+            ;;
+        -*)
+            echo "unknown option $argument; $usage" >&2
+            exit 2
+            ;;
+        *)
+            if [[ -n $version || -z $argument ]]; then
+                echo "$usage" >&2
+                exit 2
+            fi
+            version="$argument"
+            ;;
+    esac
+done
+if [[ -z $version ]]; then
+    echo "$usage" >&2
+    exit 2
+fi
+
+# Require a bare `x.y.z`, so neither a tag-shaped `v1.2.3` nor a pre-release suffix reaches `cargo publish`.
+if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "version $version is not a bare x.y.z number" >&2
+    exit 2
+fi
+
+workspace_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+if [[ $version != "$workspace_version" ]]; then
+    echo "requested version $version does not match the workspace version $workspace_version" >&2
+    exit 1
+fi
+
+user_agent="pgqueue release workflow (https://github.com/joowani/pgqueue)"
+
+# A released migration can never change or go away. The migrator refuses a database whose history does not match its own
+# migrations, so either leaves every database that release migrated unable to connect. A release carries those of every
+# release below it, so this compares with the last one below this version, and with each one above it, as 0.6.0 is for a
+# later 0.5.2: this version can lack their migrations, but not have others in their place. Yanked releases count, since
+# the databases they migrated are still there. An answer this cannot read stops the release rather than skipping the
+# comparison.
+crate="$(curl --silent --show-error --fail --user-agent "$user_agent" "https://crates.io/api/v1/crates/pgqueue")"
+releases="$({ grep -oE '"num":"[0-9]+\.[0-9]+\.[0-9]+"' <<<"$crate" || true; } | cut -d '"' -f 4)"
+bases="$(printf '%s\n' "$releases" "$version" | sort -Vu |
+    awk -v version="$version" '$0 == version { print below; above = 1; next } above { print } { below = $0 }')"
+previous="$(head -n 1 <<<"$bases")"
+if [[ -z $previous ]]; then
+    echo "crates.io did not name the pgqueue release before $version, so its migrations cannot be compared" >&2
+    exit 1
+fi
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+for base in $bases; do
+    curl --silent --show-error --fail --location --user-agent "$user_agent" \
+        "https://static.crates.io/crates/pgqueue/pgqueue-$base.crate" | tar -xzf - -C "$scratch"
+    for path in "$scratch/pgqueue-$base"/migrations/*.sql; do
+        migration="pgqueue/migrations/${path##*/}"
+        [[ $base != "$previous" && ! -e $migration ]] && continue
+        if ! cmp -s "$path" "$migration"; then
+            echo "$migration is missing or differs from pgqueue $base; restore it, and add a new migration instead" >&2
+            exit 1
+        fi
+    done
+    # A release below a higher published one may lack migrations the higher one added, but cannot add migrations the
+    # higher one lacks — otherwise databases migrated by this release could never upgrade to that higher one.
+    if [[ $base != "$previous" ]]; then
+        for path in pgqueue/migrations/*.sql; do
+            if [[ ! -f "$scratch/pgqueue-$base/migrations/${path##*/}" ]]; then
+                echo "$path is missing from higher release pgqueue $base; release a version above $base instead" >&2
+                exit 1
+            fi
+        done
+    fi
+done
+
+# A migration the release before lacks makes this one breaking: processes of any older release refuse a database it
+# migrated, so a fleet mid-deploy stops connecting. It must not reach `pgqueue = "x.y"` users through `cargo update`, so
+# the version has to be one Cargo treats as incompatible with the one before: a new minor while the major is 0.
+new_migrations=0
+for path in pgqueue/migrations/*.sql; do
+    [[ -f "$scratch/pgqueue-$previous/migrations/${path##*/}" ]] || new_migrations=$((new_migrations + 1))
+done
+IFS=. read -r previous_major previous_minor _ <<<"$previous"
+IFS=. read -r major minor _ <<<"$version"
+if (( new_migrations > 0 && major == previous_major && (major > 0 || minor == previous_minor) )); then
+    echo "version $version adds migrations to pgqueue $previous, which older processes refuse; release a" \
+        "breaking version instead" >&2
+    exit 1
+fi
+
+# `{owner}/{repo}` resolves from `GH_REPO` or the `origin` remote, so this works both locally and in Actions.
+commit="$(git rev-parse HEAD)"
+default_branch="$(gh api 'repos/{owner}/{repo}' --jq .default_branch)"
+
+# Release only commits already on the default branch, so a local run cannot publish unpushed or feature-branch code.
+if ! status="$(gh api "repos/{owner}/{repo}/compare/$default_branch...$commit" --jq .status 2>/dev/null)" ||
+    [[ $status != identical && $status != behind ]]; then
+    echo "commit $commit is not on the GitHub $default_branch branch; push it first" >&2
+    exit 1
+fi
+
+# An existing tag must already point at this commit. Only a 404 means the tag is absent; any other failure is fatal.
+if tag_ref_response="$(gh api --include "repos/{owner}/{repo}/git/ref/tags/v$version" 2>&1)"; then
+    if ! tag_commit="$(gh api "repos/{owner}/{repo}/commits/v$version" --jq .sha)"; then
+        echo "tag v$version exists but its commit could not be resolved" >&2
+        exit 1
+    fi
+    if [[ $tag_commit != "$commit" ]]; then
+        echo "tag v$version points to $tag_commit instead of $commit; if neither crate is on crates.io yet, delete" \
+            "the tag with \`gh api -X DELETE 'repos/{owner}/{repo}/git/refs/tags/v$version'\` and run again" >&2
+        exit 1
+    fi
+    tag_exists=true
+elif grep -qE '^HTTP/[0-9.]+ 404 ' <<<"$tag_ref_response"; then
+    tag_exists=false
+else
+    echo "GitHub could not confirm whether tag v$version exists" >&2
+    printf '%s\n' "$tag_ref_response" >&2
+    exit 1
+fi
+
+if [[ $check_only == true ]]; then
+    exit 0
+fi
+
+# Refused by crates.io only after the tag below, a local run would leave a tag that has to be deleted by hand.
+if [[ ${CI:-} != true && $crate == *'"trustpub_only":true'* ]]; then
+    echo "crates.io takes pgqueue releases from the publish workflow only; start that instead" >&2
+    exit 1
+fi
+
+# Package and verify both crates first, so a crate that does not build or package fails before the tag below claims
+# the version, which would then have to be deleted by hand to release a fix from another commit. A refusal by
+# crates.io itself still comes after the tag. The build runs code from every dependency, so CI has the check job do it
+# (`shell/scripts/check --package`), and nothing is built where that code could take the release credentials.
+package=(cargo package --workspace --locked --features "pgqueue/dashboard,pgqueue/opentelemetry")
+[[ ${CI:-} == true ]] && package+=(--no-verify)
+"${package[@]}"
+
+# Claim the version for this commit before anything irreversible: once the tag exists, a run from any other commit
+# stops at the tag check above. Tagging only after publishing let a run repeated after a failed release tag, and
+# release, a newer commit than the one crates.io serves.
+if [[ $tag_exists == false ]]; then
+    gh api --method POST 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/v$version" -f sha="$commit" >/dev/null
+fi
+
+# Read the status code, since `curl --fail` cannot tell a network failure from a 404.
+crate_exists() {
+    local status
+    status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+        --user-agent "$user_agent" "https://crates.io/api/v1/crates/$1/$version")" || {
+        echo "crates.io could not be reached while checking $1 $version" >&2
+        exit 1
+    }
+    case "$status" in
+        200) return 0 ;;
+        404) return 1 ;;
+        *)
+            echo "crates.io answered $status while checking $1 $version" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Publish both crates in dependency order; `publish.timeout` raises cargo's 60s index wait to 300s.
+publish=(cargo publish --locked --no-verify -Z publish-timeout --config publish.timeout=300)
+if ! crate_exists pgqueue-macros; then
+    "${publish[@]}" --workspace
+elif ! crate_exists pgqueue; then
+    # An earlier run published pgqueue-macros and stopped there. Published alone, pgqueue takes that crate from
+    # crates.io, where it is newer than `.cargo/config.toml` lets Cargo pick. Everything else is locked.
+    "${publish[@]}" -p pgqueue --config 'resolver.incompatible-publish-age="allow"'
+else
+    echo "both crates are already published at $version; nothing to do"
+fi
+
+# Every step is idempotent, so a run that failed partway can simply be repeated from the same commit.
+if gh release view "v$version" >/dev/null 2>&1; then
+    echo "release v$version already exists; nothing to do"
+else
+    gh release create "v$version" --verify-tag --title "v$version" --generate-notes
+fi

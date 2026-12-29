@@ -1,0 +1,21 @@
+error[E0277]: `Payload` is not a job context extractor
+ --> tests/macros/fail_cron_payload.rs:7:30
+  |
+7 | async fn cron_payload(value: Payload) {
+  |                              ^^^^^^^ not an extractor
+  |
+help: the trait `FromJobContext` is not implemented for `Payload`
+ --> tests/macros/fail_cron_payload.rs:4:1
+  |
+4 | struct Payload;
+  | ^^^^^^^^^^^^^^
+  = note: every parameter of a #[pgqueue::cron] function is an extractor, such as `JobContext` or `JobState<T>`: crons take no payload
+  = note: every parameter of a #[pgqueue::job] function after the first, its payload, is an extractor
+help: the following other types implement trait `FromJobContext`
+ --> src/job.rs
+  |
+  | impl FromJobContext for JobContext {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `JobContext`
+...
+  | impl<T: Clone + Send + Sync + 'static> FromJobContext for JobState<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `JobState<T>`

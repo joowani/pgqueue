@@ -1,0 +1,306 @@
+# Configuration for `prek` (https://prek.j178.dev), run before every commit and push, and in CI.
+# Schema: https://www.schemastore.org/prek.json
+# 0.5.4 is the first release that reads `hide_status` and `include_deleted` from this file.
+minimum_prek_version = "0.5.4"
+# A commit runs every hook except the dependency audit, the Clippy feature checks, the package build, and the Rust test
+# and stress suites, which are slow or need the network. A push runs every hook, exactly as CI's `prek run --all-files
+# --stage pre-push` does, so a push that passes locally passes CI.
+# Install both with `prek install`.
+default_install_hook_types = ["pre-commit", "pre-push"]
+
+# Hooks run in tiers by `priority`, cheapest first, and the run stops after the first tier with a failure:
+#   0-3  the fixers, which each rewrite files, so each runs alone, before anything reads them
+#   4    fast read-only checks: built-ins, parity, shellcheck, actionlint, zizmor, line width, migrations, dashboard
+#        tests, rustfmt (plus pre-push dependency audit)
+#   5    Clippy (all targets/features on commit)
+#   6-7  pre-push Clippy feature-isolation checks (default, dashboard, and opentelemetry builds) and package build, one
+#        after the other since either may empty the target directory
+#   8-9  pre-push Rust test and stress suites, run one after another since both share PostgreSQL
+fail_fast = true
+
+# Report only failing hooks locally, with their output in full. CI passes `--no-hide-status`.
+hide_status = ["passed", "skipped"]
+
+# Scratch files are not checked.
+exclude = '^temp/'
+
+[[repos]]
+repo = "builtin"
+hooks = [
+    { id = "trailing-whitespace", priority = 0, exclude = '(pnpm-lock\.yaml|\.min\.(css|js))$' },
+    { id = "end-of-file-fixer", priority = 1, exclude = '(pnpm-lock\.yaml|\.min\.(css|js))$' },
+    { id = "mixed-line-ending", args = ["--fix=lf"], priority = 2, exclude = '(pnpm-lock\.yaml|\.min\.(css|js))$' },
+    { id = "fix-byte-order-marker", priority = 3 },
+    # Both flags make the hooks check every file they are given. Without them, CI's clean checkout checked nothing:
+    # check-merge-conflict looks only during a merge or rebase (missing conflict markers left by a cherry-pick or a
+    # `git stash pop`), and check-added-large-files looks only at files staged for addition.
+    { id = "check-merge-conflict", args = ["--assume-in-merge"], priority = 4 },
+    { id = "check-added-large-files", args = ["--maxkb=1024", "--enforce-all"], priority = 4 },
+    { id = "detect-private-key", priority = 4 },
+    { id = "check-json", priority = 4 },
+    { id = "check-toml", priority = 4 },
+    { id = "check-xml", priority = 4 },
+    # pnpm lockfiles can hold two YAML documents: the pinned pnpm itself, then the dependencies.
+    { id = "check-yaml", args = ["--allow-multiple-documents"], priority = 4 },
+    { id = "check-case-conflict", priority = 4 },
+    { id = "check-illegal-windows-names", priority = 4 },
+    { id = "check-symlinks", priority = 4 },
+    { id = "destroyed-symlinks", priority = 4 },
+    { id = "check-executables-have-shebangs", priority = 4 },
+]
+
+# Each local hook runs only when a file it reads changes, the script that defines it, or `.tool-versions` if that pins
+# the tool it runs. Deleting a file counts as a change wherever the deletion alone can break the hook. CI passes
+# `--all-files`, so every hook runs there.
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "check-prek-config"
+name = "validate prek config"
+entry = "prek validate-config prek.toml"
+language = "system"
+files = '^(prek\.toml|\.tool-versions)$'
+pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "check-parity"
+name = "check this run matches ci"
+entry = "shell/scripts/check --parity"
+language = "system"
+# The tools and the files a run sees change without a commit changing anything, so the check runs on every commit.
+always_run = true
+pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "check-shell"
+name = "run shellcheck"
+entry = "bash -c 'git ls-files -z \"*.sh\" \"shell/scripts/*\" | xargs -0 shellcheck'"
+language = "system"
+files = '(^\.(shellcheckrc|tool-versions)$|\.sh$|^shell/scripts/)'
+include_deleted = true
+pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "check-playwright"
+name = "check Playwright helper syntax"
+entry = "bash -ec 'for file do node --check \"$file\"; done' --"
+language = "system"
+files = '^shell/playwright/.*\.js$'
+priority = 4
+
+[[repos.hooks]]
+id = "lint-workflows"
+name = "lint github actions workflows"
+entry = "actionlint"
+language = "system"
+files = '^(\.tool-versions|\.github/(workflows/[^/]+|actionlint)\.ya?ml)$'
+include_deleted = true
+pass_filenames = false
+priority = 4
+
+# Offline audits keep local and CI runs identical, since online audits depend on a GitHub token and live API data.
+[[repos.hooks]]
+id = "audit-workflows"
+name = "audit github actions with zizmor"
+entry = "zizmor --offline --no-config --strict-collection --no-progress ."
+language = "system"
+files = '^(\.tool-versions|\.github/(workflows/[^/]+|dependabot)\.ya?ml|(.*/)?action\.ya?ml)$'
+include_deleted = true
+pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "check-width"
+name = "check line width"
+entry = "shell/scripts/check --width"
+language = "system"
+files = { glob = [
+    "**/*.md",
+    "**/*.rs",
+    "**/*.mjs",
+    "**/*.css",
+    "**/*.toml",
+    "**/*.yml",
+    "**/*.yaml",
+    "**/*.sql",
+    "shell/scripts/*",
+] }
+pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "check-migrations"
+name = "check migration names"
+entry = "shell/scripts/check --migrations"
+language = "system"
+files = { glob = ["pgqueue/migrations/**", "shell/scripts/check"] }
+include_deleted = true
+pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "test-dashboard"
+name = "run dashboard tests"
+entry = "node --test pgqueue/tests/dashboard/app.test.mjs"
+language = "system"
+files = { glob = [".tool-versions", "pgqueue/dashboard/**", "pgqueue/tests/dashboard/**"] }
+include_deleted = true
+pass_filenames = false
+priority = 4
+
+[[repos.hooks]]
+id = "quick-check-rust"
+name = "check rust formatting"
+entry = "shell/scripts/check --fmt"
+language = "system"
+files = { glob = [
+    ".cargo/config.toml",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "rustfmt.toml",
+    "rust-toolchain.toml",
+    "shell/scripts/check",
+] }
+include_deleted = true
+pass_filenames = false
+priority = 4
+
+# A new advisory or a yanked crate can flag an unchanged lock file, so the audit runs whatever changed, on push and in
+# CI (kept off commit so commits stay fast and work offline).
+[[repos.hooks]]
+id = "audit-rust"
+name = "audit rust dependencies"
+entry = "shell/scripts/check --audit"
+language = "system"
+stages = ["pre-push"]
+always_run = true
+pass_filenames = false
+priority = 4
+
+# `sqlx::migrate!()` reads the migrations and `sqlx.toml` at compile time, the crate embeds the dashboard's files, and a
+# test embeds the README.
+[[repos.hooks]]
+id = "check-rust"
+name = "run clippy"
+entry = "shell/scripts/check --clippy"
+language = "system"
+files = { glob = [
+    ".cargo/config.toml",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "clippy.toml",
+    "rust-toolchain.toml",
+    "pgqueue/sqlx.toml",
+    "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
+    "shell/scripts/check",
+] }
+include_deleted = true
+pass_filenames = false
+priority = 5
+
+[[repos.hooks]]
+id = "check-rust-features"
+name = "run clippy feature checks"
+entry = "shell/scripts/check --clippy-features"
+language = "system"
+stages = ["pre-push"]
+files = { glob = [
+    ".cargo/config.toml",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "clippy.toml",
+    "rust-toolchain.toml",
+    "pgqueue/sqlx.toml",
+    "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
+    "shell/scripts/check",
+] }
+include_deleted = true
+pass_filenames = false
+require_serial = true
+priority = 6
+
+# A release uploads the crates without building them, so a file the package lacks has to show here.
+[[repos.hooks]]
+id = "check-package"
+name = "build the packages a release uploads"
+entry = "shell/scripts/check --package"
+language = "system"
+stages = ["pre-push"]
+files = { glob = [
+    ".cargo/config.toml",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "**/LICENSE",
+    "Cargo.lock",
+    "README.md",
+    "rust-toolchain.toml",
+    "pgqueue/sqlx.toml",
+    "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
+    "shell/scripts/check",
+] }
+include_deleted = true
+pass_filenames = false
+require_serial = true
+priority = 7
+
+# The test and stress hooks run on push rather than commit, to keep commits fast. Besides what clippy reads, the Rust
+# suite reads the database settings and its own fixtures.
+[[repos.hooks]]
+id = "test-rust"
+name = "run rust tests"
+entry = "shell/scripts/test"
+language = "system"
+stages = ["pre-push"]
+files = { glob = [
+    ".cargo/config.toml",
+    ".tool-versions",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "README.md",
+    "compose.yaml",
+    "pgqueue/sqlx.toml",
+    "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
+    "pgqueue/tests/macros/**",
+    "shell/scripts/test",
+] }
+include_deleted = true
+pass_filenames = false
+require_serial = true
+priority = 8
+
+[[repos.hooks]]
+id = "test-stress"
+name = "run stress tests"
+entry = "shell/scripts/stress"
+language = "system"
+stages = ["pre-push"]
+files = { glob = [
+    ".cargo/config.toml",
+    ".tool-versions",
+    "**/*.rs",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "compose.yaml",
+    "pgqueue/sqlx.toml",
+    "pgqueue/migrations/**",
+    "pgqueue/dashboard/**",
+    "shell/scripts/stress",
+] }
+include_deleted = true
+pass_filenames = false
+require_serial = true
+priority = 9

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+#
+# Drives the dashboard in the installed Google Chrome with Playwright, such as to take screenshots of a UI change.
+#
+# Usage: shell/scripts/playwright run <file> [args...]
+#   run loads the module from the caller's directory. The bare SCRIPT form works too.
+#
+# The script's default export receives { page, context, browser, origin, args } and runs with the page at the
+# dashboard's origin: http://localhost:8080, where the dashboard example serves, unless PLAYWRIGHT_ORIGIN names another.
+# Paths in the script resolve from the repository root. Chrome runs headed, but does not take the focus on macOS: its
+# windows open behind other apps. Click Chrome in the Dock to watch. PLAYWRIGHT_SIZE=WIDTHxHEIGHT sets the viewport,
+# 1440x900 by default, and PLAYWRIGHT_ARGS to pass Chrome more flags, separated by spaces. The Playwright version
+# shell/playwright/package.json pins is installed on first use and whenever its lockfile changes; it drives the
+# installed Chrome, so no browser is downloaded.
+#
+# With no arguments, show this help. Use --help, -h, or help to show it explicitly.
+#
+# UI tests share four slots across repositories. A run waits if all four are busy.
+
+set -euo pipefail
+
+case "${1:-}" in
+    '' | -h | --help | help)
+        awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+
+if [[ $1 == run ]]; then
+    shift
+fi
+if (( ! $# )) || [[ $1 == -* || ! -f $1 ]]; then
+    echo 'Pass an existing script to shell/scripts/playwright run.' >&2
+    exit 2
+fi
+script="$1"
+[[ "${script}" == /* ]] || script="${PWD}/${script}"
+shift
+
+# Share four UI test slots per user across repositories. Take up to the requested number without waiting
+# for a full set. Each lock survives exec and is released when its descriptor closes, even on cancellation.
+function reserve_ui_slots() {
+    local requested="$1" fd status waiting=0
+    local -a lock_command=(lockf -s -t 0)
+    [[ "$(uname -s)" == Darwin ]] || lock_command=(flock -n -E 75)
+    local directory="${HOME}/temp/ui-tests"
+    mkdir -p "${directory}"
+    exec 6>>"${directory}/1" 7>>"${directory}/2" 8>>"${directory}/3" 9>>"${directory}/4"
+    ui_slots=0
+    while (( ! ui_slots )); do
+        for fd in 6 7 8 9; do
+            if "${lock_command[@]}" "${fd}"; then
+                ui_slots=$((ui_slots + 1))
+                if (( ui_slots >= requested )); then
+                    return
+                fi
+            else
+                status=$?
+                if (( status != 75 )); then
+                    echo "Cannot lock UI test slot on descriptor ${fd}." >&2
+                    exit "${status}"
+                fi
+            fi
+        done
+        if (( ! ui_slots )); then
+            if (( ! waiting )); then
+                echo 'Waiting for one of four UI test slots.' >&2
+                waiting=1
+            fi
+            sleep 0.25
+        fi
+    done
+}
+
+cd "${BASH_SOURCE[0]%/*}/../.."
+playwright_dir="${PWD}/shell/playwright"
+
+[[ -d "/Applications/Google Chrome.app" || $(uname) != Darwin ]] ||
+    { echo "Google Chrome is required; install it from https://www.google.com/chrome/" >&2; exit 1; }
+
+stamp="shell/playwright/node_modules/.pgqueue-installed"
+if [[ ! -f $stamp || shell/playwright/pnpm-lock.yaml -nt $stamp ]]; then
+    pnpm --dir shell/playwright install --frozen-lockfile >&2
+    touch "$stamp"
+fi
+
+reserve_ui_slots 1
+
+if [[ "$(uname -s)" == Darwin ]]; then
+    export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--import=\"${playwright_dir}/chrome.js\""
+    # Start listening before Chrome can activate. exec keeps this PID as the guard's parent.
+    if ! IFS= read -r state < <(
+        exec osascript -l JavaScript "${playwright_dir}/focus.js" "$$" 0 </dev/null 5>&- 6>&- 7>&- 8>&- 9>&-
+    ) ||
+        [[ "${state}" != ready ]]; then
+        echo 'Could not start the macOS focus guard.' >&2
+        exit 1
+    fi
+fi
+
+exec node "${playwright_dir}/run.js" "${script}" "$@"

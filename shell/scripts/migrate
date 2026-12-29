@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#
+# Start the local PostgreSQL service and apply pending migrations to DATABASE_URL (local by default).
+#
+# Usage: shell/scripts/migrate
+
+set -euo pipefail
+
+case "${1:-}" in
+    -h|--help)
+        awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+if (( $# )); then
+    echo "Unexpected argument: $1. See shell/scripts/${0##*/} --help." >&2
+    exit 2
+fi
+
+cd "${BASH_SOURCE[0]%/*}/../.."
+export DATABASE_URL="${DATABASE_URL:-postgres://pgqueue:pgqueue@localhost:${PGQUEUE_POSTGRES_PORT:-3532}/pgqueue}"
+
+docker compose up -d --wait postgres
+
+cargo run --locked --quiet --bin pgqueue-migrate

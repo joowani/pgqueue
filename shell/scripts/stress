@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+#
+# Start PostgreSQL and run ignored load tests with up to four threads by default (STRESS_TEST_THREADS).
+# Arguments after -- go to the Rust test binary. A single name also works as a filter.
+#
+# Usage: shell/scripts/stress [-- TEST_BINARY_ARG...]
+
+set -euo pipefail
+
+case "${1:-}" in
+    -h|--help)
+        awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+if [[ "${1:-}" == -- ]]; then
+    shift
+elif (( $# > 1 )) || [[ "${1:-}" == -* ]]; then
+    echo 'Put test binary arguments after --.' >&2
+    exit 2
+fi
+
+# prek runs this suite on push and in CI, never on commit, which has to stay fast.
+
+cd "${BASH_SOURCE[0]%/*}/../.."
+export DATABASE_URL="${DATABASE_URL:-postgres://pgqueue:pgqueue@localhost:${PGQUEUE_POSTGRES_PORT:-3532}/pgqueue}"
+
+# Run `up` even when PostgreSQL already answers, so a change to `compose.yaml` recreates the container, as in CI.
+docker compose up -d --wait postgres
+
+# The `#[ignore]`d tier: sustained-load tests that assert invariants under contention, each against its own database
+# with a bounded pool (<= 12 connections, well under Compose's `max_connections = 300`). Capping at 4 threads keeps
+# cross-database contention low while cutting wall time substantially. Reuse `cargo llvm-cov`'s already-compiled
+# `integration` binary (`--no-report`) so push and CI do not compile and link the crate a second time; every ignored
+# test lives in `integration`, so no other test binary or doctest needs to run.
+cpus="$(getconf _NPROCESSORS_ONLN)"
+stress_threads="${STRESS_TEST_THREADS:-$((cpus < 4 ? cpus : 4))}"
+cargo llvm-cov --locked --quiet --no-report --workspace --test integration --all-features -- \
+    --ignored --test-threads="${stress_threads}" "$@"

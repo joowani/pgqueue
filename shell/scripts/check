@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+#
+# Run all static checks, cheapest first, or select one check.
+#
+# Usage: shell/scripts/check [option]
+#   --parity           Verify tool versions and tracked files against CI.
+#   --migrations       Check migration names.
+#   --width            Check the width of prose and source comments.
+#   --fmt              Check Rust formatting.
+#   --audit            Check dependencies for advisories and yanked releases.
+#   --clippy           Lint the workspace.
+#   --clippy-features  Lint optional feature combinations.
+#   --package          Build the packages as they would be published.
+
+set -euo pipefail
+
+case "${1:-}" in
+    -h|--help)
+        awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+
+cd "${BASH_SOURCE[0]%/*}/../.."
+checks=(parity migrations width fmt audit clippy clippy-features package)
+
+# CI installs the exact versions pinned in .tool-versions and validates them strictly. Locally, allow patch drift
+# (major for nodejs, major.minor for all other tools) so Homebrew and cargo installs stay unpinned across machines,
+# while still catching missing tools, incompatible versions, and untracked files CI would not see.
+parity() {
+    local line tool pinned extra installed pinned_major pinned_minor expected seen=' ' untracked status=0
+    local required_tools=(actionlint cargo-audit cargo-llvm-cov nodejs prek shellcheck zizmor)
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+        IFS=$' \t' read -r tool pinned extra <<< "${line}" || true
+        if [[ -z "${tool}" || -z "${pinned}" || -n "${extra}" || ! "${tool}" =~ ^[a-z0-9-]+$ || ! "${pinned}" =~ ^[0-9][0-9A-Za-z._-]*$ ]]; then
+            printf '%s\n' ".tool-versions has a malformed line: ${line}" >&2
+            status=1
+            continue
+        fi
+        if [[ " ${required_tools[*]} " != *" ${tool} "* ]]; then
+            printf '%s\n' ".tool-versions pins unexpected tool: ${tool}" >&2
+            status=1
+            continue
+        fi
+        if [[ "${seen}" == *" ${tool} "* ]]; then
+            printf '%s\n' ".tool-versions pins ${tool} more than once." >&2
+            status=1
+            continue
+        fi
+        seen+="${tool} "
+        case "${tool}" in
+            actionlint) installed="$(actionlint --version 2> /dev/null | awk 'NR == 1 { print $1 }' || true)" ;;
+            cargo-audit) installed="$(cargo audit --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            cargo-llvm-cov) installed="$(cargo llvm-cov --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            cargo-nextest) installed="$(cargo nextest --version 2> /dev/null | awk 'NR == 1 { print $2 }' || true)" ;;
+            nodejs) installed="$(node --version 2> /dev/null || true)" && installed="${installed#v}" ;;
+            opentofu) installed="$(tofu --version 2> /dev/null | awk 'NR == 1 { sub(/^v/, "", $2); print $2 }' || true)" ;;
+            prek) installed="$(prek --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            shellcheck) installed="$(shellcheck --version 2> /dev/null | awk '$1 == "version:" { print $2 }' || true)" ;;
+            wasm-pack) installed="$(wasm-pack --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            zizmor) installed="$(zizmor --version 2> /dev/null | awk '{ print $2 }' || true)" ;;
+            *)
+                printf '%s\n' ".tool-versions pins ${tool}, which this check does not know how to read." >&2
+                status=1
+                continue
+                ;;
+        esac
+        if [[ -z "${installed}" ]]; then
+            printf '%s\n' "${tool} is missing here, but CI runs ${pinned}, which .tool-versions pins." >&2
+            status=1
+        elif [[ "${CI:-}" == true ]]; then
+            if [[ "${installed}" != "${pinned}" ]]; then
+                printf '%s\n' "${tool} is ${installed} here, but .tool-versions pins ${pinned}." >&2
+                status=1
+            fi
+        else
+            IFS=. read -r pinned_major pinned_minor _ <<< "${pinned}"
+            expected="${pinned_major}.${pinned_minor}"
+            [[ "${tool}" == nodejs || -z "${pinned_minor}" ]] && expected="${pinned_major}"
+            case "${installed}" in
+                "${expected}" | "${expected}."*) ;;
+                *)
+                    printf '%s\n' \
+                        "${tool} is ${installed} here, but .tool-versions pins ${pinned} (expected ${expected}.x)." \
+                        "Install ${expected}.x, or update .tool-versions so CI moves to it too." >&2
+                    status=1
+                    ;;
+            esac
+        fi
+    done < .tool-versions
+    for tool in "${required_tools[@]}"; do
+        if [[ "${seen}" != *" ${tool} "* ]]; then
+            printf '%s\n' ".tool-versions is missing required tool: ${tool}" >&2
+            status=1
+        fi
+    done
+    untracked="$(git ls-files --others --exclude-standard)"
+    if [[ -n "${untracked}" ]]; then
+        printf '%s\n' "${untracked}" \
+            'The checks here read these files, but CI does not: git neither tracks nor ignores them.' \
+            'Stage them (or mark new files with git add -N), or ignore them in .gitignore.' >&2
+        status=1
+    fi
+    return "${status}"
+}
+
+# Enforce NNNN_migration.sql numbering so two branches cannot claim the same version.
+migrations() {
+    local path name expected=1
+    shopt -s nullglob
+    for path in pgqueue/migrations/*.sql; do
+        name="$(printf '%04d_migration.sql' "$expected")"
+        if [[ ${path##*/} != "$name" ]]; then
+            echo "$path: migration must be named $name" >&2
+            return 1
+        fi
+        expected=$((expected + 1))
+    done
+}
+
+# Prose must fit in 120 characters: Markdown outside code blocks and tables, and full-line comments in code. A lone
+# token, such as a URL, is let through, since it cannot wrap. Perl counts characters rather than bytes, so non-ASCII
+# text such as Korean is measured correctly. Vendored files are not ours to rewrap.
+width() {
+    git ls-files -z '*.md' '*.rs' '*.mjs' '*.css' '*.toml' '*.yml' '*.yaml' '*.sql' 'shell/scripts/*' \
+        ':!:*.min.css' | xargs -0 perl -e "$(cat <<'PERL'
+use strict;
+use warnings;
+my $bad = 0;
+for my $path (@ARGV) {
+    next unless -e $path;
+    open(my $file, '<:encoding(UTF-8)', $path) or die "$path: $!";
+    my ($kind) = $path =~ /\.(md|rs|mjs|js|css|toml|ya?ml|sql)$/;
+    $kind //= 'sh';
+    my ($fence, $block) = ('', 0);
+    while (my $line = <$file>) {
+        chomp $line;
+        my $prose = 0;
+        if ($kind eq 'md') {
+            # \x60 is a backtick, spelled out because bash 3.2 reads a literal one inside $(...) as a substitution.
+            if ($line =~ /^\s*(\x60{3,}|~{3,})/) {
+                my $marker = $1;
+                if ($fence eq '') { $fence = $marker; }
+                elsif (substr($marker, 0, 1) eq substr($fence, 0, 1) && length($marker) >= length($fence)) { $fence = ''; }
+                next;
+            }
+            $prose = $fence eq '' && $line !~ /^\s*\|/;
+        } elsif ($kind =~ /^(rs|mjs|js|css)$/) {
+            if ($block) { $prose = 1; $block = 0 if $line =~ m{\*/}; }
+            elsif ($line =~ m{^\s*/\*}) { $prose = 1; $block = 1 unless $line =~ m{\*/}; }
+            elsif ($kind ne 'css' && $line =~ m{^\s*//}) { $prose = 1; }
+        } elsif ($kind eq 'sql') {
+            $prose = $line =~ /^\s*--/;
+        } else {
+            $prose = $line =~ /^\s*#/ && $line !~ /^#!/;
+        }
+        # A lone token, such as a URL, cannot wrap.
+        next if !$prose || length($line) <= 120 || $line =~ /^\s*(?:\S+\s+)?\S+$/;
+        print "$path:$.: line is ", length($line), " characters (max 120)\n";
+        $bad = 1;
+    }
+    close $file;
+}
+exit $bad;
+PERL
+)"
+}
+
+fmt() {
+    cargo fmt --all -- --check
+}
+
+audit() {
+    # Clear Git hook environment variables so cargo-audit updating ~/.cargo/advisory-db never touches this repo's index.
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY \
+        -u GIT_ALTERNATE_OBJECT_DIRECTORIES cargo audit --deny yanked
+}
+
+maybe_clean_target() {
+    # CI runners start clean; skip walking the target tree there.
+    [[ "${CI:-}" == true ]] && return 0
+
+    # Cargo never removes stale artifacts, so the target directory only grows. Past the size limit, start it over and
+    # let clippy rebuild what it needs. Set CARGO_TARGET_LIMIT_GB to change the limit. Measure the directory that
+    # `cargo clean` empties, which CARGO_TARGET_DIR moves.
+    local limit_gb="${CARGO_TARGET_LIMIT_GB:-20}" target_dir="${CARGO_TARGET_DIR:-target}" size_kb
+    size_kb="$({ du -sk "${target_dir}" || true; } 2> /dev/null | awk '{ print $1 }')"
+    if (( ${size_kb:-0} > limit_gb * 1024 * 1024 )); then
+        printf '%s is %d GB, over the %d GB limit: cleaning it\n' "${target_dir}" $(( size_kb / 1024 / 1024 )) \
+            "${limit_gb}"
+        cargo clean
+    fi
+}
+
+clippy() {
+    maybe_clean_target
+    cargo clippy --locked --quiet --workspace --all-targets --all-features -- -D warnings
+}
+
+# Lint the default build and each optional feature on its own, since compiling tests enables a test-only feature users
+# never get. None of these compiles the tests, so none pulls in the dev-dependency that turns the test-only feature on.
+# Runs on push and in CI to keep commits fast.
+clippy_features() {
+    maybe_clean_target
+    cargo clippy --locked --quiet --workspace --lib --bins -- -D warnings
+    cargo clippy --locked --quiet --package pgqueue --lib --features dashboard -- -D warnings
+    cargo clippy --locked --quiet --package pgqueue --lib --features opentelemetry -- -D warnings
+}
+
+# Build both crates, optional features included, from the files a release uploads. `shell/scripts/publish` does not in
+# CI, where the code of a dependency would run next to the release credentials.
+package() {
+    maybe_clean_target
+    cargo package --locked --quiet --workspace --allow-dirty --features pgqueue/dashboard,pgqueue/opentelemetry
+}
+
+if (( $# )); then
+    if (( $# > 1 )) || [[ ! $1 =~ ^--[a-z-]+$ || " ${checks[*]} " != *" ${1#--} "* ]]; then
+        echo 'Select one check at a time. See shell/scripts/check --help.' >&2
+        exit 2
+    fi
+    checks=("${1#--}")
+fi
+for check in "${checks[@]}"; do
+    "${check//-/_}"
+done
