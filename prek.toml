@@ -77,7 +77,7 @@ priority = 4
 [[repos.hooks]]
 id = "check-shell"
 name = "run shellcheck"
-entry = "bash -c 'git ls-files -z \"*.sh\" \"shell/scripts/*\" | xargs -0 shellcheck'"
+entry = "bash -c 'git ls-files -z \"*.sh\" \"shell/scripts/*\" | xargs -0 shellcheck --'"
 language = "system"
 files = '(^\.(shellcheckrc|tool-versions)$|\.sh$|^shell/scripts/)'
 include_deleted = true

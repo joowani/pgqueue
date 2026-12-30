@@ -465,7 +465,7 @@ impl Sweeper {
                   -- The grace is moved onto `now()` rather than onto the
                   -- column so `workers_queue_idx (queue, expires_at, id)` can
                   -- serve the range, not just the ordering.
-                  AND expires_at <= now() - (2 * $3::bigint * interval '1 millisecond')
+                  AND expires_at <= now() - ($3::float8 * interval '2 milliseconds')
                 ORDER BY expires_at, id
                 LIMIT $2
                 FOR UPDATE SKIP LOCKED
@@ -613,7 +613,7 @@ impl Sweeper {
               -- Leave room for jobs the recovery writes can act on. An abort whose owner
               -- still has its grace period is ineligible for both writes.
               AND (j.status = 'running' OR lease.id IS NULL
-                   OR COALESCE(j.touched_at, j.started_at) + ($2::bigint * interval '1 millisecond') <= now())
+                   OR COALESCE(j.touched_at, j.started_at) + ($2::float8 * interval '1 millisecond') <= now())
               AND (
                   j.status = 'running'
                   OR lease.expires_at IS NULL

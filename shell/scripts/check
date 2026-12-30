@@ -165,7 +165,7 @@ for my $path (@ARGV) {
 }
 exit $bad;
 PERL
-)"
+)" --
 }
 
 fmt() {

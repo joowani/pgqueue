@@ -334,6 +334,7 @@ pub mod __private {
     pub use std::boxed::Box;
 
     pub use crate::job::MAX_DURATION_MS;
+    use crate::job::PAYLOAD_DECODE;
     pub use crate::job::{IntoJobResult, JobHandlerFuture, TypeErasedJobHandler};
     use crate::{JobError, JobErrorKind};
 
@@ -343,7 +344,7 @@ pub mod __private {
     /// row snapshot, and decoding from a reference is what lets the execution
     /// path run without ever cloning it.
     pub fn decode_payload<T: DeserializeOwned>(payload: &Value) -> Result<T, JobError> {
-        T::deserialize(payload).map_err(|e| JobError::new(JobErrorKind::Decode, format!("payload decode: {e}")))
+        T::deserialize(payload).map_err(|e| JobError::new(JobErrorKind::Decode, format!("{PAYLOAD_DECODE}{e}")))
     }
 
     /// Normalizes and serializes a handler's return value.

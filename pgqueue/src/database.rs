@@ -1,4 +1,14 @@
 //! PostgreSQL persistence shared by queues, workers, and the dashboard.
+//!
+//! Every operator and function called in the SQL of the crate has to take its arguments as they are, after a cast if
+//! need be (`$1::float8 * interval '1 second'`), or be qualified with `pg_catalog` (`pg_catalog.unnest`). PostgreSQL
+//! prefers an exact match in any schema on the `search_path` to a built-in that needs a cast or takes any type, so a
+//! role that can create objects in one of those schemas could otherwise run its own code with the rights of the
+//! queue's role. An operator with a bare literal counts as taking two operands of the other one's type, so `jsonb ->
+//! 'key'` needs `'key'::text`. An `unnest` of several arrays is the exception: PostgreSQL always takes it from
+//! `pg_catalog`, and knows it only by its bare name. Setting a `search_path` instead would keep PostgreSQL from
+//! inlining the schema's functions, and would change the names that an application's own triggers and queries find.
+//! Only the migrations run with one, because what they create keeps the operators and functions that it found.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -117,7 +127,42 @@ async fn find_applied_migrations(connection: &mut PgConnection) -> Result<Option
     }
 }
 
-async fn find_migration_status(connection: &mut PgConnection) -> Result<MigrationStatus, Error> {
+/// Whether the `pgqueue` schema exists. One that belongs to a role this connection has no reason to trust is an error.
+///
+/// Any role that can create schemas in the database can create this one first, and fill it with tables, views, and
+/// functions of its own. The queue would then run that role's code with the rights of its own role, which can be a
+/// superuser's.
+async fn find_trusted_schema(connection: &mut PgConnection, schema_owner: Option<&str>) -> Result<bool, Error> {
+    let owner = sqlx::query_as::<_, (String, bool)>(
+        "SELECT owner.rolname::text,
+                owner.rolsuper OR owner.rolname = current_user OR owner.oid = db.datdba
+                    OR COALESCE(owner.rolname::text = $1, false)
+         FROM pg_catalog.pg_namespace schema
+         JOIN pg_catalog.pg_roles owner ON owner.oid = schema.nspowner
+         JOIN pg_catalog.pg_database db ON db.datname = current_database()
+         WHERE schema.nspname = 'pgqueue'",
+    )
+    .bind(schema_owner)
+    .fetch_optional(connection)
+    .await?;
+    match owner {
+        None => Ok(false),
+        Some((_, true)) => Ok(true),
+        Some((owner, false)) => Err(Error::Config(format!(
+            "the pgqueue schema belongs to the role {owner:?}, which could run its own code with the rights of this \
+             connection's role. If you trust that role, name it with QueueBuilder::schema_owner, or in \
+             PGQUEUE_SCHEMA_OWNER for pgqueue-migrate. Otherwise, drop the schema"
+        ))),
+    }
+}
+
+async fn find_migration_status(
+    connection: &mut PgConnection,
+    schema_owner: Option<&str>,
+) -> Result<MigrationStatus, Error> {
+    if !find_trusted_schema(connection, schema_owner).await? {
+        return Ok(MigrationStatus::Pending);
+    }
     let Some(applied) = find_applied_migrations(connection).await? else {
         return Ok(MigrationStatus::Pending);
     };
@@ -501,6 +546,14 @@ async fn set_lock_timeout(connection: &mut PgConnection, value: &str) -> Result<
     Ok(())
 }
 
+async fn set_search_path(connection: &mut PgConnection, value: &str) -> Result<(), sqlx::Error> {
+    let _ = sqlx::query_scalar::<_, String>("SELECT set_config('search_path', $1, false)")
+        .bind(value)
+        .fetch_one(connection)
+        .await?;
+    Ok(())
+}
+
 /// PostgreSQL `lock_not_available`: a lock wait outlasted `lock_timeout`.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 
@@ -559,7 +612,7 @@ fn migration_attempt_lock_timeout(remaining: Duration, deadlock_timeout: Duratio
 /// deadlock check runs.
 async fn session_deadlock_timeout(connection: &mut PgConnection) -> Result<Duration, sqlx::Error> {
     let milliseconds = sqlx::query_scalar::<_, i64>(
-        "SELECT (extract(epoch FROM current_setting('deadlock_timeout')::interval) * 1000)::bigint",
+        "SELECT (extract(epoch FROM current_setting('deadlock_timeout')::interval) * 1000.0)::bigint",
     )
     .fetch_one(connection)
     .await?;
@@ -622,22 +675,26 @@ fn is_lock_timeout(error: &sqlx::migrate::MigrateError) -> bool {
 async fn run_migrations_until(
     connection: &mut PgConnection,
     deadline: tokio::time::Instant,
-) -> Result<(), sqlx::migrate::MigrateError> {
+    schema_owner: Option<&str>,
+) -> Result<(), Error> {
     // The status was rechecked while this connection held SQLx's migration
     // lock, so the migrator must not acquire the same session lock again.
     let mut migrator = sqlx::migrate!();
     migrator.set_locking(false);
-    // Only the schemas that are missing. `CREATE SCHEMA IF NOT EXISTS` checks the role's CREATE privilege on the
-    // database before it checks whether the schema exists, so the migrator's own creation of a schema that is already
-    // there refused a role that owns it but may not create schemas: the least-privilege setup of a DBA who creates the
-    // schema in advance for the role that migrates it.
-    let wanted = migrator.create_schemas.iter().map(|schema| schema.to_string()).collect::<Vec<_>>();
-    let missing = sqlx::query_scalar::<_, String>(
-        "SELECT schema FROM unnest($1::text[]) AS wanted(schema) WHERE to_regnamespace(schema) IS NULL",
-    )
-    .bind(wanted);
-    let missing = answer_within(ANSWER_TIMEOUT, missing.fetch_all(&mut *connection)).await?;
-    migrator.create_schemas = missing.into_iter().map(Cow::Owned).collect();
+    // Created here and only when it is missing, rather than by the migrator. `CREATE SCHEMA IF NOT EXISTS` checks the
+    // role's CREATE privilege on the database before it checks whether the schema exists, so the migrator's refused a
+    // role that owns the schema but may not create any: the least-privilege setup of a DBA who creates it in advance
+    // for the role that migrates it. It also takes one that another role created in the meantime, hence the second
+    // look.
+    migrator.create_schemas = Cow::Borrowed(&[]);
+    if !answer_within(ANSWER_TIMEOUT, find_trusted_schema(connection, schema_owner)).await? {
+        let create = sqlx::query("CREATE SCHEMA IF NOT EXISTS pgqueue").execute(&mut *connection);
+        answer_within(ANSWER_TIMEOUT, create).await?;
+        answer_within(ANSWER_TIMEOUT, find_trusted_schema(connection, schema_owner)).await?;
+    }
+    // A migration's constraints, defaults, and indexes keep the operators and functions that they found when it ran.
+    // Every migration qualifies the names of the schema's own objects, so it needs nothing but the built-ins.
+    answer_within(ANSWER_TIMEOUT, set_search_path(connection, "pg_catalog, pg_temp")).await?;
     // Read once, on the connection whose waits it times: the check that cancels an autovacuum is this session's own.
     let deadlock_timeout = answer_within(ANSWER_TIMEOUT, session_deadlock_timeout(connection)).await?;
     let mut pause = MIGRATION_RETRY_INITIAL_PAUSE;
@@ -647,11 +704,11 @@ async fn run_migrations_until(
         answer_within(ANSWER_TIMEOUT, set_lock_timeout(connection, &format!("{}ms", attempt.as_millis()))).await?;
         let refused = match migrator.run_direct(None, &mut *connection, false).await {
             Err(error) if is_lock_timeout(&error) => error,
-            result => return result,
+            result => return Ok(result?),
         };
         let jittered = pause.mul_f64(0.5 + rand::random::<f64>() / 2.0);
         if deadline.saturating_duration_since(tokio::time::Instant::now()) <= jittered {
-            return Err(refused);
+            return Err(Error::Migration(refused));
         }
         tokio::time::sleep(jittered).await;
         pause = (pause * 2).min(MIGRATION_RETRY_MAX_PAUSE);
@@ -663,7 +720,7 @@ async fn run_migrations_until(
 /// whole budget, because that wait holds up only the connecting process; the
 /// DDL is applied by [`run_migrations_until`] in bounded attempts within what
 /// remains, because that wait holds up everyone else using the tables it alters.
-async fn ensure_migrations(pool: &PgPool, lock_timeout: Duration) -> Result<(), Error> {
+async fn ensure_migrations(pool: &PgPool, lock_timeout: Duration, schema_owner: Option<&str>) -> Result<(), Error> {
     let timeout_ms =
         duration_to_ms_checked(lock_timeout)
             .filter(|milliseconds| *milliseconds <= i64::from(i32::MAX))
@@ -672,26 +729,25 @@ async fn ensure_migrations(pool: &PgPool, lock_timeout: Duration) -> Result<(), 
     let patience = lock_timeout + ANSWER_TIMEOUT;
     let mut guard = acquire_guarded(pool, None).await?;
     let connection = guard.connection();
-    let previous_lock_timeout = answer_within(
-        patience,
-        sqlx::query_scalar::<_, String>("SELECT current_setting('lock_timeout')").fetch_one(&mut *connection),
-    )
-    .await?;
+    let previous =
+        sqlx::query_as::<_, (String, String)>("SELECT current_setting('lock_timeout'), current_setting('search_path')");
+    let (previous_lock_timeout, previous_search_path) =
+        answer_within(patience, previous.fetch_one(&mut *connection)).await?;
     // Validated above to fit 24.8 days, so the addition cannot overflow.
     let deadline = tokio::time::Instant::now() + lock_timeout;
     answer_within(patience, set_lock_timeout(connection, &format!("{timeout_ms}ms"))).await?;
 
     let mut locked = false;
     let migrated = async {
-        let mut status = answer_within(patience, find_migration_status(connection)).await?;
+        let mut status = answer_within(patience, find_migration_status(connection, schema_owner)).await?;
         if matches!(status, MigrationStatus::Pending) {
             answer_within(patience, connection.lock()).await?;
             locked = true;
             // Another process may have applied them while this one waited for the lock.
-            status = answer_within(patience, find_migration_status(connection)).await?;
+            status = answer_within(patience, find_migration_status(connection, schema_owner)).await?;
         }
         if matches!(status, MigrationStatus::Pending) {
-            run_migrations_until(connection, deadline).await?;
+            run_migrations_until(connection, deadline, schema_owner).await?;
         }
         Ok(())
     }
@@ -712,6 +768,7 @@ async fn ensure_migrations(pool: &PgPool, lock_timeout: Duration) -> Result<(), 
         if locked {
             connection.unlock().await?;
         }
+        set_search_path(connection, &previous_search_path).await?;
         set_lock_timeout(connection, &previous_lock_timeout).await?;
         Ok(())
     })
@@ -939,6 +996,7 @@ pub(crate) struct DatabaseConnectOptions {
     pub(crate) sweep_grace: Duration,
     pub(crate) sweep_batch_size: u32,
     pub(crate) migration_lock_timeout: Duration,
+    pub(crate) schema_owner: Option<String>,
     pub(crate) notify_throttle: Option<Duration>,
 }
 
@@ -1387,7 +1445,7 @@ macro_rules! finish_rows_sql {
             r#",
                     completed_at = clock_timestamp(), touched_at = clock_timestamp(),
                     expires_at = CASE WHEN c.ttl_ms IS NULL THEN NULL
-                                      ELSE clock_timestamp() + (c.ttl_ms * interval '1 millisecond') END
+                                      ELSE clock_timestamp() + (c.ttl_ms::float8 * interval '1 millisecond') END
                 FROM candidate c
                 WHERE j.id = c.id AND c.ttl_ms IS DISTINCT FROM 0
                 RETURNING j.id, j.awaited
@@ -1413,7 +1471,7 @@ macro_rules! notify_each_finished_sql {
             CROSS JOIN LATERAL (
                 SELECT CASE WHEN finished.awaited THEN pg_notify("#,
             $channel,
-            r#", '{"id":"' || finished.id || '","status":""#,
+            r#", '{"id":"' || finished.id::text || '","status":""#,
             $status,
             r#""}') END
             ) AS notified"#
@@ -1717,7 +1775,7 @@ async fn upsert_lease(connection: &mut PgConnection, query: LeaseUpsert<'_>) -> 
     if let Some(ttl) = refresh_ttl {
         sqlx::query(
             "UPDATE pgqueue.workers SET heartbeat_at = clock_timestamp(),
-                 expires_at = clock_timestamp() + ($2::bigint * interval '1 millisecond')
+                 expires_at = clock_timestamp() + ($2::float8 * interval '1 millisecond')
              WHERE id = $1",
         )
         .bind(worker_id)
@@ -2313,7 +2371,7 @@ impl Database {
             )));
         }
 
-        ensure_migrations(&pool, options.migration_lock_timeout).await?;
+        ensure_migrations(&pool, options.migration_lock_timeout, options.schema_owner.as_deref()).await?;
 
         Ok(Self {
             notify_channel: channel_name(&options.name, ""),
@@ -2608,8 +2666,8 @@ impl Database {
                  SELECT 1 FROM pg_locks
                  WHERE locktype = 'advisory' AND objsubid = 2
                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-                   AND classid = ($1::int & 4294967295)::oid
-                   AND objid = (hashtext($2) & 4294967295)::oid
+                   AND classid = ($1::int::bigint & 4294967295)::oid
+                   AND objid = (hashtext($2)::bigint & 4294967295)::oid
              )",
         )
         .bind(self.claim_resolution_lock_key)
@@ -3770,7 +3828,7 @@ impl Database {
                        timeout_ms, retry_delay_ms, backoff, result_ttl_ms, failed_ttl_ms,
                        COALESCE(
                            scheduled_at,
-                           statement_timestamp() + (delay_ms * interval '1 millisecond'),
+                           statement_timestamp() + (delay_ms::float8 * interval '1 millisecond'),
                            statement_timestamp()
                        ),
                        statement_timestamp(), meta::jsonb, 'job', NULL, false
@@ -3887,10 +3945,10 @@ macro_rules! job_page_keys_sql {
         concat!(
             "WITH keys AS (
                 SELECT k.enqueued_at, k.id
-                FROM unnest(",
+                FROM pg_catalog.unnest(",
             $kinds,
             ") AS kinds(kind)
-                CROSS JOIN unnest(",
+                CROSS JOIN pg_catalog.unnest(",
             $statuses,
             "::text[]) AS requested(status)
                 CROSS JOIN LATERAL (
@@ -4332,10 +4390,10 @@ impl Database {
         sqlx::query_as(
             r#"
             INSERT INTO pgqueue.workers (id, queue, stats, metadata, expires_at, accepting, heartbeat_at)
-            VALUES ($1, $2, $3, $5, clock_timestamp() + ($4::bigint * interval '1 millisecond'), $7, clock_timestamp())
+            VALUES ($1, $2, $3, $5, clock_timestamp() + ($4::float8 * interval '1 millisecond'), $7, clock_timestamp())
             ON CONFLICT (id) DO UPDATE SET
                 stats = $3, metadata = $5, heartbeat_at = clock_timestamp(),
-                expires_at = clock_timestamp() + ($4::bigint * interval '1 millisecond'),
+                expires_at = clock_timestamp() + ($4::float8 * interval '1 millisecond'),
                 accepting = CASE WHEN $6 THEN true ELSE pgqueue.workers.accepting END
             WHERE pgqueue.workers.queue = EXCLUDED.queue
             RETURNING id, CASE WHEN old.id IS NULL AND clock_timestamp() - heartbeat_at >= interval '1 millisecond'
@@ -4618,14 +4676,14 @@ impl Database {
                     result = NULL,
                     completed_at = CASE WHEN status = 'queued' THEN clock_timestamp() ELSE completed_at END,
                     expires_at = CASE WHEN status = 'queued' AND failed_ttl_ms IS NOT NULL
-                        THEN clock_timestamp() + (failed_ttl_ms * interval '1 millisecond') ELSE expires_at END
+                        THEN clock_timestamp() + (failed_ttl_ms::float8 * interval '1 millisecond') ELSE expires_at END
                 FROM candidate c
                 WHERE j.id = c.id
                 RETURNING j.id, status, awaited
             )
             SELECT status,
                    (CASE WHEN status = 'aborted' AND awaited
-                         THEN pg_notify($4, '{"id":"' || id || '","status":"aborted"}') END) IS NULL
+                         THEN pg_notify($4, '{"id":"' || id::text || '","status":"aborted"}') END) IS NULL
                        AS notify_skipped
             FROM updated
             "#;
@@ -5189,14 +5247,14 @@ impl Database {
                   AND (NOT EXISTS (
                           SELECT 1 FROM pgqueue.workers gone
                           WHERE gone.id = j.worker_id AND gone.queue = j.queue)
-                       OR COALESCE(j.touched_at, j.started_at) + ($8::bigint * interval '1 millisecond') <= now())
+                       OR COALESCE(j.touched_at, j.started_at) + ($8::float8 * interval '1 millisecond') <= now())
                 FOR UPDATE OF j SKIP LOCKED
             ),
             requeued AS (
                 UPDATE pgqueue.jobs j
                 SET status = 'queued',
                     scheduled_at = CASE WHEN c.delay_ms = 0 THEN j.scheduled_at
-                        ELSE clock_timestamp() + (c.delay_ms * interval '1 millisecond') END,
+                        ELSE clock_timestamp() + (c.delay_ms::float8 * interval '1 millisecond') END,
                     completed_at = NULL, started_at = NULL,
                     -- The attempt is nobody's from here on. Clearing the owner
                     -- is what tells a presumed-dead worker that is in fact
@@ -5303,7 +5361,7 @@ impl Database {
                   AND (NOT EXISTS (
                           SELECT 1 FROM pgqueue.workers gone
                           WHERE gone.id = j.worker_id AND gone.queue = j.queue)
-                       OR COALESCE(j.touched_at, j.started_at) + ($5::bigint * interval '1 millisecond') <= now())
+                       OR COALESCE(j.touched_at, j.started_at) + ($5::float8 * interval '1 millisecond') <= now())
                 -- Skipped rather than waited for, as in the requeue batch.
                 FOR UPDATE OF j SKIP LOCKED
             )"#,
@@ -5767,9 +5825,9 @@ impl Database {
             connection.close_on_drop = true;
             let shortest = sqlx::query_scalar::<_, Option<i64>>(
                 "SELECT min(ms) FILTER (WHERE ms > 0)
-                 FROM unnest(ARRAY['lock_timeout', 'statement_timeout', 'transaction_timeout']) AS name
+                 FROM pg_catalog.unnest(ARRAY['lock_timeout', 'statement_timeout', 'transaction_timeout']) AS name
                  CROSS JOIN LATERAL (
-                     SELECT (extract(epoch FROM current_setting(name)::interval) * 1000)::bigint AS ms
+                     SELECT (extract(epoch FROM current_setting(name)::interval) * 1000.0)::bigint AS ms
                  ) AS setting",
             );
             let shortest = answer_within(self.answer_timeout(), shortest.fetch_one(connection.connection())).await?;
@@ -6131,7 +6189,7 @@ pub(crate) const FINISH_GUARDED_SQL: &str = finish_rows_sql!(
     // formatting it on the client.
     concat!(
         r#"SELECT EXISTS (SELECT 1 FROM finished) AS finished,
-           (SELECT pg_notify($11, '{"id":"' || finished.id || '","status":"' || $2 || '"}')
+           (SELECT pg_notify($11, '{"id":"' || finished.id::text || '","status":"' || $2 || '"}')
             FROM finished WHERE finished.awaited) IS NULL
                AS notify_skipped,
            "#,
@@ -6173,7 +6231,7 @@ pub(crate) const REQUEUE_GUARDED_SQL: &str = concat!(
                         THEN refunds + 1
                         ELSE refunds END,
                     scheduled_at = CASE WHEN $2::bigint = 0 THEN scheduled_at
-                        ELSE clock_timestamp() + ($2::bigint * interval '1 millisecond') END,
+                        ELSE clock_timestamp() + ($2::float8 * interval '1 millisecond') END,
                     error = COALESCE($3, target.error),
                     completed_at = NULL, started_at = NULL,
                     -- The guard below reads the pre-update row, so clearing the

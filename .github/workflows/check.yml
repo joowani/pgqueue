@@ -98,8 +98,12 @@ jobs:
       # The pre-push stage runs every hook, the test suites included, as the prek push hook does locally. `--all-files`
       # hands every tracked file to every hook, so each one runs whatever files it is scoped to. Keep every check in
       # prek.toml, and these tool versions equal to the local ones, so local and CI validation cannot drift apart.
+      #
+      # The action runs a prek release that it has no checksum for without verifying it. When prek's version in
+      # .tool-versions changes, take the new checksum from the release's prek-x86_64-unknown-linux-gnu.tar.gz.sha256.
       - name: Run repository checks
         uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           prek-version: ${{ steps.tools.outputs.prek }}
+          sha256: 4b227c3b6c6d0cba663971b1e0ad5a9c10eae0cc40bf5690778201e08be5c9b5
           extra-args: --all-files --no-hide-status --stage pre-push

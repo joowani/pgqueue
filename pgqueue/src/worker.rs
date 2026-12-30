@@ -4355,14 +4355,14 @@ async fn process(
         match &result {
             WorkerProcessResult::Complete => tracing::info!("job complete"),
             WorkerProcessResult::Retried(e) => {
-                tracing::warn!(error = %e, "job attempt failed; retrying")
+                tracing::warn!(error = %e.for_log(), "job attempt failed; retrying")
             }
             WorkerProcessResult::RetriedElsewhere(e) => {
-                tracing::warn!(error = %e, "job attempt failed; already requeued elsewhere")
+                tracing::warn!(error = %e.for_log(), "job attempt failed; already requeued elsewhere")
             }
             // Public contract, with the `job.run` span and its `job.name`: production alerts match this line exactly;
             // see `tests/log_contract_test.rs`.
-            WorkerProcessResult::Failed(e) => tracing::error!(error = %e, "job failed"),
+            WorkerProcessResult::Failed(e) => tracing::error!(error = %e.for_log(), "job failed"),
             WorkerProcessResult::Aborted(e) => tracing::warn!(error = %e, "job aborted"),
             WorkerProcessResult::AbortedElsewhere(e) => tracing::warn!(error = %e, "job aborted elsewhere"),
             WorkerProcessResult::Requeued => tracing::info!("job requeued for shutdown"),

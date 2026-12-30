@@ -80,6 +80,12 @@ impl Lines {
         lines.iter().filter(|line| line.fields.get("message") == Some(&json!(message))).cloned().collect()
     }
 
+    /// Whether a field of any line has `text` in it.
+    pub(crate) fn mention(&self, text: &str) -> bool {
+        let lines = self.0.lock().unwrap();
+        lines.iter().flat_map(|line| line.fields.values()).any(|value| value.to_string().contains(text))
+    }
+
     /// Waits until exactly `count` lines say `message`.
     pub(crate) async fn wait_for(&self, message: &str, count: usize) {
         let missing = format!("{message:?} was not logged {count} times");

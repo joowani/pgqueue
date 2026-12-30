@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::log_contract_test::Lines;
 use crate::{
     DEQUEUE_CLAIM, DEQUEUE_PROBE, FINISH_STATEMENT, Stats, claim_in, expire_worker, hold_gate, hold_row_lock,
     install_statement_gate, leased_consumer, lock_waiters, new_job, test_timers, wait_for_advisory_waiter,
@@ -348,6 +349,13 @@ async fn needs_missing_state(_: (), missing: JobState<Uuid>) -> anyhow::Result<(
 async fn decodes_payload(args: Payload) -> anyhow::Result<()> {
     let _ = args;
     Ok(())
+}
+
+/// Fails as a job does that waited for one whose payload did not decode.
+#[pgqueue::job]
+async fn waited_for_a_payload_error(_: ()) -> Result<(), Error> {
+    let reason = "payload decode: invalid type: string \"alice@example.com\", expected struct Payload";
+    Err(JobError::new(JobErrorKind::Decode, reason).into())
 }
 
 #[pgqueue::job(max_attempts = 5)]
@@ -1683,6 +1691,62 @@ async fn test_worker_finalizes_deterministic_extract_decode_and_unstorable_outco
 
     assert_eq!(canary_row.status, JobStatus::Complete, "the single processor slot must come back");
     assert!(!health.snapshot().failures.iter().any(|failure| failure.component == WorkerComponent::Finalize));
+}
+
+/// serde quotes a value that does not fit the job's type, and more people can often read logs than payloads.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_a_payload_value_that_does_not_decode_is_stored_but_not_logged(pool: PgPool) {
+    let db = TestDb::new(pool).await;
+    let left_out = "the payload does not match the job's type; if the job is kept, its `error` says why";
+    for (name, payload, stored, logged, attempts) in [
+        (
+            "decodes_payload",
+            json!("alice@example.com"),
+            "alice@example.com",
+            format!("decode: payload decode: {left_out}"),
+            1,
+        ),
+        (
+            "decodes_payload",
+            json!({"wrong": "alice@example.com"}),
+            "missing field `tag`",
+            "decode: payload decode: missing field `tag`".into(),
+            1,
+        ),
+        (
+            "waited_for_a_payload_error",
+            json!(null),
+            "alice@example.com",
+            format!("failed: decode: payload decode: {left_out}"),
+            2,
+        ),
+    ] {
+        let (lines, _recording) = Lines::start();
+        let job = new_job(name, |job| {
+            job.payload = payload;
+            job.config.max_attempts = 2;
+        });
+        let id = db.queue.enqueue_raw(job).await.unwrap().job_id();
+        let worker = test_worker(db.queue.clone())
+            .register_job(decodes_payload)
+            .register_job(waited_for_a_payload_error)
+            .burst(true)
+            .dequeue_timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        worker.run_until(CancellationToken::new()).await.unwrap();
+
+        let error = db.queue.fetch_job(id).await.unwrap().unwrap().error.unwrap();
+        assert!(error.contains(stored), "{error:?}");
+        let failures = [
+            lines.saying("job attempt failed; retrying"),
+            lines.saying("job failed"),
+        ]
+        .concat();
+        let errors = failures.iter().map(|line| &line.fields["error"]).collect::<Vec<_>>();
+        assert_eq!(errors, vec![&json!(logged); attempts]);
+        assert!(!lines.mention("alice@example.com"));
+    }
 }
 
 /// A worker missing a job's handler bounces the row with a refund, delay, stored reason, and dispatch degradation; in a
@@ -8844,21 +8908,26 @@ async fn test_a_connection_silent_as_an_application_releases_it_frees_its_place(
 #[sqlx::test(migrations = "./migrations")]
 async fn test_connecting_a_queue_on_a_silent_connection_ends_by_itself(pool: PgPool) {
     const SET_LOCK_TIMEOUT: &str = "SELECT set_config('lock_timeout'";
-    const FIND_MIGRATIONS: &str = "SELECT to_regclass('pgqueue.migrations')";
+    const SET_SEARCH_PATH: &str = "SELECT set_config('search_path'";
+    const FIND_SCHEMA: &str = "FROM pg_catalog.pg_namespace";
     for (is_migrated, statement, then) in [
         (true, "current_setting('server_version_num')", None),
         (true, "SELECT current_setting('lock_timeout')", None),
         (true, SET_LOCK_TIMEOUT, None),
-        (true, FIND_MIGRATIONS, None),
+        (true, FIND_SCHEMA, None),
+        (true, "SELECT to_regclass('pgqueue.migrations')", None),
         (true, "FROM pgqueue.migrations", None),
-        (true, SET_LOCK_TIMEOUT, Some(SET_LOCK_TIMEOUT)),
+        (true, SET_LOCK_TIMEOUT, Some(SET_SEARCH_PATH)),
+        (true, SET_SEARCH_PATH, Some(SET_LOCK_TIMEOUT)),
         (false, "pg_advisory_lock(", None),
-        (false, "pg_advisory_lock(", Some(FIND_MIGRATIONS)),
-        (false, "AS wanted(schema)", None),
+        (false, "pg_advisory_lock(", Some(FIND_SCHEMA)),
+        (false, "CREATE SCHEMA", None),
+        (false, "CREATE SCHEMA", Some(FIND_SCHEMA)),
+        (false, SET_SEARCH_PATH, None),
         (false, "deadlock_timeout", None),
         (false, "deadlock_timeout", Some(SET_LOCK_TIMEOUT)),
         (false, "pg_advisory_unlock(", None),
-        (false, "pg_advisory_unlock(", Some(SET_LOCK_TIMEOUT)),
+        (false, "pg_advisory_unlock(", Some(SET_SEARCH_PATH)),
     ] {
         if !is_migrated {
             sqlx::query("DROP SCHEMA IF EXISTS pgqueue CASCADE").execute(&pool).await.unwrap();

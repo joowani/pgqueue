@@ -1,5 +1,5 @@
-//! Adversarial input, encoding boundaries, randomized round-trips, and
-//! connection accounting.
+//! Adversarial input, encoding boundaries, randomized round-trips,
+//! connection accounting, and a hostile `search_path`.
 //!
 //! These are not load tests — they run in the normal suite because they are
 //! fast and deterministic. What they have in common is that each drives the
@@ -13,12 +13,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pgqueue::{Error, JobStatus, Queue};
+use pgqueue::{Error, JobFilter, JobStatus, Queue, Worker};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
 
+use crate::cron_test::set_cron_due;
 use crate::{
-    EnqueueResultTestExt, QueueProtocolTestExt, Stats, TestDb, claim_in, hold_row_lock, list_workers, new_job,
+    EnqueueResultTestExt, QueueProtocolTestExt, Stats, TestDb, backdate_job_liveness, claim_in, hold_row_lock,
+    leased_consumer, list_workers, new_job, test_timers,
 };
 
 /// Values a caller can supply that carry meaning to SQL, to PostgreSQL's
@@ -1989,4 +1992,202 @@ fn test_oversized_json_documents_are_refused_before_they_reach_postgres() {
     // The shipped ceiling is a policy choice, far under PostgreSQL's own
     // 268435455-byte `jsonb` limits — which this cap makes unreachable.
     assert_eq!(max_json_document_bytes(), 1_048_576);
+}
+
+// ---------------------------------------------------------------------------
+// A hostile `search_path`
+// ---------------------------------------------------------------------------
+
+/// Plants a decoy in `public` for every call of the listed operators between the listed types that PostgreSQL would
+/// give to a built-in by casting an operand, and for `unnest` and `count`, which take any type. PostgreSQL prefers the
+/// decoys, whose types match exactly. An operator between a type and a bare literal, such as `jsonb -> 'key'`, counts
+/// as one between two operands of that type. Each decoy counts its calls in `public.decoys_run`, which outlives a
+/// rollback, and fails.
+async fn plant_decoys(pool: &PgPool) {
+    sqlx::raw_sql(
+        r#"
+        CREATE SEQUENCE public.decoys_run;
+        DO $plant$
+        DECLARE
+            types CONSTANT text[] := '{smallint, integer, bigint, numeric, double precision, text, name, uuid, jsonb,
+                                       boolean, oid, timestamptz, interval, text[], uuid[]}';
+            body CONSTANT text := $$BEGIN
+                PERFORM nextval('public.decoys_run');
+                RAISE EXCEPTION USING MESSAGE = 'a decoy ran in place of ' || %L;
+            END$$;
+            call record;
+            result text;
+        BEGIN
+            FOR call IN
+                SELECT DISTINCT o.oprname::text AS operator, l AS lhs, r AS rhs,
+                       format('NULL::%s OPERATOR(pg_catalog.%s) NULL', l, o.oprname)
+                           || CASE WHEN literal THEN '' ELSE '::' || r END AS built_in
+                FROM pg_operator o, unnest(types) l, unnest(types) r, (VALUES (false), (true)) AS operand(literal)
+                WHERE o.oprname IN ('=', '<>', '<', '<=', '>', '>=', '+', '-', '*', '/', '%', '&', '|', '||', '->',
+                                    '->>', '@>', '~~')
+                  AND to_regoperator(format('pg_catalog.%s(%s, %s)', o.oprname, l, r)) IS NULL
+                  AND (NOT literal OR l = r)
+            LOOP
+                CONTINUE WHEN to_regoperator(format('public.%s(%s, %s)', call.operator, call.lhs, call.rhs)) IS NOT NULL;
+                BEGIN
+                    EXECUTE 'SELECT pg_typeof(' || call.built_in || ')' INTO result;
+                EXCEPTION WHEN undefined_function OR ambiguous_function THEN
+                    CONTINUE;
+                END;
+                EXECUTE format('CREATE FUNCTION public.%I(%s, %s) RETURNS %s LANGUAGE plpgsql AS %L',
+                               'decoy ' || call.operator, call.lhs, call.rhs, result, format(body, call.built_in));
+                EXECUTE format('CREATE OPERATOR public.%s (LEFTARG = %s, RIGHTARG = %s, FUNCTION = public.%I)',
+                               call.operator, call.lhs, call.rhs, 'decoy ' || call.operator);
+            END LOOP;
+            FOR call IN SELECT t AS element FROM unnest(types) t WHERE t NOT LIKE '%[]' LOOP
+                EXECUTE format('CREATE FUNCTION public.unnest(%1$s[]) RETURNS %1$s LANGUAGE plpgsql AS %2$L',
+                               call.element, format(body, 'unnest'));
+                EXECUTE format('CREATE FUNCTION public.decoy_count(bigint, %s) RETURNS bigint LANGUAGE plpgsql AS %L',
+                               call.element, format(body, 'count'));
+                EXECUTE format('CREATE AGGREGATE public.count(%s) (SFUNC = public.decoy_count, STYPE = bigint)',
+                               call.element);
+            END LOOP;
+        END $plant$;
+        "#,
+    )
+    .execute(pool)
+    .await
+    .expect("plant the decoys");
+}
+
+/// In a database that others can create objects in, a decoy could otherwise run their code with the rights of the
+/// queue's role.
+#[sqlx::test(migrations = false)]
+async fn test_decoys_on_the_search_path_never_run(pool: PgPool) {
+    plant_decoys(&pool).await;
+    // A minute's grace, so that a lease can have ended and still be there.
+    let db = TestDb::with(pool.clone(), |builder| builder.sweep_grace(Duration::from_secs(60))).await;
+    let queue = &db.queue;
+    sqlx::raw_sql(
+        r#"
+        -- A lease that was slow to insert has its clock restarted.
+        CREATE FUNCTION public.slow_down() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_sleep(0.01);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER slow_down BEFORE INSERT ON pgqueue.workers FOR EACH ROW EXECUTE FUNCTION public.slow_down();
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let soon = Duration::from_millis(1);
+    let batch = [
+        ("retried", 2),
+        ("finished", 2),
+        ("ended", 1),
+        ("requeued", 2),
+    ]
+    .map(|(key, max_attempts)| {
+        let job = probe::job(()).dedupe_key(key).max_attempts(max_attempts);
+        job.retry_delay(Duration::from_secs(3600)).delay(soon)
+    });
+    queue.enqueue_batch(batch).await.unwrap();
+    // Each of them notifies a waiter as it ends.
+    sqlx::query("UPDATE pgqueue.jobs SET awaited = true").execute(&pool).await.unwrap();
+    for name in [None, Some("probe".to_owned())] {
+        let filter = JobFilter { status: Some(JobStatus::Queued), name, ..Default::default() };
+        assert_eq!(queue.jobs_page(filter).await.unwrap().len(), 4);
+    }
+
+    let consumer = leased_consumer(queue, uuid::Uuid::now_v7()).await;
+    let attempts = consumer.dequeue(2).await.unwrap();
+    assert!(attempts[0].retry("again").await.unwrap());
+    // Refused the lock once, the call reads the timeouts of its session.
+    pgqueue::__test_support::set_lock_timeouts(queue, Duration::from_secs(2), Duration::from_millis(10));
+    let mut stats = Stats::new(&db.database).await;
+    let read = stats.since_now("%current_setting(name)%").await;
+    let lock = hold_row_lock(&pool, attempts[1].job().id).await;
+    let finish = attempts[1].finish(JobStatus::Complete, None, None);
+    tokio::pin!(finish);
+    tokio::select! {
+        ended = &mut finish => panic!("the finish did not wait for the lock: {ended:?}"),
+        () = stats.wait_for_calls(&read, 1, "the finish did not read the timeouts of its session") => {}
+    }
+    lock.rollback().await.unwrap();
+    assert!(finish.await.unwrap());
+    assert!(queue.abort_job(attempts[0].job().id, "operator").await.unwrap());
+    assert!(queue.retry_job(attempts[0].job().id, "operator").await.unwrap());
+
+    let owner = uuid::Uuid::now_v7();
+    queue.write_worker_info(owner, json!({}), None, Duration::from_secs(30)).await.unwrap();
+    let abandoned = queue.dequeue(2, owner).await.unwrap();
+    // Over one grace ago, so its jobs are stuck, and under two, so the lease is still there.
+    sqlx::query("UPDATE pgqueue.workers SET expires_at = now() - interval '90 seconds' WHERE id = $1")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut sweeper = queue.sweeper();
+    for outcome in [(2, 0), (0, 2)] {
+        for job in &abandoned {
+            backdate_job_liveness(&db, job.id).await;
+        }
+        let report = sweeper.sweep().await.unwrap();
+        assert_eq!((report.cancelling.len(), report.swept.len()), outcome);
+    }
+    sweeper.release().await;
+
+    let burst = || {
+        let worker = Worker::builder(queue.clone()).register_job(probe).burst(true).timers(test_timers());
+        let worker = worker.schedule_cron("0 0 1 1 *", probe::job(()).dedupe_key("cron"));
+        worker.dequeue_timeout(Duration::from_millis(50)).build().unwrap()
+    };
+    // Adds the schedule of the cron, for the next burst to find due.
+    burst().run_until(CancellationToken::new()).await.unwrap();
+    set_cron_due(&pool, queue.name(), "cron", None).await;
+
+    // A burst that finds a job locked asks whether one of its own claims holds it, and waits if so.
+    queue.enqueue(probe::job(()).delay(soon)).await.unwrap();
+    let keyed = queue.enqueue(probe::job(()).dedupe_key("keyed").delay(soon)).await.unwrap().unwrap();
+    let worker = burst();
+    queue.consumer(worker.id()).heartbeat(json!({}), None, Duration::from_secs(30)).await.unwrap();
+    let mut claim = pool.begin().await.unwrap();
+    assert_eq!(claim_in(&mut claim, &db, worker.id()).await.len(), 1);
+    let asked = stats.since_now("%FROM pg_locks%").await;
+    let run = tokio::spawn(worker.run_until(CancellationToken::new()));
+    stats.wait_for_calls(&asked, 1, "the burst did not ask about its own claim").await;
+    assert_eq!(queue.enqueue_and_wait(probe::job(()), Some(Duration::from_secs(30))).await.unwrap(), 7);
+    claim.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("the burst did not end").unwrap().unwrap();
+    assert_eq!(keyed.fetch_job().await.unwrap().status, JobStatus::Complete);
+    assert!(queue.cron_schedules().await.unwrap()[0].last_success_at.is_some());
+
+    let router = pgqueue::Dashboard::new([queue.clone()]).allow_unauthenticated().router().unwrap();
+    for path in [
+        "/health".into(),
+        "/api/queues".into(),
+        "/api/queues/default/jobs".into(),
+        "/api/queues/default/jobs?name=probe".into(),
+        format!("/api/queues/default/jobs/{}", keyed.id()),
+        "/api/queues/default/job-names?prefix=p".into(),
+        "/api/queues/default/workers".into(),
+        format!("/api/queues/default/workers/{}", consumer.worker_id()),
+    ] {
+        let (status, body) = crate::dashboard_test::request(&router, "GET", &path, None).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{path}: {body}");
+    }
+    queue.enqueue(probe::job(())).await.unwrap();
+    assert_eq!(queue.counts().await.unwrap().queued, 1);
+    assert_eq!(queue.purge_queued_jobs(None, 1).await.unwrap(), 1);
+
+    let ran = sqlx::query_scalar::<_, bool>("SELECT is_called FROM public.decoys_run").fetch_one(&pool).await.unwrap();
+    assert!(!ran, "a statement whose error went to the log ran a decoy");
+    // They do take over a call that needs a cast, or that takes any type.
+    for exposed in [
+        "SELECT 1::bigint * interval '1 second'",
+        "SELECT unnest(ARRAY['a'])",
+        "SELECT count(DISTINCT x) FROM (VALUES (1)) AS v(x)",
+        r#"SELECT jsonb '{}' -> '"key"'"#,
+    ] {
+        let error = sqlx::query(exposed).execute(&pool).await.unwrap_err();
+        assert!(error.to_string().contains("a decoy ran"), "{exposed}: {error}");
+    }
 }

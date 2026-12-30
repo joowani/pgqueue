@@ -555,10 +555,13 @@ export const startDashboard = (moduleUrl = import.meta.url) => {
 
   // `.app-dialog` is the one dialog component: this form and the Abort confirmation (abortDialog) share its card.
   const passwordDialog = () => AUTH_ENABLED
-    ? `<dialog class="app-dialog" id="password-dialog" aria-labelledby="password-dialog-title">
+    ? `<dialog class="app-dialog" id="password-dialog" aria-labelledby="password-dialog-title"
+          aria-describedby="password-dialog-text">
         <article>
           <form id="password-form">
             <header><h2 id="password-dialog-title">Change Password</h2></header>
+            <p id="password-dialog-text">The new password works on this server only, until the server restarts. To
+              change the password for good, change it in the application's configuration.</p>
             <label for="current-password">Current password</label>
             <input id="current-password" data-testid="password-change-current" name="current_password" type="password"
                    autocomplete="current-password" required>

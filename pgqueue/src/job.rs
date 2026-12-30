@@ -556,6 +556,9 @@ impl JobErrorKind {
     }
 }
 
+/// What the message of a payload that did not decode starts with, before serde's own.
+pub(crate) const PAYLOAD_DECODE: &str = "payload decode: ";
+
 /// The result of a failed job attempt, stored in the job's `error` column.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 #[error("{kind}: {message}", kind = self.kind.as_str())]
@@ -598,6 +601,20 @@ impl JobError {
             }
         }
         Self { kind: JobErrorKind::Failed, message: text.to_string() }
+    }
+
+    /// The error as the worker logs it: in full, except for why a payload did not decode, be it the job's own or that
+    /// of a job it waited for. serde can quote the payload there, and more people can often read an application's logs
+    /// than its payloads. The name of a missing field comes from the job's type.
+    pub(crate) fn for_log(&self) -> String {
+        let error = self.to_string();
+        let decode = format!("{}: {PAYLOAD_DECODE}", JobErrorKind::Decode.as_str());
+        match error.split_once(&decode) {
+            Some((before, reason)) if !reason.starts_with("missing field `") => format!(
+                "{before}{decode}the payload does not match the job's type; if the job is kept, its `error` says why"
+            ),
+            _ => error,
+        }
     }
 }
 

@@ -928,6 +928,7 @@ pub struct QueueBuilder {
     sweep_grace: Duration,
     sweep_batch_size: u32,
     migration_lock_timeout: Duration,
+    schema_owner: Option<String>,
     notify_throttle: Option<Duration>,
 }
 
@@ -1122,6 +1123,20 @@ impl QueueBuilder {
         self
     }
 
+    /// Trusts `role` to own the `pgqueue` schema. Default: none.
+    ///
+    /// Whoever owns the schema can run code with the rights of every role that
+    /// uses the queue, and any role that can create schemas in the database can
+    /// create this one first. So connecting fails with [`Error::Config`] unless
+    /// the schema belongs to the role that connects, the database's owner, or a
+    /// superuser. If another role migrates the schema for your application, name
+    /// that role here. `pgqueue-migrate` reads it from `PGQUEUE_SCHEMA_OWNER`,
+    /// which it needs only when it connects as a member of the owner.
+    pub fn schema_owner(mut self, role: impl Into<String>) -> Self {
+        self.schema_owner = Some(role.into());
+        self
+    }
+
     /// Connects, verifies the server is PostgreSQL 18+, and applies missing
     /// PGQueue migrations.
     ///
@@ -1136,6 +1151,9 @@ impl QueueBuilder {
     /// application, with the schema owner's connection URL in `DATABASE_URL`.
     /// Migration history does not detect or repair tables, indexes, or other
     /// objects changed manually after a migration ran.
+    ///
+    /// A schema that belongs to a role the queue does not trust is refused; see
+    /// [`QueueBuilder::schema_owner`].
     ///
     /// # Durability
     ///
@@ -1167,6 +1185,7 @@ impl QueueBuilder {
                     max_connections: self.max_connections,
                     min_connections: self.min_connections,
                     migration_lock_timeout: self.migration_lock_timeout,
+                    schema_owner: self.schema_owner,
                     notify_throttle: self.notify_throttle,
                 })
                 .await?,
@@ -1196,6 +1215,7 @@ impl Queue {
             sweep_grace: Duration::from_secs(5),
             sweep_batch_size: 500,
             migration_lock_timeout: Duration::from_secs(30),
+            schema_owner: None,
             notify_throttle: None,
         }
     }

@@ -25,7 +25,7 @@ Add PGQueue to an application with:
 ```toml
 [dependencies]
 anyhow = "1"
-pgqueue = "0.5"
+pgqueue = "0.6"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -129,9 +129,16 @@ async fn main() -> anyhow::Result<()> {
 `Queue::connect` sets up the `pgqueue` schema in the database, so its role must be allowed to create it. Every worker on
 a queue must register every job. Use separate queues for workers with different jobs.
 
+Whoever owns the `pgqueue` schema can run its own SQL with the rights of every role that uses the queue. So
+`Queue::connect` refuses a schema that belongs to anyone but its own role, the database's owner, or a superuser. If
+another role migrates the schema for your application, name that role with `QueueBuilder::schema_owner`.
+
 A job's payload, result, and metadata (`JobBuilder::meta`) may each take up to 1 MiB of JSON, and its dedupe key up to
 255 bytes. Enqueuing a job over these limits returns `Error::Config`, and a result over 1 MiB fails the job for good
 after its handler has run. Store larger data elsewhere and put a reference to it in the job.
+
+A payload that does not match its job's type fails the job for good, before its handler runs. The job's `error` says
+why, and the worker's log leaves the reason out where it could quote the payload.
 
 `Queue::enqueue_in` and `Queue::enqueue_batch_in` publish inside your own transaction, which holds each dedupe key's
 lock until it ends. Every such lock takes an entry of PostgreSQL's lock table, which all sessions on the server share,
@@ -252,8 +259,9 @@ async fn report_overdue_crons(queue: &Queue) -> anyhow::Result<()> {
 expression, it is the first occurrence after that instead, so neither makes a cron overdue at once.
 
 - A cron removed from the code stays listed, and becomes overdue, until you call `Queue::remove_cron_schedule`.
-- A failed run retried with `Queue::retry_job` counts once it succeeds, if exactly one cron still has the job,
-  expression, payload, and `meta` it runs with. A job enqueued directly does not count.
+- A run counts only if its cron still has the job, expression, payload, and `meta` it runs with, so one under way while
+  a release changes any of them does not. A failed run retried with `Queue::retry_job` counts once it succeeds, if
+  exactly one cron has these. A job enqueued directly does not count.
 - If another transaction keeps the cron's row in `pgqueue.cron_schedules` locked, a worker that is stopping, a burst
   worker, or a run retried with `Queue::retry_job` does not wait for it. The run finishes, PGQueue logs a warning that
   its success was not recorded, and the cron can look overdue until its next success.
@@ -268,7 +276,7 @@ enqueued a job from the job's trace, enable the `opentelemetry` feature in both 
 that run jobs:
 
 ```toml
-pgqueue = { version = "0.5", features = ["opentelemetry"] }
+pgqueue = { version = "0.6", features = ["opentelemetry"] }
 ```
 
 Every enqueue then saves the current span's W3C trace context with the job, and every attempt adds it to its `job.run`
@@ -287,7 +295,7 @@ it does to export spans, since without one there is no trace context to save.
 Enable the `dashboard` feature to use the built-in web dashboard:
 
 ```toml
-pgqueue = { version = "0.5", features = ["dashboard"] }
+pgqueue = { version = "0.6", features = ["dashboard"] }
 ```
 
 The dashboard shows your queues, workers, and jobs. Run it as a standalone server behind a reverse proxy:
@@ -327,3 +335,6 @@ per client, and reads each client's address from the entries those proxies appen
 connection's address instead, which behind a proxy is the proxy's for every request, so a flood of wrong passwords from
 anywhere locks everyone out, the operator included. Keep `0` for a dashboard that clients can connect to directly,
 since they can write anything into the header.
+
+A password changed in the dashboard applies only to the server that changed it, and only until that server restarts. To
+replace a password for good, such as after a leak, change the one that your application passes to `basic_auth`.

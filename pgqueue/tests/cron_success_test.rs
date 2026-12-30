@@ -295,6 +295,31 @@ async fn test_a_run_retried_by_hand_counts_as_its_crons_success(pool: PgPool) {
     assert!(crons.iter().all(|cron| cron.last_success_at.is_none()), "{crons:?}");
 }
 
+/// A role that may only insert jobs can give one a cron's key. Only a run of what the cron's schedule publishes may
+/// count, or such a role could hide that the cron keeps failing.
+#[sqlx::test(migrations = "./migrations")]
+async fn test_only_what_a_cron_publishes_counts_as_its_success(pool: PgPool) {
+    let db = TestDb::new(pool.clone()).await;
+    reconcile(&db, "0 3 1 1 *", 1).await;
+    for forged in [
+        "name = 'kept_nowhere'",
+        "cron_expr = '0 4 1 1 *'",
+        "payload = 'false'",
+        "meta = '{\"tenant\": 7}'",
+    ] {
+        let run = claim_run(&db, Some(KEY)).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE pgqueue.jobs SET {forged} WHERE id = $1")))
+            .bind(run.job().id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(run.finish(JobStatus::Complete, None, None).await.unwrap());
+        assert_eq!(only_cron(&db.queue).await.last_success_at, None, "{forged}");
+    }
+    assert!(claim_run(&db, Some(KEY)).await.finish(JobStatus::Complete, None, None).await.unwrap());
+    assert!(only_cron(&db.queue).await.last_success_at.is_some());
+}
+
 /// The scheduler locks a cron's schedule and then the job that holds its key. A finish that locked the job first and
 /// then waited for the schedule would deadlock with it.
 #[sqlx::test(migrations = "./migrations")]

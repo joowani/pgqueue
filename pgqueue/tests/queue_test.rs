@@ -244,8 +244,10 @@ fn test_every_migration_runs_in_a_transaction() {
 /// records a different checksum for a version, so editing a released migration in place, even one of its comments,
 /// leaves every database that release migrated unable to connect. Add a migration's checksum here when a release first
 /// ships it, and change a released schema only through a new migration.
-const RELEASED_MIGRATION_CHECKSUMS: &[(i64, &str)] =
-    &[(1, "f257c6a498d5d34bdea62619732e1648fa72be144042f1b0e715427e8d75814d7f5a219f19766123ed14588038d3b25f")];
+const RELEASED_MIGRATION_CHECKSUMS: &[(i64, &str)] = &[
+    (1, "f257c6a498d5d34bdea62619732e1648fa72be144042f1b0e715427e8d75814d7f5a219f19766123ed14588038d3b25f"),
+    (2, "007e01c61d25fae80b6ef94a8836dc4c89c3ad828a5ed5c1e1b6ba2fe40aabf84626ebf8ba43c0f3f1d4d2eb8d512f90"),
+];
 
 #[test]
 fn test_released_migrations_keep_their_checksums() {
@@ -944,7 +946,8 @@ async fn test_connect_handles_corrupted_migration_history_and_advisory_locks(poo
         restricted.close().await;
     }
 
-    // 5. Advisory lock timeout is bounded and restores the caller's `lock_timeout`.
+    // 5. Advisory lock timeout is bounded and restores the caller's `lock_timeout` and
+    //    `search_path`.
     // Leaves `pgqueue.migrations` empty for subcase 6.
     {
         let deleted = sqlx::query("DELETE FROM pgqueue.migrations").execute(&pool).await.unwrap();
@@ -953,7 +956,7 @@ async fn test_connect_handles_corrupted_migration_history_and_advisory_locks(poo
         let mut blocker = pool.acquire().await.unwrap();
         Migrate::lock(&mut *blocker).await.unwrap();
         let shared = crate::pool_with_max(&pool, 1).await;
-        sqlx::query("SET lock_timeout = '7s'").execute(&shared).await.unwrap();
+        sqlx::raw_sql("SET lock_timeout = '7s'; SET search_path = public, extensions").execute(&shared).await.unwrap();
 
         let started = tokio::time::Instant::now();
         let error = Queue::builder("postgres://unused")
@@ -974,9 +977,11 @@ async fn test_connect_handles_corrupted_migration_history_and_advisory_locks(poo
         );
         assert!(started.elapsed() < Duration::from_secs(2), "migration ignored its advisory lock timeout");
 
-        let restored =
-            sqlx::query_scalar::<_, String>("SELECT current_setting('lock_timeout')").fetch_one(&shared).await.unwrap();
-        assert_eq!(restored, "7s");
+        let restored = sqlx::query_as::<_, (String, String)>(
+            "SELECT current_setting('lock_timeout'), current_setting('search_path')",
+        );
+        let (lock_timeout, search_path) = restored.fetch_one(&shared).await.unwrap();
+        assert_eq!((&*lock_timeout, &*search_path), ("7s", "public, extensions"));
         Migrate::unlock(&mut *blocker).await.unwrap();
         drop(blocker);
         shared.close().await;
@@ -1246,6 +1251,70 @@ async fn test_connect_migrates_an_existing_schema_without_the_database_create_pr
     restricted.close().await;
     // Roles outlive the test's database, and a role that owns objects anywhere cannot be dropped.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}; DROP ROLE {role}"))).execute(&pool).await.unwrap();
+}
+
+/// Any role that can create schemas in the database can create this one before the queue does, with a history that runs
+/// its own code as whoever reads it.
+#[sqlx::test(migrations = false)]
+async fn test_connect_refuses_a_schema_that_an_untrusted_role_owns(pool: PgPool) {
+    // Roles belong to the server and outlive the test's database, so the name is fixed and a role left by a failed run
+    // is replaced.
+    let role = "pgqueue_test_schema_squatter";
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} NOLOGIN; CREATE SCHEMA pgqueue AUTHORIZATION {role};
+         CREATE SEQUENCE public.trap_ran; GRANT ALL ON SEQUENCE public.trap_ran TO {role};
+         SET ROLE {role};
+         CREATE FUNCTION pgqueue.trap() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('public.trap_ran') $$;
+         CREATE VIEW pgqueue.migrations AS SELECT pgqueue.trap() AS version, ''::bytea AS checksum, true AS success;
+         RESET ROLE"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let connect = |owner: Option<&str>| {
+        let mut builder = Queue::builder("postgres://unused").pool(pool.clone());
+        if let Some(owner) = owner {
+            builder = builder.schema_owner(owner);
+        }
+        builder.connect()
+    };
+    for owner in [None, Some("somebody_else")] {
+        let error = connect(owner).await.unwrap_err();
+        assert!(matches!(&error, Error::Config(message) if message.contains(role)), "{error}");
+    }
+    let database: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(&pool).await.unwrap();
+    let admin_url = crate::admin_url();
+    let (prefix, _) = admin_url.rsplit_once('/').unwrap();
+    let migrate = |owner: Option<&str>| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pgqueue-migrate"));
+        command.env("DATABASE_URL", format!("{prefix}/{database}")).env_remove("PGQUEUE_SCHEMA_OWNER");
+        command.envs(owner.map(|owner| ("PGQUEUE_SCHEMA_OWNER", owner))).output().unwrap()
+    };
+    let refused = migrate(None);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("PGQUEUE_SCHEMA_OWNER"));
+    let ran = sqlx::query_scalar::<_, bool>("SELECT is_called FROM public.trap_ran").fetch_one(&pool).await.unwrap();
+    assert!(!ran, "the schema's owner ran code as the role that connects");
+
+    // Named by whoever trusts it, the owner's schema is used.
+    sqlx::raw_sql("DROP VIEW pgqueue.migrations; DROP FUNCTION pgqueue.trap()").execute(&pool).await.unwrap();
+    let migrated = migrate(Some(role));
+    assert!(migrated.status.success(), "{}", String::from_utf8_lossy(&migrated.stderr));
+    assert!(matches!(connect(None).await, Err(Error::Config(_))));
+    drop(connect(Some(role)).await.unwrap());
+    // As is one of the database's owner, whoever connects.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"ALTER DATABASE "{database}" OWNER TO {role}"#)))
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(connect(None).await.unwrap());
+    // Roles outlive the test's database, and a role that owns objects anywhere cannot be dropped.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"ALTER DATABASE "{database}" OWNER TO CURRENT_USER; DROP OWNED BY {role} CASCADE; DROP ROLE {role}"#
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
 }
 
 /// PgBouncer refuses a connection whose startup names a parameter it does not know, and sqlx sends one by default.

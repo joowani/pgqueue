@@ -5320,7 +5320,7 @@ pub(crate) const HEALTH_PROBE_SQL: &str = r#"
 pub(crate) const JOB_NAME_TYPEAHEAD_SQL: &str = r#"
             WITH RECURSIVE walk AS (
                 SELECT requested.status, seed.folded, seed.name, 1 AS depth
-                FROM unnest($2::text[]) AS requested(status)
+                FROM pg_catalog.unnest($2::text[]) AS requested(status)
                 CROSS JOIN LATERAL (
                     SELECT lower(j.name) AS folded, j.name
                     FROM pgqueue.jobs j

@@ -1022,7 +1022,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pgqueue"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "pgqueue-macros"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "cronexpr",
  "proc-macro-crate",
